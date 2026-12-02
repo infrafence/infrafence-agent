@@ -1,13 +1,15 @@
 package modsecurity
 
 import (
-	"io"
 	"log"
+	"net"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/infrafence/infrafence-agent/internal/logtail"
 )
 
 // AuditEntry represents a parsed ModSecurity audit log entry.
@@ -70,6 +72,8 @@ type AuditLogWatcher struct {
 	// Rate limiting: group events per IP within a window
 	recentIPs map[string]time.Time
 	rateLimit time.Duration
+
+	cur auditEntryState // the entry being read (tail goroutine only)
 }
 
 // DetectAuditLogPath finds the ModSecurity audit log, checking env var first.
@@ -140,24 +144,26 @@ func (w *AuditLogWatcher) Path() string {
 	return w.logPath
 }
 
-func (w *AuditLogWatcher) tail() error {
-	f, err := os.Open(w.logPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
+// Bounds on what the tail keeps (the audit log holds request bodies, and
+// its writer may not be root): a line over maxAuditLine is dropped, and of
+// an entry only the sections parsed below are kept, maxAuditSection bytes
+// each.
+const (
+	maxAuditRead    = 4 << 20
+	maxAuditLine    = 256 << 10
+	maxAuditSection = 64 << 10
+)
 
-	// Start from end of file (only process new entries)
-	fi, err := f.Stat()
-	if err != nil {
+func (w *AuditLogWatcher) tail() error {
+	t := logtail.New(w.logPath)
+	t.MaxRead, t.MaxLine = maxAuditRead, maxAuditLine
+	if err := t.Start(); err != nil {
 		return err
 	}
-	offset := fi.Size()
+	w.cur = auditEntryState{}
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
-
-	var partial string
 
 	for {
 		select {
@@ -165,131 +171,123 @@ func (w *AuditLogWatcher) tail() error {
 			return nil
 		case <-ticker.C:
 		}
-
-		fi, err = os.Stat(w.logPath)
-		if err != nil {
+		if err := t.Poll(w.feedLine); err != nil {
 			return err
-		}
-
-		size := fi.Size()
-		if size <= offset {
-			if size < offset {
-				// File rotated — reset
-				offset = 0
-				partial = ""
-			}
-			continue
-		}
-
-		readF, err := os.Open(w.logPath)
-		if err != nil {
-			return err
-		}
-
-		readF.Seek(offset, io.SeekStart)
-		buf := make([]byte, size-offset)
-		n, readErr := io.ReadFull(readF, buf)
-		readF.Close()
-
-		if n > 0 {
-			partial += string(buf[:n])
-			offset += int64(n)
-
-			// Try to parse complete entries (delimited by Z section)
-			w.processBuffer(&partial)
-		}
-
-		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-			return readErr
 		}
 	}
 }
 
-// processBuffer extracts complete audit log entries from the buffer.
-// An entry is complete when we see a Z section boundary.
+// auditEntryState is the serial-format entry being read. Its boundaries
+// ("--<id>-<section>--") are those with the id of its A section: ModSecurity
+// picks the id at random for every transaction, so a request (its body is
+// logged in the entry) can't know it, and a boundary with any other id is
+// just text. Only the sections parsed (A, B, F, H) are kept, the first time
+// each comes.
+type auditEntryState struct {
+	id       string
+	section  string
+	sections map[string]*strings.Builder
+}
+
+// parsedSections are the sections parseSections reads.
+var parsedSections = map[string]bool{"A": true, "B": true, "F": true, "H": true}
+
+// feedLine reads one line of the audit log.
+func (w *AuditLogWatcher) feedLine(line string) {
+	line = strings.TrimSuffix(line, "\r")
+	cur := &w.cur
+	if m := sectionBoundary.FindStringSubmatch(line); m != nil {
+		id, sec := m[1], m[2]
+		switch {
+		case cur.id == "" && sec == "A", cur.id == id && sec == "A":
+			*cur = auditEntryState{id: id, section: "A", sections: map[string]*strings.Builder{}}
+			cur.sections["A"] = &strings.Builder{}
+			return
+		case cur.id != "" && cur.id == id && sec == "Z":
+			sections := make(map[string]string, len(cur.sections))
+			for k, b := range cur.sections {
+				sections[k] = b.String()
+			}
+			*cur = auditEntryState{}
+			w.handleEntry(w.parseSections(sections))
+			return
+		case cur.id != "" && cur.id == id:
+			cur.section = ""
+			if parsedSections[sec] && cur.sections[sec] == nil {
+				cur.section = sec
+				cur.sections[sec] = &strings.Builder{}
+			}
+			return
+		}
+		// Another id: text of the current section, if any.
+	}
+	if cur.id == "" || cur.section == "" {
+		return
+	}
+	b := cur.sections[cur.section]
+	if b.Len()+len(line)+1 > maxAuditSection {
+		return
+	}
+	b.WriteString(line)
+	b.WriteByte('\n')
+}
+
+// processBuffer reads the complete lines of buf and leaves the last,
+// incomplete one in it.
 func (w *AuditLogWatcher) processBuffer(buf *string) {
 	for {
-		// Find the end of a complete entry (Z section marker)
-		zIdx := strings.Index(*buf, "-Z--\n")
-		if zIdx < 0 {
-			// Also try without trailing newline (last entry in file)
-			zIdx = strings.Index(*buf, "-Z--")
-			if zIdx < 0 || zIdx+4 != len(*buf) {
-				return
+		i := strings.IndexByte(*buf, '\n')
+		if i < 0 {
+			// The last entry of a file may end without a line feed.
+			if sectionBoundary.MatchString(strings.TrimSuffix(*buf, "\r")) {
+				w.feedLine(*buf)
+				*buf = ""
 			}
+			return
 		}
-
-		// Extract the complete entry
-		entryEnd := zIdx + 5 // include the newline after -Z--
-		if entryEnd > len(*buf) {
-			entryEnd = len(*buf)
-		}
-		entryText := (*buf)[:entryEnd]
-		*buf = (*buf)[entryEnd:]
-
-		entry := w.parseEntry(entryText)
-		// Only entries with rule matches are events. An entry without one (a request logged for
-		// its status alone, like the agent's own virtual-patch probe, whose rule is nolog) must
-		// not use up the address's rate limit either.
-		if entry == nil || len(entry.Rules) == 0 {
-			continue
-		}
-
-		// Rate limit: skip if we recently reported this IP
-		if entry.SourceIP != "" {
-			w.mu.Lock()
-			lastSeen, exists := w.recentIPs[entry.SourceIP]
-			now := time.Now()
-			if exists && now.Sub(lastSeen) < w.rateLimit {
-				w.mu.Unlock()
-				continue
-			}
-			w.recentIPs[entry.SourceIP] = now
-			// Prune old entries periodically
-			if len(w.recentIPs) > 1000 {
-				for ip, t := range w.recentIPs {
-					if now.Sub(t) > 5*time.Minute {
-						delete(w.recentIPs, ip)
-					}
-				}
-			}
-			w.mu.Unlock()
-		}
-
-		w.onEvent(*entry)
+		line := (*buf)[:i]
+		*buf = (*buf)[i+1:]
+		w.feedLine(line)
 	}
 }
 
-// parseEntry parses a single ModSecurity serial audit log entry.
-func (w *AuditLogWatcher) parseEntry(text string) *AuditEntry {
-	entry := &AuditEntry{}
+// handleEntry reports a parsed entry, at most once per address and
+// rateLimit.
+func (w *AuditLogWatcher) handleEntry(entry *AuditEntry) {
+	// Only entries with rule matches are events. An entry without one (a request logged for
+	// its status alone, like the agent's own virtual-patch probe, whose rule is nolog) must
+	// not use up the address's rate limit either.
+	if entry == nil || len(entry.Rules) == 0 {
+		return
+	}
 
-	// Split into sections by boundary markers
-	sections := make(map[string]string) // section letter -> content
-	lines := strings.Split(text, "\n")
-
-	var currentSection string
-	var sectionLines []string
-
-	for _, line := range lines {
-		m := sectionBoundary.FindStringSubmatch(line)
-		if m != nil {
-			// Save previous section
-			if currentSection != "" {
-				sections[currentSection] = strings.Join(sectionLines, "\n")
+	// Rate limit: skip if we recently reported this IP
+	if entry.SourceIP != "" {
+		w.mu.Lock()
+		lastSeen, exists := w.recentIPs[entry.SourceIP]
+		now := time.Now()
+		if exists && now.Sub(lastSeen) < w.rateLimit {
+			w.mu.Unlock()
+			return
+		}
+		w.recentIPs[entry.SourceIP] = now
+		// Prune old entries periodically
+		if len(w.recentIPs) > 1000 {
+			for ip, t := range w.recentIPs {
+				if now.Sub(t) > 5*time.Minute {
+					delete(w.recentIPs, ip)
+				}
 			}
-			currentSection = m[2]
-			sectionLines = nil
-			continue
 		}
-		if currentSection != "" {
-			sectionLines = append(sectionLines, line)
-		}
+		w.mu.Unlock()
 	}
-	// Save last section
-	if currentSection != "" {
-		sections[currentSection] = strings.Join(sectionLines, "\n")
-	}
+
+	w.onEvent(*entry)
+}
+
+// parseSections builds the entry of the sections of one transaction.
+func (w *AuditLogWatcher) parseSections(sections map[string]string) *AuditEntry {
+	entry := &AuditEntry{}
 
 	// Parse section A: timestamp, unique ID, source IP/port, dest IP/port
 	if a, ok := sections["A"]; ok {
@@ -311,9 +309,15 @@ func (w *AuditLogWatcher) parseEntry(text string) *AuditEntry {
 		w.parseSectionH(h, entry)
 	}
 
-	// Skip entries with no source IP (malformed)
-	if entry.SourceIP == "" {
+	// Skip entries without a valid source IP (malformed)
+	ip := net.ParseIP(entry.SourceIP)
+	if ip == nil {
 		return nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		entry.SourceIP = v4.String()
+	} else {
+		entry.SourceIP = ip.String()
 	}
 
 	return entry

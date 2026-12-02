@@ -2,10 +2,8 @@ package watcher
 
 import (
 	"context"
-	"io"
 	"log"
 	"net"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/authlog"
+	"github.com/infrafence/infrafence-agent/internal/logtail"
 )
 
 // SSHPattern pairs a compiled regex with the ban reason it represents.
@@ -319,73 +318,10 @@ func (w *Watcher) pruneStale() {
 	}
 }
 
+// tail follows the log file within logtail's bounds: a regular file only,
+// read at most 1 MiB at a time, lines over 64 KiB dropped.
 func (w *Watcher) tail() error {
-	f, err := os.Open(w.logPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	// Get initial file size so we only process new lines
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := fi.Size()
-
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	var partial string
-
-	for range ticker.C {
-		// Check if file has grown
-		fi, err = os.Stat(w.logPath)
-		if err != nil {
-			return err
-		}
-
-		size := fi.Size()
-		if size <= offset {
-			if size < offset {
-				// File was truncated/rotated — reset
-				offset = 0
-			}
-			continue
-		}
-
-		// Read the new data
-		readF, err := os.Open(w.logPath)
-		if err != nil {
-			return err
-		}
-
-		readF.Seek(offset, io.SeekStart)
-		buf := make([]byte, size-offset)
-		n, err := io.ReadFull(readF, buf)
-		readF.Close()
-
-		if n > 0 {
-			partial += string(buf[:n])
-			offset += int64(n)
-
-			// Process all complete lines
-			for {
-				idx := strings.IndexByte(partial, '\n')
-				if idx < 0 {
-					break
-				}
-				w.processLine(partial[:idx])
-				partial = partial[idx+1:]
-			}
-		}
-
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return err
-		}
-	}
-
-	return nil
+	return logtail.Follow(context.Background(), w.logPath, 0, w.processLine)
 }
 
 // isPrivateIP returns true for loopback, link-local, and RFC-1918 private IPs

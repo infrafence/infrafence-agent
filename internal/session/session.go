@@ -1,12 +1,9 @@
 package session
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"io"
 	"log"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +11,7 @@ import (
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/authlog"
+	"github.com/infrafence/infrafence-agent/internal/logtail"
 )
 
 // Config holds session tracker configuration.
@@ -263,58 +261,14 @@ func (t *SessionTracker) Stop() {
 	}
 }
 
-// tail reads new lines from auth.log with rotation detection.
+// tail reads new lines from auth.log within logtail's bounds (a regular
+// file only, read in chunks, over-long lines dropped), rotation included.
 func (t *SessionTracker) tail(ctx context.Context, path string) error {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	offset := fi.Size() // start from EOF — skip historical lines
-
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
+	return logtail.Follow(ctx, path, 0, func(line string) {
+		if len(line) > 0 {
+			t.processLine(line)
 		}
-
-		fi, err = os.Stat(path)
-		if err != nil {
-			return err
-		}
-
-		size := fi.Size()
-		if size <= offset {
-			if size < offset {
-				offset = 0 // rotation detected
-			}
-			continue
-		}
-
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			f.Close()
-			return err
-		}
-
-		scanner := bufio.NewScanner(f)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if len(line) > 0 {
-				t.processLine(line)
-			}
-		}
-
-		offset = size
-		f.Close()
-	}
+	})
 }
 
 // cleanupSessions closes sessions that have been open for more than 24 hours.

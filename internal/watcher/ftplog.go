@@ -1,7 +1,7 @@
 package watcher
 
 import (
-	"io"
+	"context"
 	"log"
 	"net"
 	"os"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/infrafence/infrafence-agent/internal/logtail"
 )
 
 // FTPPattern pairs a compiled regex with the event reason.
@@ -226,68 +228,9 @@ func (w *FTPWatcher) cleanupLoop() {
 	}
 }
 
+// tail follows the FTP log within logtail's bounds.
 func (w *FTPWatcher) tail() error {
-	f, err := os.Open(w.logPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := fi.Size()
-
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	var partial string
-
-	for range ticker.C {
-		fi, err = os.Stat(w.logPath)
-		if err != nil {
-			return err
-		}
-
-		size := fi.Size()
-		if size <= offset {
-			if size < offset {
-				offset = 0 // file rotated
-			}
-			continue
-		}
-
-		readF, err := os.Open(w.logPath)
-		if err != nil {
-			return err
-		}
-
-		readF.Seek(offset, io.SeekStart)
-		buf := make([]byte, size-offset)
-		n, err := io.ReadFull(readF, buf)
-		readF.Close()
-
-		if n > 0 {
-			partial += string(buf[:n])
-			offset += int64(n)
-
-			for {
-				idx := strings.IndexByte(partial, '\n')
-				if idx < 0 {
-					break
-				}
-				w.processLine(partial[:idx])
-				partial = partial[idx+1:]
-			}
-		}
-
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return err
-		}
-	}
-
-	return nil
+	return logtail.Follow(context.Background(), w.logPath, 0, w.processLine)
 }
 
 func (w *FTPWatcher) processLine(line string) {

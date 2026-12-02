@@ -1,8 +1,8 @@
 package watcher
 
 import (
+	"context"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/infrafence/infrafence-agent/internal/logtail"
 	"github.com/infrafence/infrafence-agent/internal/netstate"
 )
 
@@ -446,63 +447,10 @@ func (w *DBWatcher) tailFile(path string) {
 	}
 }
 
+// tail follows one database log within logtail's bounds (a log the
+// database's own account writes to may be made huge, sparse or a FIFO).
 func (w *DBWatcher) tail(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := fi.Size()
-
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	var partial string
-
-	for range ticker.C {
-		fi, err = os.Stat(path)
-		if err != nil {
-			return err
-		}
-		size := fi.Size()
-		if size <= offset {
-			if size < offset {
-				offset = 0
-			}
-			continue
-		}
-
-		readF, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		readF.Seek(offset, io.SeekStart)
-		buf := make([]byte, size-offset)
-		n, err := io.ReadFull(readF, buf)
-		readF.Close()
-
-		if n > 0 {
-			partial += string(buf[:n])
-			offset += int64(n)
-			for {
-				idx := strings.IndexByte(partial, '\n')
-				if idx < 0 {
-					break
-				}
-				w.processLine(partial[:idx])
-				partial = partial[idx+1:]
-			}
-		}
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return err
-		}
-	}
-	return nil
+	return logtail.Follow(context.Background(), path, 0, w.processLine)
 }
 
 func (w *DBWatcher) processLine(line string) {
