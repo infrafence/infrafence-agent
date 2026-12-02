@@ -2,10 +2,50 @@ package scanner
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
+
+// maxEnvFile is as much of a .env as is read: a site user can put a huge
+// file there, or a symlink to /dev/zero.
+const maxEnvFile = 1 << 20
+
+// readSiteFile reads at most max bytes of the regular file at path, in a
+// directory a site user can write to, and returns it with the file's own
+// information: never through a symlink at its end (O_NOFOLLOW), never a
+// FIFO or a device, and only the file that was looked at (same device and
+// inode once open).
+func readSiteFile(path string, max int64) ([]byte, os.FileInfo, error) {
+	want, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !want.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	// O_NONBLOCK: a FIFO swapped in since the Lstat must not block.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	got, err := f.Stat()
+	if err != nil || !got.Mode().IsRegular() || !os.SameFile(got, want) {
+		return nil, nil, fmt.Errorf("%s changed while it was opened", path)
+	}
+	// A regular file: back to blocking reads.
+	if rc, err := f.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) { _ = syscall.SetNonblock(int(fd), false) })
+	}
+	data, err := io.ReadAll(io.LimitReader(f, max))
+	if err != nil {
+		return nil, nil, err
+	}
+	return data, got, nil
+}
 
 // checkCredentialExposure scans web roots for exposed secrets (.env, .git, SSH keys).
 func checkCredentialExposure() []Finding {
@@ -19,10 +59,11 @@ func checkCredentialExposure() []Finding {
 	for _, root := range webRoots {
 		// Check .env files with world-readable permissions
 		envPath := filepath.Join(root, ".env")
-		if info, err := os.Stat(envPath); err == nil {
+		// The file itself, never one a symlink points to (see readSiteFile).
+		if info, err := os.Lstat(envPath); err == nil && info.Mode().IsRegular() {
 			if info.Mode()&0004 != 0 {
-				content, _ := os.ReadFile(envPath)
-				if containsSensitiveKeys(string(content)) {
+				content, info, err := readSiteFile(envPath, maxEnvFile)
+				if err == nil && info.Mode()&0004 != 0 && containsSensitiveKeys(string(content)) {
 					envCount++
 					findings = append(findings, Finding{
 						Category:       "credentials",

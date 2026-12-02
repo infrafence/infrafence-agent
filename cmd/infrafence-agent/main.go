@@ -248,6 +248,9 @@ func runAgent() {
 
 	// Deploy recovery script for systemd ExecStartPre (self-heals corrupted binaries)
 	updater.DeployRecoveryScript()
+	// Units installed before the memory ceiling get it (after the line above:
+	// both edit the unit)
+	updater.EnsureMemoryLimits()
 
 	// Saved iptables rulesets restore at boot although they reference the agent's ipsets (bootsets.go);
 	// in the background: a wedged systemctl never holds up the start
@@ -1542,11 +1545,11 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		webRoots := malware.DetectWebRoots(malwareCustomPaths)
 		for _, filePath := range sync.QuarantinePending {
 			log.Printf("[quarantine] processing request: %s", filePath)
-			err := malware.ValidateQuarantinePath(filePath, webRoots)
+			target, err := malware.ValidateQuarantinePath(filePath, webRoots)
 			if err != nil {
 				err = fmt.Errorf("refused: %w", err)
 			} else {
-				_, err = malware.QuarantineFile(filePath)
+				_, err = malware.QuarantineFile(target)
 			}
 			if err != nil {
 				log.Printf("[quarantine] failed to quarantine %s: %v", filePath, err)

@@ -571,7 +571,7 @@ func nginxBlocksToLogPathInfos(blocks []nginxBlock, mountMap map[string]string) 
 		for _, lp := range block.logPaths {
 			hostPath := lp
 			if mountMap != nil {
-				hostPath = resolveDockerMount(lp, mountMap)
+				hostPath = hostPathInMount(lp, mountMap) // inside a mount, without a symlink out of it
 				if hostPath == "" {
 					continue
 				}
@@ -1202,7 +1202,9 @@ func detectDockerLogInfo() ([]LogPathInfo, map[string]bool) {
 				continue
 			}
 			for _, e := range entries {
-				if e.IsDir() {
+				// Regular files only: the container writes to the mount,
+				// and a symlink or a FIFO there must not be followed.
+				if !e.Type().IsRegular() {
 					continue
 				}
 				lower := strings.ToLower(e.Name())
@@ -1259,6 +1261,8 @@ func dockerBindMounts(containerID string) map[string]string {
 // resolveDockerMount translates a container-internal file path to its host bind-mount path.
 // Uses longest-prefix matching across the mount table. Returns "" if no mount covers the path.
 func resolveDockerMount(containerPath string, mounts map[string]string) string {
+	// Cleaned first: "/var/log/nginx/../../../etc/x" is /etc/x, in no mount.
+	containerPath = filepath.Clean(containerPath)
 	type kv struct{ k, v string }
 	pairs := make([]kv, 0, len(mounts))
 	for k, v := range mounts {
@@ -1591,12 +1595,45 @@ func (w *WebWatcher) cleanupLoop() {
 	}
 }
 
+// Some access logs are in directories a site user writes to (/home/*/logs):
+// the tail reads at most maxTailRead bytes at a time, and a line that has
+// no end after maxTailLine bytes is dropped, so a huge or sparse file
+// cannot exhaust the agent's memory.
+const (
+	maxTailRead = 2 * floodBacklogBytes
+	maxTailLine = 1 << 20
+)
+
+// openLogFile opens the access log at path for reading: a regular file
+// only, so a FIFO (which would block) or a device such as /dev/zero put
+// in its place is refused.
+func openLogFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	// A regular file: back to blocking reads.
+	if rc, err := f.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) { _ = syscall.SetNonblock(int(fd), false) })
+	}
+	return f, nil
+}
+
+// testHookCaughtUp runs, in tests only, when a tail has read a backlog to
+// its end.
+var testHookCaughtUp func(logPath string)
+
 // tailWithContext follows a single access log file, respecting context cancellation.
 func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error {
 	if name, ok := strings.CutPrefix(logPath, containerLogPrefix); ok {
 		return w.tailContainer(ctx, logPath, name)
 	}
-	f, err := os.Open(logPath)
+	f, err := openLogFile(logPath)
 	if err != nil {
 		return err
 	}
@@ -1621,6 +1658,10 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 	defer ticker.Stop()
 
 	var partial string
+	// skipLine: the end of a line dropped as too long is still to come.
+	// catchingUp: the tail is reading lines of the past (a replay, a tail
+	// held up), over as many reads as that takes.
+	skipLine, catchingUp := false, replay
 
 	for {
 		select {
@@ -1642,13 +1683,17 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 			continue
 		}
 
-		readF, err := os.Open(logPath)
+		readF, err := openLogFile(logPath)
 		if err != nil {
 			return err
 		}
 
 		readF.Seek(offset, io.SeekStart)
-		buf := make([]byte, size-offset)
+		if size-offset > floodBacklogBytes {
+			catchingUp = true
+		}
+		// The rest, if more, on the next ticks.
+		buf := make([]byte, min(size-offset, maxTailRead))
 		n, err := io.ReadFull(readF, buf)
 		readF.Close()
 
@@ -1658,10 +1703,19 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 
 			// Lines of the past read at once (a replay, a tail that was held
 			// up) would all count as this second's requests for http_flood.
-			backlog := replay || n > floodBacklogBytes
-			replay = false
+			backlog := catchingUp
+			if offset >= size {
+				catchingUp = false
+			}
 			if backlog {
 				w.setFloodBacklog(logPath, true)
+			}
+			if skipLine {
+				if idx := strings.IndexByte(partial, '\n'); idx < 0 {
+					partial = ""
+				} else {
+					partial, skipLine = partial[idx+1:], false
+				}
 			}
 			for {
 				idx := strings.IndexByte(partial, '\n')
@@ -1671,8 +1725,15 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 				w.processLine(logPath, partial[:idx])
 				partial = partial[idx+1:]
 			}
+			if len(partial) > maxTailLine {
+				// No access log line is that long: dropped, up to its end.
+				partial, skipLine = "", true
+			}
 			if backlog {
 				w.setFloodBacklog(logPath, false)
+				if !catchingUp && testHookCaughtUp != nil {
+					testHookCaughtUp(logPath)
+				}
 			}
 		}
 

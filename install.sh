@@ -854,6 +854,17 @@ install_service_systemd() {
     # systemd services do not inherit shell exports, so we must declare it explicitly.
     local ssl_ca_env="${_SSL_CA_ENV:-}"
 
+    # Memory ceiling: a runaway agent (or a YARA scan it runs) is restarted
+    # by systemd instead of pressing on the host's memory. A busy server runs
+    # the agent in 100-310 MB. systemd before 231 (CentOS 7) knows only
+    # MemoryLimit=. The agent adds the same lines to units installed before.
+    local mem_limits=$'MemoryHigh=1G\nMemoryMax=2G'
+    local sd_version
+    sd_version=$(systemctl --version 2>/dev/null | awk 'NR==1 && $1=="systemd" {print $2+0}')
+    if [[ -n "$sd_version" && "$sd_version" -gt 0 && "$sd_version" -lt 231 ]]; then
+        mem_limits="MemoryLimit=2G"
+    fi
+
     cat > "$service_file" <<EOF
 [Unit]
 Description=InfraFence Security Agent
@@ -865,6 +876,7 @@ Wants=network-online.target
 Type=simple
 ExecStartPre=${INSTALL_DIR}/infrafence-agent-recover.sh
 ExecStart=${INSTALL_DIR}/${BINARY_NAME} start
+${mem_limits}
 Restart=always
 RestartSec=10
 StandardOutput=journal

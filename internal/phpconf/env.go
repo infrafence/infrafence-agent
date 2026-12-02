@@ -36,7 +36,17 @@ func RootedEnv(root string) Env { return hostEnv{root: root} }
 // site owner put in place of a .user.ini is refused, never read or waited
 // on.
 func (e hostEnv) ReadFile(p string) ([]byte, error) {
-	f, err := os.OpenFile(e.root+p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	return e.readFile(p, 0)
+}
+
+// ReadSiteFile is ReadFile for a file in a directory a site user writes
+// to (a .user.ini): a symlink there is not followed either.
+func (e hostEnv) ReadSiteFile(p string) ([]byte, error) {
+	return e.readFile(p, syscall.O_NOFOLLOW)
+}
+
+func (e hostEnv) readFile(p string, flags int) ([]byte, error) {
+	f, err := os.OpenFile(e.root+p, os.O_RDONLY|syscall.O_NONBLOCK|flags, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +100,20 @@ func (e hostEnv) Run(name string, args ...string) (string, error) {
 
 // maxFileSize bounds what is read from one configuration file.
 const maxFileSize = 1 << 20
+
+// readSiteSmall is readSmall for a file a site user owns: through the
+// environment's ReadSiteFile when it has one (never through a symlink).
+func readSiteSmall(env Env, p string) (string, bool) {
+	se, ok := env.(interface{ ReadSiteFile(string) ([]byte, error) })
+	if !ok {
+		return readSmall(env, p)
+	}
+	b, err := se.ReadSiteFile(p)
+	if err != nil || len(b) > maxFileSize {
+		return "", false
+	}
+	return string(b), true
+}
 
 func readSmall(env Env, p string) (string, bool) {
 	b, err := env.ReadFile(p)

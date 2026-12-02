@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -203,6 +204,96 @@ func DeployRecoveryScript() {
 	} else {
 		log.Printf("[updater] systemd service updated with ExecStartPre recovery")
 	}
+}
+
+// agentUnitFile is the agent's systemd unit, as install.sh writes it.
+var agentUnitFile = "/etc/systemd/system/infrafence-agent.service"
+
+// EnsureMemoryLimits gives the agent's systemd unit a memory ceiling when
+// it has none, so that a runaway agent (or a YARA scan it runs) is
+// restarted by systemd instead of pressing on the host's memory. install.sh
+// writes the same lines in new units; this brings them to units installed
+// before, at the first start of an updated agent. A ceiling already set,
+// by install.sh or by the administrator, is left as it is.
+func EnsureMemoryLimits() {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return
+	}
+	// A unit that is a symlink (the administrator's) is left as it is: the
+	// rename below would replace the link.
+	if fi, err := os.Lstat(agentUnitFile); err != nil || !fi.Mode().IsRegular() {
+		return
+	}
+	data, err := os.ReadFile(agentUnitFile)
+	if err != nil {
+		return
+	}
+	content, changed := withMemoryLimits(string(data), systemdVersion())
+	if !changed {
+		return
+	}
+	tmp := agentUnitFile + ".infrafence-tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0644); err != nil {
+		log.Printf("[updater] failed to update service file: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, agentUnitFile); err != nil {
+		os.Remove(tmp)
+		log.Printf("[updater] failed to update service file: %v", err)
+		return
+	}
+	if err := exec.Command("systemctl", "daemon-reload").Run(); err != nil {
+		log.Printf("[updater] daemon-reload failed: %v", err)
+	} else {
+		log.Printf("[updater] systemd service updated with a memory ceiling")
+	}
+}
+
+// withMemoryLimits returns unit with the memory ceiling added after its
+// ExecStart= line, and whether it changed: not when the unit sets a memory
+// limit already, or has no ExecStart= line. systemd before 231 (CentOS 7)
+// knows only MemoryLimit=.
+func withMemoryLimits(unit string, systemdVersion int) (string, bool) {
+	lines := strings.SplitAfter(unit, "\n")
+	at := -1
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		for _, k := range []string{"MemoryMax=", "MemoryHigh=", "MemoryLimit="} {
+			if strings.HasPrefix(t, k) {
+				return unit, false
+			}
+		}
+		if at < 0 && strings.HasPrefix(t, "ExecStart=") {
+			at = i
+		}
+	}
+	// An ExecStart= continued on the next line (an administrator's edit):
+	// left alone rather than split.
+	if at < 0 || strings.HasSuffix(strings.TrimSpace(lines[at]), `\`) {
+		return unit, false
+	}
+	add := "MemoryHigh=1G\nMemoryMax=2G\n"
+	if systemdVersion > 0 && systemdVersion < 231 {
+		add = "MemoryLimit=2G\n"
+	}
+	if !strings.HasSuffix(lines[at], "\n") {
+		lines[at] += "\n"
+	}
+	return strings.Join(lines[:at+1], "") + add + strings.Join(lines[at+1:], ""), true
+}
+
+// systemdVersion is systemd's version number ("systemd 252 (...)"), or 0.
+func systemdVersion() int {
+	out, err := exec.Command("systemctl", "--version").Output()
+	if err != nil {
+		return 0
+	}
+	f := strings.Fields(string(out))
+	if len(f) < 2 || f[0] != "systemd" {
+		return 0
+	}
+	v, _ := strconv.Atoi(f[1])
+	return v
 }
 
 // CheckRecoveryMarker checks if the recovery script restored the binary

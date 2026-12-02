@@ -459,7 +459,7 @@ func siteOverrides(env Env) []SiteOverride {
 	}
 	if env.Exists("/usr/local/cpanel") {
 		for _, f := range limit(env.Glob("/home/*/public_html/.user.ini"), 2000) {
-			if c, ok := readSmall(env, f); ok {
+			if c, ok := readSiteSmall(env, f); ok {
 				site := path.Base(path.Dir(path.Dir(f)))
 				out = append(out, SiteOverride{Site: site, File: f, Panel: panelCPanel, Settings: parseINI(f, c)})
 			}
