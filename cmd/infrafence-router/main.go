@@ -119,16 +119,18 @@ func register(args []string) error {
 	if *tokenFile != "" {
 		var r io.Reader = os.Stdin
 		if *tokenFile != "-" {
-			if st, err := os.Lstat(*tokenFile); err != nil {
-				return err
-			} else if !st.Mode().IsRegular() {
-				return fmt.Errorf("%s is not a regular file", *tokenFile)
-			}
-			f, err := os.Open(*tokenFile)
+			// Opened once, never through a symlink nor waiting on a FIFO,
+			// and checked as opened (no window between a check and the open).
+			f, err := os.OpenFile(*tokenFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				return err
 			}
 			defer f.Close()
+			if st, err := f.Stat(); err != nil {
+				return err
+			} else if !st.Mode().IsRegular() {
+				return fmt.Errorf("%s is not a regular file", *tokenFile)
+			}
 			r = f
 		}
 		b, err := io.ReadAll(io.LimitReader(r, 4096))

@@ -5,7 +5,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -92,17 +91,6 @@ func (a *agent) writeStatus() {
 	if err := writeFileAtomic(statusPath, append(data, '\n'), 0o644); err != nil {
 		log.Printf("[status] %v", err)
 	}
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }
 
 // metrics are memory and overlay (flash) use; CPU is the load average.
