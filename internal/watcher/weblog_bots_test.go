@@ -12,10 +12,10 @@ func TestBotLiteralIndex(t *testing.T) {
 	w.UpdateBotFingerprints([]BotFingerprintInput{
 		{Slug: "googlebot", Pattern: `Googlebot\/`, IsRegex: true},
 		{Slug: "wget", Pattern: `[wW]get`, IsRegex: true},
-		{Slug: "claudebot", Pattern: "ClaudeBot"},
+		{Slug: "amazonbot", Pattern: "Amazonbot"},
 	})
 	for _, b := range w.botFingerprints {
-		want := map[string]string{"googlebot": "googlebot/", "wget": "", "claudebot": "claudebot"}[b.Slug]
+		want := map[string]string{"googlebot": "googlebot/", "wget": "", "amazonbot": "amazonbot"}[b.Slug]
 		if b.lit != want {
 			t.Errorf("%s: literal prefix %q, want %q", b.Slug, b.lit, want)
 		}
@@ -46,10 +46,10 @@ func TestBotFingerprintsNeverMatchBrowsers(t *testing.T) {
 		{Slug: "chrome", Pattern: `Chrome\/\d+`, IsRegex: true, Action: "block"},
 		{Slug: "mobile", Pattern: "Mobile/15E148", Action: "block"},
 		{Slug: "gptbot", Pattern: "GPTBot", IsRegex: true, Action: "block"},
-		{Slug: "claudebot", Pattern: "ClaudeBot", Action: "block"},
+		{Slug: "amazonbot", Pattern: "Amazonbot", Action: "block"},
 	})
 	if len(w.botFingerprints) != 2 {
-		t.Fatalf("%d fingerprints kept, want 2 (GPTBot, ClaudeBot)", len(w.botFingerprints))
+		t.Fatalf("%d fingerprints kept, want 2 (GPTBot, Amazonbot)", len(w.botFingerprints))
 	}
 	for _, b := range w.botFingerprints {
 		for _, ua := range uapattern.Browsers {

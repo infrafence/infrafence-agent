@@ -58,7 +58,7 @@ func TestGeneratorsKeepGoodPatterns(t *testing.T) {
 		{Pattern: `GPTBot`, IsRegex: true},
 		{Pattern: `AdsBot-Google([^-]|$)`, IsRegex: true},
 		{Pattern: `^Mozilla\/5\.0 \(compatible; Yahoo`, IsRegex: true},
-		{Pattern: "Claude-Web"},
+		{Pattern: "Meta-ExternalAgent"},
 		{Pattern: "Some Bot 1.0"},
 		{Pattern: "XBot\"\nErrorLog \"|id\"", IsRegex: true},
 		{Pattern: "GPTBot", IsRegex: true}, // a duplicate
@@ -67,7 +67,7 @@ func TestGeneratorsKeepGoodPatterns(t *testing.T) {
 	want := "\"~*GPTBot\"    1;\n" +
 		"\"~*AdsBot-Google([^-]|$)\"    1;\n" +
 		"\"~*^Mozilla\\/5\\.0 \\(compatible; Yahoo\"    1;\n" +
-		"\"~*Claude-Web\"    1;\n" +
+		"\"~*Meta-ExternalAgent\"    1;\n" +
 		"\"~*Some Bot 1\\.0\"    1;\n"
 	if nginx != want {
 		t.Errorf("nginx:\n%s\nwant:\n%s", nginx, want)

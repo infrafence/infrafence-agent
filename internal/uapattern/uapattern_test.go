@@ -39,7 +39,7 @@ func TestCheckAcceptsBotPatterns(t *testing.T) {
 		{`Googlebot\/`, true}, {`bingbot`, true}, {`GPTBot`, true}, {`[cC]laude[bB]ot`, true},
 		{`AdsBot-Google([^-]|$)`, true}, {`^Mozilla\/5\.0 \(compatible; Yahoo`, true},
 		{`python-requests`, true}, {`[wW]get`, true}, {`^curl`, true}, {`AHC\/`, true},
-		{`^BW\/`, true}, {"ClaudeBot", false}, {"anthropic-ai", false}, {"Bytespider", false},
+		{`^BW\/`, true}, {"Amazonbot", false}, {"PerplexityBot", false}, {"Bytespider", false},
 		{"Let's Encrypt", true}, {`HeadlessChrome`, true}, {`Chrome-Lighthouse`, true},
 	} {
 		if err := Check(p.pattern, p.regex); err != nil {

@@ -120,8 +120,8 @@ func TestParseDropsUnsafeEntries(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Pattern != "GPTBot" {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
-	ai, err := ParseAIRobots([]byte(`{"ClaudeBot":{},"Dot":{}," ":{}}`))
-	if err != nil || len(ai) != 1 || ai[0].Name != "ClaudeBot" {
+	ai, err := ParseAIRobots([]byte(`{"Amazonbot":{},"Dot":{}," ":{}}`))
+	if err != nil || len(ai) != 1 || ai[0].Name != "Amazonbot" {
 		t.Fatalf("got %+v, err %v", ai, err)
 	}
 }
