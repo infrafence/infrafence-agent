@@ -2348,9 +2348,17 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			fps, err := intel.FetchBotFingerprints(ctx)
 			cancel()
+			if err == nil {
+				err = intel.CheckBotUpdate(bots, fps)
+			}
+			if errors.Is(err, intel.ErrListRefused) {
+				// The list in use stays; the next attempt is a day later.
+				botsAt = time.Now()
+			}
 			if err != nil {
-				log.Printf("[bots] download: %v", err)
+				log.Printf("[bots] download: %v (the list in use is kept)", err)
 			} else {
+				bots = fps
 				botsAt = time.Now()
 				if err := intel.SaveCache("bot_fingerprints.json", fps); err != nil {
 					log.Printf("[bots] cache: %v", err)

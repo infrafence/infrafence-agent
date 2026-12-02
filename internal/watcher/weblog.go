@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/proxysites"
+	"github.com/infrafence/infrafence-agent/internal/uapattern"
 )
 
 // EventFunc is called when a suspicious event is detected (may or may not result in a ban).
@@ -2866,7 +2867,20 @@ type BotFingerprintInput struct {
 
 // UpdateBotFingerprints compiles and stores bot fingerprint rules from the panel.
 // Also persists the raw inputs to /etc/infrafence/bot_fingerprints.json for cache reload on restart.
+// A pattern that would match ordinary browsers, or too short to name one
+// bot (uapattern.Check), is left out: whatever its action, it would act on
+// every visitor.
 func (w *WebWatcher) UpdateBotFingerprints(fps []BotFingerprintInput) {
+	kept := make([]BotFingerprintInput, 0, len(fps))
+	for _, fp := range fps {
+		if err := uapattern.Check(fp.Pattern, fp.IsRegex); err != nil {
+			uapattern.LogRefused("webwatcher", fp.Pattern, err)
+			continue
+		}
+		kept = append(kept, fp)
+	}
+	fps = kept
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
