@@ -4,13 +4,15 @@
 # bans on, it must get no port_scan event and no ban. The same address
 # sweeping 20 closed ports while it holds a connection to port 21 is still a
 # port scan, and banned. Pure-FTPd (cPanel's FTP server) on Debian/Ubuntu,
-# vsftpd on the RHEL family; the client is namespace c7 (100.64.7.2).
+# vsftpd on the RHEL family; the client is namespace c7 (198.18.8.2: an
+# address the agent may ban, not one of the reserved or shared ranges, such
+# as 100.64.0.0/10, that it never reports or bans).
 # Adds "ftp=... ftp_scan=..." to EXTRA_RESULT and sets EXTRA_FAIL on a
 # failure; reported as skip where the FTP server or curl's FTP is missing.
 
 R_FTP=fail R_FTP_SCAN=fail
 FTP_API=http://127.0.0.1:8080
-FTP_HOST=100.64.7.1 FTP_CLIENT=100.64.7.2 FTP_USER=ftptest FTP_PASS=Ftp-test-4821
+FTP_HOST=198.18.8.1 FTP_CLIENT=198.18.8.2 FTP_USER=ftptest FTP_PASS=Ftp-test-4821
 ftp_sync() { curl -s -X POST -d "$1" "$FTP_API/set-sync" >/dev/null; }
 ftp_syncs() { local n; n=$(curl -s "$FTP_API/state" | grep -o '"syncs":[0-9]*' | cut -d: -f2); echo "${n:-0}"; }
 ftp_scan_event() { curl -s "$FTP_API/state" | grep -o "{\"type\":\"port_scan\",\"severity\":\"[a-z]*\",\"source_ip\":\"$FTP_CLIENT\"[^}]*}" | tail -1; }

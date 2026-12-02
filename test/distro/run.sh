@@ -44,6 +44,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-s -w -X main.version
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/mockapi" ./test/distro/mockapi || exit 1
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/mkmmdb" ./test/distro/mkmmdb || exit 1
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/auditcheck" ./test/distro/auditcheck || exit 1
+CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/mkwtmp" ./test/distro/mkwtmp || exit 1
 cp install.sh audit.sh test/distro/*.sh "$work/"
 
 want=("$@")
