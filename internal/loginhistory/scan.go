@@ -24,6 +24,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -34,6 +35,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -358,17 +360,34 @@ func (s *scanner) scanAuthFiles(ctx context.Context, globs []string) {
 	}
 }
 
+// openRegular opens path for reading if, as opened, it is a regular file:
+// never through a symlink nor waiting on a FIFO swapped in after files()
+// listed it.
+func openRegular(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		if err == nil {
+			err = fmt.Errorf("%s is not a regular file", path)
+		}
+		return nil, nil, err
+	}
+	if rc, err := f.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) { _ = syscall.SetNonblock(int(fd), false) })
+	}
+	return f, fi, nil
+}
+
 // openLimited opens a log file for reading: the newest max bytes of a plain
 // file (from the first full line), the first max decompressed bytes of a
 // gzipped one.
 func (s *scanner) openLimited(path string, max int64) (io.Reader, func(), time.Time, error) {
-	f, err := os.Open(path)
+	f, fi, err := openRegular(path)
 	if err != nil {
-		return nil, nil, time.Time{}, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
 		return nil, nil, time.Time{}, err
 	}
 	s.res.Files++
@@ -539,15 +558,11 @@ func (s *scanner) scanWtmp(ctx context.Context, globs []string) int {
 }
 
 func (s *scanner) scanWtmpFile(path string) error {
-	f, err := os.Open(path)
+	f, fi, err := openRegular(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
 	s.res.Files++
 	var r io.Reader = f
 	if strings.HasSuffix(path, ".gz") {
