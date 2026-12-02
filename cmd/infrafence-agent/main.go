@@ -2324,6 +2324,8 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 	intelState.Unlock()
 	applyThreatIntel()
 	setDownloadedBots(webW, bots)
+	// The last list refused only for its change, and how many days in a row.
+	refusedKey, refusedDays := "", 0
 
 	for {
 		if time.Since(feedsAt) >= intel.RefreshInterval {
@@ -2350,6 +2352,20 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 			cancel()
 			if err == nil {
 				err = intel.CheckBotUpdate(bots, fps)
+				if errors.Is(err, intel.ErrBotChange) {
+					if key := intel.BotListKey(fps); key == refusedKey {
+						refusedDays++
+					} else {
+						refusedKey, refusedDays = key, 1
+					}
+					if refusedDays >= intel.BotRefusalsToAccept {
+						log.Printf("[bots] the same bot list was downloaded %d days in a row: taken despite its change (%v)", refusedDays, err)
+						err = nil
+					}
+				}
+			}
+			if err == nil {
+				refusedKey, refusedDays = "", 0
 			}
 			if errors.Is(err, intel.ErrListRefused) {
 				// The list in use stays; the next attempt is a day later.

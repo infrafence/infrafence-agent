@@ -447,6 +447,9 @@ func writeConfig(path, content string) error {
 	if err == nil {
 		err = f.Chmod(0644)
 	}
+	if err == nil {
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -457,6 +460,32 @@ func writeConfig(path, content string) error {
 		os.Remove(tmp)
 	}
 	return err
+}
+
+// RepairUABlock replaces the UA blocking file of wsType ("nginx" or
+// "apache") with an empty list when it is not one this version could have
+// written (an earlier version wrote patterns as they came: such a file may
+// hold any directive), then tests and reloads. It does nothing when the
+// file is absent or valid; called when there is no list to write.
+func RepairUABlock(wsType string, report EventReporter) error {
+	switch wsType {
+	case "nginx":
+		data, err := os.ReadFile(nginxBlocklist)
+		if err != nil || checkNginxBlocklist(string(data)) == nil {
+			return nil
+		}
+		log.Printf("[ua-block] %s is not a list this agent writes: replaced with an empty one", nginxBlocklist)
+		return UpdateNginxUABlocklist(nil, report)
+	case "apache":
+		confPath, _ := apacheConfPath()
+		data, err := os.ReadFile(confPath)
+		if err != nil || checkApacheConf(string(data)) == nil {
+			return nil
+		}
+		log.Printf("[ua-block] %s is not a file this agent writes: replaced with an empty one", confPath)
+		return UpdateApacheUABlock(nil, report)
+	}
+	return nil
 }
 
 // ─── Nginx config helpers ────────────────────────────────────────────────────
@@ -624,12 +653,16 @@ func RemoveApacheUABlock() error {
 		os.Remove(apacheSentinel)
 		return nil // nothing of ours
 	}
+	if checkApacheConf(string(content)) != nil {
+		// Not one this version could have written: never put it back.
+		content = []byte(apacheConfHeader)
+	}
 	if useA2enconf {
 		exec.Command("a2disconf", "infrafence-ua-block").Run() //nolint:errcheck
 	}
 	os.Remove(confPath)
 	if out, err := exec.Command("apachectl", "-t").CombinedOutput(); err != nil {
-		os.WriteFile(confPath, content, 0644) //nolint:errcheck
+		writeConfig(confPath, string(content)) //nolint:errcheck
 		if useA2enconf {
 			exec.Command("a2enconf", "infrafence-ua-block").Run() //nolint:errcheck
 		}

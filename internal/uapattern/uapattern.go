@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"sync"
 )
@@ -129,7 +130,10 @@ func core(pattern string) string {
 //   - a backslash only before a character that both parsers keep as is and
 //     that PCRE reads as the escape Go's regexp does (not before a quote, a
 //     backslash, 't', 'r' or 'n', which nginx unescapes), never last;
-//   - no control character (newline, carriage return, NUL, tab).
+//   - no control character (newline, carriage return, NUL, tab);
+//   - no repetition of something that itself repeats or has alternatives
+//     ("(a+)+", "(a|ab)*"): Go's regexp runs in linear time, but Apache
+//     and nginx use PCRE, which backtracks, on every request's User-Agent.
 func ConfigSafe(pattern string) error {
 	if pattern == "" {
 		return errors.New("empty pattern")
@@ -154,7 +158,36 @@ func ConfigSafe(pattern string) error {
 			return fmt.Errorf("character %q not allowed in a web server pattern", c)
 		}
 	}
+	re, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return fmt.Errorf("not a valid pattern: %v", err)
+	}
+	if nestedRepeat(re, false) {
+		return errors.New("a repeated group that repeats itself (slow in PCRE)")
+	}
 	return nil
+}
+
+// nestedRepeat reports whether re has a repetition (*, +, ?, {n,m}) whose
+// operand contains another repetition or an alternation.
+func nestedRepeat(re *syntax.Regexp, inRepeat bool) bool {
+	switch re.Op {
+	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat:
+		if inRepeat {
+			return true
+		}
+		inRepeat = true
+	case syntax.OpAlternate:
+		if inRepeat {
+			return true
+		}
+	}
+	for _, sub := range re.Sub {
+		if nestedRepeat(sub, inRepeat) {
+			return true
+		}
+	}
+	return false
 }
 
 // logged: patterns already logged as refused, so each is logged once.

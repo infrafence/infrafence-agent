@@ -7,6 +7,8 @@ package intel
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -341,8 +343,26 @@ const (
 	minBotEntries = 200
 	// maxBotChange: an update that adds, removes or recategorizes more than
 	// this share of the previous list's entries is refused.
-	maxBotChange = 0.5
+	maxBotChange = 0.25
+	// BotRefusalsToAccept: a list refused only for its change, downloaded
+	// the same this many days in a row, is taken (upstream really moved
+	// on; a poisoned list is usually reverted within a day).
+	BotRefusalsToAccept = 3
 )
+
+// ErrBotChange marks a refusal for too large a change only (see
+// BotRefusalsToAccept).
+var ErrBotChange = errors.New("too large a change")
+
+// BotListKey identifies a bot list's content, to tell the same refused
+// list downloaded again from another one.
+func BotListKey(fps []watcher.BotFingerprintInput) string {
+	h := sha256.New()
+	for _, fp := range fps {
+		fmt.Fprintf(h, "%s\x00%s\x00%s\x00%v\n", fp.Pattern, fp.Category, fp.Action, fp.IsRegex)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // CheckBotUpdate reports why next must not replace prev, the bot list in
 // use (nil when it may): too few entries, or too large a change. The error
@@ -378,7 +398,7 @@ func CheckBotUpdate(prev, next []watcher.BotFingerprintInput) error {
 		}
 	}
 	if float64(changed) > maxBotChange*float64(len(old)) {
-		return fmt.Errorf("%w: %d of %d entries changed (at most %.0f%% at once)", ErrListRefused, changed, len(old), maxBotChange*100)
+		return fmt.Errorf("%w: %w: %d of %d entries changed (at most %.0f%% at once)", ErrListRefused, ErrBotChange, changed, len(old), maxBotChange*100)
 	}
 	return nil
 }

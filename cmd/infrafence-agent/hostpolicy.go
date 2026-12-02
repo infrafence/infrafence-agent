@@ -125,8 +125,12 @@ func applyWebserverChanges(client *api.Client, wsType string, blockFps []webserv
 	}
 
 	// UA blocking needs at least one bot with a "block" action; otherwise
-	// there is nothing to enforce and no reason to edit the config.
+	// there is nothing to enforce and no reason to edit the config, beyond
+	// emptying a file an earlier version wrote with unchecked patterns.
 	if len(blockFps) == 0 {
+		if err := webserver.RepairUABlock(wsType, report); err != nil {
+			log.Printf("[ua-block] %s repair error: %v", wsType, err)
+		}
 		return
 	}
 	switch wsType {

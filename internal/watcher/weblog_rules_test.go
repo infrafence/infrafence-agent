@@ -7,15 +7,20 @@ import (
 
 func TestIsStaticResource(t *testing.T) {
 	for uri, want := range map[string]bool{
-		"/wp-content/themes/x/style.css?ver=6.4":   true,
-		"/assets/app.min.js?v=123&x=union+select":  true,
-		"/img/a.png":                                true,
+		"/wp-content/themes/x/style.css?ver=6.4":  true,
+		"/assets/app.min.js?v=123&x=union+select": true,
+		"/img/a.png": true,
 		"/wp-content/uploads/2026/12/wso.php?c=id": false,
-		"/wp-content/uploads/x/":                    false,
-		"/index.php/a.css?id=1 union select 1":      false,
-		"/static/../../etc/passwd.css":              false,
-		"/media/x.php.jpg":                          false,
-		"/static/page":                              false,
+		"/wp-content/uploads/x/":                   false,
+		"/index.php/a.css?id=1 union select 1":     false,
+		"/static/../../etc/passwd.css":             false,
+		"/media/x.php.jpg":                         false,
+		"/static/page":                             false,
+		"/x.phtml/a.css":                           false,
+		"/cgi-bin/foo.cgi/a.png":                   false,
+		"/a.jsp;.css":                              false,
+		"/files/report.docx":                       true,
+		"/img/plan.png":                            true,
 	} {
 		if got := isStaticResource(uri); got != want {
 			t.Errorf("isStaticResource(%q) = %v", uri, got)
@@ -152,13 +157,17 @@ func TestRuleDomain(t *testing.T) {
 		"203.0.113.5":          "",
 		"":                     "",
 	} {
-		if got := w.ruleDomain(in); got != want {
+		if got := w.ruleDomain("/var/log/a.log", in); got != want {
 			t.Errorf("ruleDomain(%q) = %q, want %q", in, got, want)
 		}
 	}
-	// With no known names, the name is only normalized.
+	// With no known names, or on a log whose sites are not known, the name
+	// is only normalized.
 	w2 := NewWebWatcher(nil, nil, nil, nil)
-	if got := w2.ruleDomain("Other.ORG:80"); got != "other.org" {
+	if got := w2.ruleDomain("/var/log/x.log", "Other.ORG:80"); got != "other.org" {
+		t.Errorf("got %q", got)
+	}
+	if got := w.ruleDomain("/var/log/other_vhosts_access.log", "Unlisted.example.net"); got != "unlisted.example.net" {
 		t.Errorf("got %q", got)
 	}
 }

@@ -149,8 +149,21 @@ func TestCheckBotUpdate(t *testing.T) {
 	if err := CheckBotUpdate(prev, botList(1000, "ai-crawler")); !errors.Is(err, ErrListRefused) {
 		t.Errorf("every entry recategorized: %v", err)
 	}
-	half := append(botList(400, "crawler"), botList(1000, "ai-crawler")[400:]...)
+	half := append(botList(700, "crawler"), botList(1000, "ai-crawler")[700:]...)
 	if err := CheckBotUpdate(prev, half); !errors.Is(err, ErrListRefused) {
-		t.Errorf("600 of 1000 recategorized: %v", err)
+		t.Errorf("300 of 1000 recategorized: %v", err)
+	}
+}
+
+func TestBotListKey(t *testing.T) {
+	a, b := botList(300, "crawler"), botList(300, "seo")
+	if BotListKey(a) != BotListKey(botList(300, "crawler")) || BotListKey(a) == BotListKey(b) {
+		t.Error("BotListKey")
+	}
+	if err := CheckBotUpdate(a, b); !errors.Is(err, ErrBotChange) {
+		t.Errorf("a full recategorization: %v, want ErrBotChange", err)
+	}
+	if err := CheckBotUpdate(a, botList(100, "crawler")); errors.Is(err, ErrBotChange) {
+		t.Error("a short list is not a change refusal")
 	}
 }

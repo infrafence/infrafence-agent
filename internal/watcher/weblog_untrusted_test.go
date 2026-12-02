@@ -136,3 +136,23 @@ func TestUserControlled(t *testing.T) {
 		t.Error("a missing file is not trusted")
 	}
 }
+
+// Forged lines with made-up addresses raise a bounded number of events,
+// and do not touch the real threshold counters.
+func TestUntrustedLogEventBudget(t *testing.T) {
+	r := &recorder{}
+	user := LogPathInfo{Path: "/home/u/logs/access.log", Server: "apache", Untrusted: true}
+	w := r.watcher(user)
+	w.attempts["wp_login:203.0.113.1"] = []time.Time{time.Now()}
+	for i := range 500 {
+		w.processLine(user.Path, combinedLine(fmt.Sprintf("203.0.%d.%d", i/250, i%250+1), "GET", "/?id=1%20union%20select%201", 200, chromeUA))
+		w.processLine(user.Path, combinedLine(fmt.Sprintf("198.18.%d.%d", i/250, i%250+1), "POST", "/wp-login.php", 200, chromeUA))
+	}
+	events, bans := r.settle()
+	if len(bans) != 0 || len(events) > untrustedEventsPerMinute {
+		t.Errorf("%d events (at most %d), bans %v", len(events), untrustedEventsPerMinute, bans)
+	}
+	if len(w.attempts) != 1 {
+		t.Errorf("real counters touched: %d", len(w.attempts))
+	}
+}

@@ -187,6 +187,10 @@ type WebWatcher struct {
 	floodBacklog map[string]bool
 	onTimedBan TimedBanFunc
 	neverBan   func(ip string) bool
+	// untrustedAttempts: checkThresholdOnly's counters for the lines of
+	// Untrusted logs; untrustedBudget: their events per log and minute.
+	untrustedAttempts map[string][]time.Time
+	untrustedBudget   map[string]*eventBudget
 	// knownDomains: the names of domainMap (ruleDomain); nil to rebuild.
 	knownDomains map[string]bool
 	// noBanLine: the line being processed is from an Untrusted log; it
@@ -231,12 +235,51 @@ func isStaticResource(uriLower string) bool {
 	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
 		path = path[:idx]
 	}
-	if strings.Contains(path, ".php") || strings.Contains(path, "..") {
+	if hasScript(path) || strings.Contains(path, "..") {
 		return false
 	}
 	for _, ext := range staticExtensions {
 		if strings.HasSuffix(path, ext) {
 			return true
+		}
+	}
+	// Documents and media uploaded to a site, not in staticExtensions
+	// (http_flood counts them).
+	for _, ext := range staticDocExtensions {
+		if strings.HasSuffix(path, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// staticDocExtensions: more files served as they are, for isStaticResource.
+var staticDocExtensions = []string{
+	".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".csv", ".txt", ".rtf",
+	".bmp", ".tif", ".tiff", ".heic", ".wav", ".mov", ".m4a", ".m4v", ".7z", ".rar", ".wasm",
+}
+
+// scriptExtensions: a path element ending with one of these runs code
+// (".php" anywhere does, as ".php5" and ".php.jpg" may).
+var scriptExtensions = []string{".phtml", ".pht", ".phar", ".cgi", ".pl", ".py", ".asp", ".aspx", ".jsp", ".sh"}
+
+// hasScript reports whether the path (lower case, no query) names a
+// script anywhere in it ("/x.phtml/a.css" runs x.phtml), or has a ";"
+// path parameter.
+func hasScript(path string) bool {
+	if strings.Contains(path, ".php") || strings.Contains(path, ";") {
+		return true
+	}
+	for _, ext := range scriptExtensions {
+		for i := 0; i < len(path); {
+			j := strings.Index(path[i:], ext)
+			if j < 0 {
+				break
+			}
+			if end := i + j + len(ext); end == len(path) || path[end] == '/' {
+				return true
+			}
+			i += j + 1
 		}
 	}
 	return false
@@ -300,7 +343,15 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 		// custom path) that a login user can write to or swap is treated
 		// like the user areas' logs.
 		if !info.Untrusted && !strings.HasPrefix(info.Path, containerLogPrefix) && userControlled(info.Path) {
+			// Read by its real path: an Untrusted log is opened without
+			// following any symlink.
+			if real, err := filepath.EvalSymlinks(info.Path); err == nil {
+				info.Path = real
+			}
 			info.Untrusted = true
+		}
+		if info.Untrusted {
+			logUntrustedOnce(info.Path)
 		}
 		// The same file under two names (a symlink, /usr/local/apache/logs
 		// and /var/log/apache2 on cPanel) is read once: its requests would
@@ -532,6 +583,15 @@ func trustedLogPath(path string) bool {
 		if dir == "/" {
 			return true
 		}
+	}
+}
+
+var untrustedLogged sync.Map
+
+// logUntrustedOnce says, once per log, that its lines will not ban.
+func logUntrustedOnce(path string) {
+	if _, seen := untrustedLogged.LoadOrStore(path, true); !seen {
+		log.Printf("[webwatcher] %s: a site user can write to or replace this log; its requests raise events but never a ban", path)
 	}
 }
 
@@ -1917,6 +1977,10 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 		case <-ticker.C:
 		}
 
+		// A log found Untrusted since the tail started is read as one.
+		w.mu.Lock()
+		untrusted = untrusted || w.sources[logPath].Untrusted
+		w.mu.Unlock()
 		if untrusted {
 			fi, err = os.Lstat(logPath)
 		} else {
@@ -2735,7 +2799,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	now := time.Now()
 	// The per-site counters are keyed by the site, from the request's Host
 	// in some formats: normalized, and only a site this server has.
-	keyDomain := w.ruleDomain(entry.domain)
+	keyDomain := w.ruleDomain(logPath, entry.domain)
 
 	// ── Threshold → score: WP Login brute force ──
 	if entry.method == "POST" && strings.Contains(uriLower, "wp-login.php") && entry.status != 302 {
@@ -2894,12 +2958,12 @@ func (w *WebWatcher) processLine(logPath, line string) {
 }
 
 // ruleDomain is the site a per-site threshold counts a request for: the
-// domain logged with it, lower case, without a port or a trailing dot. A
-// name this server does not serve (when it knows which it serves) counts
-// with the requests of no site: a client that sends a different Host each
-// time cannot spread its attempts over as many counters. Must be called
-// with w.mu held.
-func (w *WebWatcher) ruleDomain(d string) string {
+// domain logged with it, lower case, without a port or a trailing dot. On
+// a log whose sites are known (domainMap), a name this server does not
+// serve counts with the requests of no site: a client that sends a
+// different Host each time cannot spread its attempts over as many
+// counters. Must be called with w.mu held.
+func (w *WebWatcher) ruleDomain(logPath, d string) string {
 	if d == "" {
 		return ""
 	}
@@ -2916,7 +2980,7 @@ func (w *WebWatcher) ruleDomain(d string) string {
 			}
 		}
 	}
-	if len(w.knownDomains) == 0 || w.knownDomains[d] {
+	if len(w.domainMap[logPath]) == 0 || len(w.knownDomains) == 0 || w.knownDomains[d] {
 		return d
 	}
 	// A wildcard name (*.example.com) covers its subdomains.
@@ -2953,7 +3017,7 @@ func isStaticAsset404(uriLower string) bool {
 	if i := strings.IndexAny(uriLower, "?#"); i >= 0 {
 		uriLower = uriLower[:i]
 	}
-	if strings.Contains(uriLower, ".php") {
+	if hasScript(uriLower) {
 		return false
 	}
 	// Common static asset extensions
@@ -2984,28 +3048,72 @@ func isStaticAsset404(uriLower string) bool {
 // Resets the counter after triggering so it can fire again. Caller must hold w.mu.
 func (w *WebWatcher) checkThresholdOnly(ip string, rule thresholdRule, now time.Time) bool {
 	key := rule.key + ":" + ip
+	attempts := w.attempts
 	if w.noBanLine {
-		// Counted apart: forged lines must not bring a real address to
-		// the threshold.
-		key = "untrusted:" + key
+		// Counted apart, in a map of their own: forged lines must not bring
+		// a real address to the threshold, nor fill (and so reset) the
+		// real counters.
+		if w.untrustedAttempts == nil || len(w.untrustedAttempts) >= maxUntrustedAttempts {
+			w.untrustedAttempts = make(map[string][]time.Time)
+		}
+		attempts = w.untrustedAttempts
 	}
 
 	// Clean old entries
 	var recent []time.Time
-	for _, t := range w.attempts[key] {
+	for _, t := range attempts[key] {
 		if now.Sub(t) <= rule.window {
 			recent = append(recent, t)
 		}
 	}
 	recent = append(recent, now)
-	w.attempts[key] = recent
+	attempts[key] = recent
 
 	if len(recent) >= rule.threshold {
 		// Reset counter so it can fire again for sustained attacks
-		w.attempts[key] = nil
+		attempts[key] = nil
 		return true
 	}
 	return false
+}
+
+const (
+	// maxUntrustedAttempts bounds the threshold counters of Untrusted
+	// logs' lines (cleared when full).
+	maxUntrustedAttempts = 10000
+	// untrustedEventsPerMinute bounds the events one Untrusted log raises:
+	// its lines can carry any number of made-up addresses.
+	untrustedEventsPerMinute = 30
+	// maxBotEventSeen: botEventSeen is cleared beyond this, even when its
+	// entries are recent.
+	maxBotEventSeen = 100000
+)
+
+// untrustedEventDue reports whether the Untrusted log logPath may raise one
+// more event this minute, and counts it. Must be called with w.mu held.
+func (w *WebWatcher) untrustedEventDue(logPath string) bool {
+	now := time.Now()
+	if w.untrustedBudget == nil {
+		w.untrustedBudget = make(map[string]*eventBudget)
+	}
+	b := w.untrustedBudget[logPath]
+	if b == nil || now.Sub(b.start) >= time.Minute {
+		if len(w.untrustedBudget) > maxUserLogs {
+			w.untrustedBudget = make(map[string]*eventBudget)
+		}
+		b = &eventBudget{start: now}
+		w.untrustedBudget[logPath] = b
+	}
+	if b.n >= untrustedEventsPerMinute {
+		return false
+	}
+	b.n++
+	return true
+}
+
+type eventBudget struct {
+	start time.Time
+	n     int
 }
 
 // ── WAF Configuration ───────────────────────────────────────────────
@@ -3153,9 +3261,10 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 	}
 
 	// A line of an Untrusted log: reported (once an hour per address and
-	// type), never scored, as it may be forged.
+	// type, at most untrustedEventsPerMinute per log), never scored, as it
+	// may be forged.
 	if w.noBanLine {
-		if !w.botEventDue(ip, "untrusted:"+eventType) {
+		if !w.untrustedEventDue(logPath) || !w.botEventDue(ip, "untrusted:"+eventType) {
 			return false
 		}
 		details["not_banned"] = "untrusted_log"
@@ -3179,7 +3288,9 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 	}
 	w.recentScores[dedupKey] = now
 
-	// Release w.mu before calling scorer (which has its own lock)
+	// Release w.mu before calling scorer (which has its own lock). The
+	// scorer must not panic here: processLine's deferred Unlock would then
+	// unlock an unlocked mutex, which recover cannot catch.
 	w.mu.Unlock()
 	score, category := w.scorer.AddScore(ip, eventType, points)
 	w.mu.Lock()
@@ -3343,6 +3454,9 @@ func (w *WebWatcher) botEventDue(ip, slug string) bool {
 			if now.Sub(t) >= time.Hour {
 				delete(w.botEventSeen, k)
 			}
+		}
+		if len(w.botEventSeen) > maxBotEventSeen {
+			w.botEventSeen = make(map[string]time.Time)
 		}
 	}
 	w.botEventSeen[key] = now

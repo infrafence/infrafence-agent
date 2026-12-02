@@ -86,6 +86,7 @@ func TestConfigSafe(t *testing.T) {
 		"Bot%", "Bot&", "Bot<", "Bot>", "Bot=", "${X}", "Boté", `Bot\{`, `Bot\ `,
 		"XBot\" x=1\nErrorLog \"|/bin/sh -c 'id>/root/p'\"\n#",
 		strings.Repeat("a", MaxLen+1),
+		`(aaaa+)+$`, `(x*)*y`, `(a|ab)*c`, `(?:Bot.*)+X`, `((ab)?)+`,
 	} {
 		if err := ConfigSafe(p); err == nil {
 			t.Errorf("ConfigSafe(%q) accepted", p)
