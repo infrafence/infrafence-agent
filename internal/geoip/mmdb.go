@@ -41,10 +41,22 @@ func checkMetadata(data []byte) error {
 	return nil
 }
 
+// maxMetadataValues bounds the values the metadata decodes into, pointers
+// followed (real metadata has a few dozen).
+const maxMetadataValues = 10000
+
 // checkValue checks the value at off and returns the offset after it.
 func checkValue(b []byte, off, depth int) (int, error) {
+	budget := maxMetadataValues
+	return checkValueBudget(b, off, depth, &budget)
+}
+
+func checkValueBudget(b []byte, off, depth int, budget *int) (int, error) {
 	if depth > 32 {
 		return 0, errors.New("metadata nested too deep")
+	}
+	if *budget--; *budget < 0 {
+		return 0, errors.New("metadata decodes into too many values")
 	}
 	if off >= len(b) {
 		return 0, errors.New("metadata truncated")
@@ -52,8 +64,33 @@ func checkValue(b []byte, off, depth int) (int, error) {
 	ctrl := b[off]
 	off++
 	typ := int(ctrl >> 5)
-	if typ == 1 { // pointer: its size bits say how many bytes follow; not followed
-		return off + int((ctrl>>3)&3) + 1, nil
+	if typ == 1 {
+		// A pointer: the decoder reads the value it points to (anywhere in
+		// the section), as often as it is pointed to. Its target is checked
+		// the same way, and every value checked, followed or not, counts
+		// against one budget for the whole section, so pointers can't make
+		// a few bytes decode into a huge structure.
+		ss := int((ctrl >> 3) & 3)
+		if off+ss+1 > len(b) {
+			return 0, errors.New("metadata truncated")
+		}
+		v := int(ctrl & 7)
+		if ss == 3 {
+			v = 0
+		}
+		for _, c := range b[off : off+ss+1] {
+			v = v<<8 | int(c)
+		}
+		switch ss {
+		case 1:
+			v += 2048
+		case 2:
+			v += 526336
+		}
+		if _, err := checkValueBudget(b, v, depth+1, budget); err != nil {
+			return 0, err
+		}
+		return off + ss + 1, nil
 	}
 	if typ == 0 { // extended type in the next byte
 		if off >= len(b) {
@@ -90,7 +127,7 @@ func checkValue(b []byte, off, depth int) (int, error) {
 		}
 		for range 2 * size {
 			var err error
-			if off, err = checkValue(b, off, depth+1); err != nil {
+			if off, err = checkValueBudget(b, off, depth+1, budget); err != nil {
 				return 0, err
 			}
 		}
@@ -101,7 +138,7 @@ func checkValue(b []byte, off, depth int) (int, error) {
 		}
 		for range size {
 			var err error
-			if off, err = checkValue(b, off, depth+1); err != nil {
+			if off, err = checkValueBudget(b, off, depth+1, budget); err != nil {
 				return 0, err
 			}
 		}
