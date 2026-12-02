@@ -41,3 +41,12 @@ func TestDBAndFTPPatternsFraming(t *testing.T) {
 		}
 	}
 }
+
+// Postfix: the client is the one after "reject: CMD from", never a
+// host[address] the HELO name holds.
+func TestPostfixRejectAddress(t *testing.T) {
+	line := "Nov  7 10:00:00 mx postfix/smtpd[1]: NOQUEUE: reject: RCPT from unknown[198.51.100.66]: 554 5.7.1 <a@b.c>: Relay access denied; from=<x@y.z> to=<a@b.c> proto=ESMTP helo=<from q[9.9.9.9] Client host rejected>"
+	if ip, reason, _ := parseMailLine(line); ip != "198.51.100.66" || reason != "mail_relay_scan" {
+		t.Fatalf("got %q %q", ip, reason)
+	}
+}
