@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/authlog"
+	"github.com/infrafence/infrafence-agent/internal/loginhistory"
 	"github.com/infrafence/infrafence-agent/internal/logtail"
 )
 
@@ -22,46 +23,100 @@ type SSHPattern struct {
 }
 
 // sshPatterns contains all SSH detection patterns, ordered by frequency.
-// Each regex must have a capture group for the IP address.
+// Each one is anchored on the whole of sshd's message (the text after the
+// "sshd[pid]: " tag, see sshdMessage) and has a group "ip" for the address,
+// at the place sshd writes it itself. A client controls part of many of
+// these messages: the user name of "Invalid user NAME from ADDR port N" is
+// logged as sent, spaces included, so "x from 203.0.113.7" as a user name
+// must not frame 203.0.113.7. The user name comes before the address, and
+// sshd always ends the message with its own " from ADDR port N" (or
+// " ADDR port N"), so the groups before the address are greedy and the
+// message is anchored at its end: the address taken is always the last
+// one, sshd's. A group "user" is the client's user name: one holding
+// " from " is refused (no account has one), so a line built to look like
+// another is never counted, whatever the regex makes of it.
 //
 // Auth failures (normal mode) — standard brute force indicators:
 //
-//   - "Failed password for root from X.X.X.X"
-//   - "Failed password for invalid user foo from X.X.X.X"
-//   - "Invalid user foo from X.X.X.X"
-//   - "authentication failure; ... rhost=X.X.X.X" (PAM)
-//   - "maximum authentication attempts exceeded ... from X.X.X.X"
-//   - "Received disconnect from X.X.X.X ... Auth fail"
-//   - "User X not allowed because ..."
-//   - "ROOT LOGIN REFUSED FROM X.X.X.X"
+//   - "Failed password for root from X port N ssh2"
+//   - "Failed password for invalid user foo from X port N ssh2"
+//   - "Invalid user foo from X port N"
+//   - "pam_unix(sshd:auth): authentication failure; ... rhost=X user=foo"
+//   - "maximum authentication attempts exceeded for foo from X port N ssh2"
+//   - "Received disconnect from X port N:3: ... Auth fail"
+//   - "User foo from X not allowed because ..."
+//   - "ROOT LOGIN REFUSED FROM X"
+//   - "Disconnecting invalid user foo X port N: Too many authentication failures"
 //
 // Pre-auth scanning (ddos mode) — connection-level abuse:
 //
-//   - "Did not receive identification string from X.X.X.X"
-//   - "Bad protocol version identification ... from X.X.X.X"
-//   - "Unable to negotiate with X.X.X.X: no matching ..."
-//   - "Connection closed by X.X.X.X ... [preauth]"
-//   - "banner exchange: Connection from X.X.X.X ..."
-//   - "ssh_dispatch_run_fatal: Connection from X.X.X.X ..."
+//   - "Did not receive identification string from X port N"
+//   - "Bad protocol version identification '...' from X port N"
+//   - "Unable to negotiate with X port N: no matching ..."
+//   - "Connection closed by X port N [preauth]"
+//   - "banner exchange: Connection from X port N: ..."
+//   - "ssh_dispatch_run_fatal: Connection from X port N: ..."
+//   - "Timeout before authentication for X port N"
 var sshPatterns = []SSHPattern{
 	// ── Auth failures (most common first) ──────────────────────────────
-	{Re: regexp.MustCompile(`Failed \S+ for (?:invalid user )?\S+ from ([\d.]+)`), Reason: "brute_force_ssh"},
-	{Re: regexp.MustCompile(`[iI](?:llegal|nvalid) user \S+ from ([\d.]+)`), Reason: "brute_force_ssh"},
-	{Re: regexp.MustCompile(`pam_[a-z]+\(sshd:auth\):\s+authentication failure;.*rhost=([\d.]+)`), Reason: "brute_force_ssh"},
-	{Re: regexp.MustCompile(`maximum authentication attempts exceeded for .+? from ([\d.]+)`), Reason: "brute_force_ssh"},
-	{Re: regexp.MustCompile(`Received disconnect from ([\d.]+).*:\s*3:.*Auth fail`), Reason: "brute_force_ssh"},
-	{Re: regexp.MustCompile(`User \S+ from ([\d.]+) not allowed because`), Reason: "brute_force_ssh"},
-	{Re: regexp.MustCompile(`ROOT LOGIN REFUSED FROM ([\d.]+)`), Reason: "brute_force_ssh"},
-	{Re: regexp.MustCompile(`refused connect from \S+ \(([\d.]+)\)`), Reason: "brute_force_ssh"},
-	{Re: regexp.MustCompile(`Disconnecting(?: from)? (?:invalid|authenticating) user \S+ ([\d.]+).*\[preauth\]`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`Failed \S+ for (?:invalid user )?(?P<user>.*) from ` + sshIP + ` port \d+ ssh2(?:: .*)?`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`[iI](?:llegal|nvalid) user (?P<user>.*) from ` + sshIP + `(?: port \d+)?`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`pam_[a-z_]+\(sshd:auth\): +authentication failure; logname=\S* uid=\d+ euid=\d+ tty=\S* ruser=\S* rhost=` + sshIP + `(?:\s+user=(?P<user>.*))?`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`maximum authentication attempts exceeded for (?:invalid user )?(?P<user>.*) from ` + sshIP + ` port \d+ ssh2(?: \[preauth\])?`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`Received disconnect from ` + sshIP + `(?: port \d+)?: ?3: .*Auth fail.*`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`User (?P<user>.*) from ` + sshIP + ` not allowed because [a-zA-Z' ]+`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`ROOT LOGIN REFUSED FROM ` + sshIP + `(?: port \d+)?(?: \[preauth\])?`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`refused connect from \S+ \(` + sshIP + `\)`), Reason: "brute_force_ssh"},
+	{Re: sshRe(`Disconnecting (?:invalid|authenticating) user (?P<user>.*) ` + sshIP + ` port \d+: Too many authentication failures \[preauth\]`), Reason: "brute_force_ssh"},
 
 	// ── Pre-auth scanning / DDoS ───────────────────────────────────────
-	{Re: regexp.MustCompile(`Did not receive identification string from ([\d.]+)`), Reason: "brute_force_ssh_preauth"},
-	{Re: regexp.MustCompile(`Bad protocol version identification '.*?' from ([\d.]+)`), Reason: "brute_force_ssh_preauth"},
-	{Re: regexp.MustCompile(`Unable to negotiate with ([\d.]+)`), Reason: "brute_force_ssh_preauth"},
-	{Re: regexp.MustCompile(`(?:banner exchange|ssh_dispatch_run_fatal): Connection from ([\d.]+)`), Reason: "brute_force_ssh_preauth"},
-	{Re: regexp.MustCompile(`Connection (?:closed|reset) by ([\d.]+).*\[preauth\]`), Reason: "brute_force_ssh_preauth"},
-	{Re: regexp.MustCompile(`Timeout before authentication for(?: connection from)? ([\d.]+)`), Reason: "brute_force_ssh_preauth"},
+	{Re: sshRe(`Did not receive identification string from ` + sshIP + `(?: port \d+)?`), Reason: "brute_force_ssh_preauth"},
+	{Re: sshRe(`Bad protocol version identification '.*' from ` + sshIP + `(?: port \d+)?`), Reason: "brute_force_ssh_preauth"},
+	{Re: sshRe(`Unable to negotiate with ` + sshIP + `(?: port \d+)?: .*`), Reason: "brute_force_ssh_preauth"},
+	{Re: sshRe(`(?:banner exchange|ssh_dispatch_run_fatal): Connection from ` + sshIP + ` port \d+: .*`), Reason: "brute_force_ssh_preauth"},
+	{Re: sshRe(`Connection (?:closed|reset) by ` + sshIP + `(?: port \d+)? \[preauth\]`), Reason: "brute_force_ssh_preauth"},
+	{Re: sshRe(`Timeout before authentication for (?:connection from )?` + sshIP + `(?: port \d+)?(?: to \S+, pid = \d+)?(?: \[preauth\])?`), Reason: "brute_force_ssh_preauth"},
+}
+
+// sshIP is an IPv4 or IPv6 address; net.ParseIP decides.
+const sshIP = `(?P<ip>[0-9A-Fa-f:.]{2,45})`
+
+// sshRe anchors a message pattern on the whole message, after sshd's
+// optional "error: " or "fatal: " level.
+func sshRe(msg string) *regexp.Regexp {
+	return regexp.MustCompile(`^(?:(?:error|fatal): )?` + msg + `$`)
+}
+
+// reSSHDTag is sshd's syslog tag: sshd, or sshd-session and sshd-auth
+// (OpenSSH 9.8 and 10.0 split it), with the pid.
+var reSSHDTag = regexp.MustCompile(`^sshd(?:-session|-auth)?(?:\[\d+\])?$`)
+
+// sshdMessage returns sshd's message of a syslog-format line: the text
+// after the "sshd[pid]: " tag, which must end the line's header (the first
+// ": " of the line; a host name or a time holds none). A line of another
+// program, whatever text it carries, is not sshd's. A line with no header
+// at all is taken as the bare message (the patterns are anchored on its
+// start).
+func sshdMessage(line string) (string, bool) {
+	if tag, msg, ok := loginhistory.SyslogMessage(line); ok {
+		if reSSHDTag.MatchString(tag) {
+			return msg, true
+		}
+		return "", false
+	}
+	if i := strings.Index(line, ": "); i >= 0 {
+		head := line[:i]
+		if j := strings.LastIndexAny(head, " \t"); j >= 0 {
+			if reSSHDTag.MatchString(head[j+1:]) {
+				return line[i+2:], true
+			}
+			return line, true
+		}
+		if reSSHDTag.MatchString(head) {
+			return line[i+2:], true
+		}
+	}
+	return line, true
 }
 
 // BanFunc is called when an IP exceeds the threshold.
@@ -203,21 +258,47 @@ func ParsePattern(pattern, reason string) *SSHPattern {
 }
 
 // matchSSH returns the IP and reason of the first matching pattern:
-// built-in first, then the dashboard's.
+// built-in first (on sshd's own messages only), then the dashboard's (on
+// the whole line). The address is returned in canonical form ("::ffff:"
+// addresses as IPv4), or "" when the text is not an address.
 func matchSSH(line string) (ip, reason string) {
-	for _, p := range sshPatterns {
-		if m := p.Re.FindStringSubmatch(line); len(m) >= 2 {
-			return m[1], p.Reason
+	if msg, ok := sshdMessage(line); ok {
+		for _, p := range sshPatterns {
+			m := p.Re.FindStringSubmatch(msg)
+			if m == nil {
+				continue
+			}
+			if u := p.Re.SubexpIndex("user"); u > 0 && strings.Contains(m[u], " from ") {
+				return "", "" // a user name built to look like another line
+			}
+			if ip := canonicalIP(m[p.Re.SubexpIndex("ip")]); ip != "" {
+				return ip, p.Reason
+			}
+			return "", ""
 		}
 	}
 	if custom := customSSHPatterns.Load(); custom != nil {
 		for _, p := range *custom {
 			if m := p.Re.FindStringSubmatch(line); len(m) >= 2 {
-				return m[1], p.Reason
+				if ip := canonicalIP(m[1]); ip != "" {
+					return ip, p.Reason
+				}
 			}
 		}
 	}
 	return "", ""
+}
+
+// canonicalIP returns s as a canonical address, "" when it is none.
+func canonicalIP(s string) string {
+	p := net.ParseIP(s)
+	if p == nil {
+		return ""
+	}
+	if v4 := p.To4(); v4 != nil {
+		return v4.String()
+	}
+	return p.String()
 }
 
 // UpdateWhitelist replaces the whitelist with a new set of IPs/CIDRs.
