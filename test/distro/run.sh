@@ -102,7 +102,9 @@ while IFS='|' read -r name image pm rsyslog; do
 
   # A distro that hangs (a package prompt, a stuck service) fails on its own instead of
   # stopping the whole matrix.
-  out=$(docker exec -e DISTRO="$name" "$cid" timeout 3600 bash /distro/inside.sh 2>&1)
+  # 90 minutes: the slowest CI runners (Rocky 9, Oracle 9, Amazon Linux) passed 56 of the
+  # former 60 before the login-history and FTP checks grew; a hang is still caught.
+  out=$(docker exec -e DISTRO="$name" "$cid" timeout 5400 bash /distro/inside.sh 2>&1)
   rc=$?
   echo "$out" | grep -v '^RESULT' | tail -150
   # The SSH guard's evidence, wherever it is in the output.
