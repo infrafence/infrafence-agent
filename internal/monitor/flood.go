@@ -52,7 +52,7 @@ func (d *FloodDetector) Scan() ScanResult {
 	maxConnsPerIP := 0
 
 	// --- Signal A: Connection flood per IP ---
-	conns, err := ParseProcNetTCP()
+	conns, err := InboundTCP()
 	if err != nil {
 		log.Printf("[flood] error reading /proc/net/tcp: %v", err)
 	} else {
