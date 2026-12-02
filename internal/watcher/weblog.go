@@ -12,10 +12,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -1479,7 +1481,7 @@ func (w *WebWatcher) startTailGoroutine(path string) {
 			}
 
 			start := time.Now()
-			if err := w.tailWithContext(ctx, path); err != nil {
+			if err := w.tailRecovered(ctx, path); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
@@ -1509,6 +1511,17 @@ func (w *WebWatcher) startTailGoroutine(path string) {
 			}
 		}
 	}()
+}
+
+// tailRecovered is tailWithContext with a panic turned into an error, so
+// the tail is retried instead of the agent stopping.
+func (w *WebWatcher) tailRecovered(ctx context.Context, path string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("internal error: %v", r)
+		}
+	}()
+	return w.tailWithContext(ctx, path)
 }
 
 // hotReloadLoop periodically re-detects log paths and starts tailing new ones.
@@ -1779,7 +1792,7 @@ func parseAccessLog(line string) (accessLogEntry, bool) {
 
 	// Check if first field is a domain (vhost_combined format)
 	// A domain contains a dot but is NOT an IP address (IPs are digits+dots only, or contain ':' for IPv6)
-	if strings.ContainsRune(firstField, '.') && !isIPAddress(firstField) {
+	if isVhostField(firstField) {
 		// vhost_combined: strip optional :port from domain
 		e.domain = firstField
 		if colonIdx := strings.LastIndexByte(e.domain, ':'); colonIdx > 0 {
@@ -1837,25 +1850,21 @@ func parseAccessLog(line string) (accessLogEntry, bool) {
 	e.method = parts[0]
 	e.uri = parts[1]
 
-	// Parse status code: first number after closing quote
-	afterReq := line[q1+1+q2+2:] // skip past `" `
-	statusStr := ""
-	for i, c := range afterReq {
-		if c >= '0' && c <= '9' {
-			statusStr += string(c)
-		} else if i > 0 {
-			break
-		}
+	// Parse status code: first number after closing quote (skip past `" `;
+	// the closing quote may be the line's last byte)
+	afterReq := line[min(q1+1+q2+2, len(line)):]
+	start := 0
+	if afterReq != "" && !isDigit(afterReq[0]) {
+		start = 1
 	}
-	if statusStr != "" {
-		e.status, _ = strconv.Atoi(statusStr)
+	end := digitsEnd(afterReq, start)
+	if end > start {
+		e.status, _ = strconv.Atoi(afterReq[start:end])
 	}
-	if idx := len(statusStr); idx < len(afterReq) && afterReq[idx] == ' ' {
-		sz := ""
-		for _, c := range afterReq[idx+1:] {
-			if c >= '0' && c <= '9' { sz += string(c) } else { break }
+	if end < len(afterReq) && afterReq[end] == ' ' {
+		if szEnd := digitsEnd(afterReq, end+1); szEnd > end+1 {
+			e.bodySize, _ = strconv.Atoi(afterReq[end+1 : szEnd])
 		}
-		if sz != "" { e.bodySize, _ = strconv.Atoi(sz) }
 	}
 
 	// Extract user-agent (last quoted string) and referer (second-to-last)
@@ -1878,6 +1887,26 @@ func parseAccessLog(line string) (accessLogEntry, bool) {
 	}
 
 	return e, e.ip != "" && e.uri != ""
+}
+
+// isVhostField: the first field of a vhost_combined line, a domain with an
+// optional port ("example.com:443"), not an address.
+func isVhostField(f string) bool {
+	if i := strings.LastIndexByte(f, ':'); i > 0 && i < len(f)-1 && digitsEnd(f, i+1) == len(f) {
+		f = f[:i]
+	}
+	return strings.ContainsRune(f, '.') && !isIPAddress(f)
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// digitsEnd is the index of the first byte at or after i in s that is not a
+// digit.
+func digitsEnd(s string, i int) int {
+	for i < len(s) && isDigit(s[i]) {
+		i++
+	}
+	return i
 }
 
 // extractDomainFromLogPath tries to extract a domain name from a per-domain log file path.
@@ -2089,7 +2118,28 @@ func (w *WebWatcher) enrichDetails(logPath, rawLine, lineDomain string, details 
 	return details
 }
 
+// lineRecovered: when a panic on a log line was last logged (unix seconds).
+var lineRecovered atomic.Int64
+
+// recoverLine ends a panic while processing one access log line: the line
+// is skipped and the tail goes on. A line comes from whoever sends a
+// request, and an agent that crashed on it would stay down (a restart
+// reads the same line again). Logged at most once a minute.
+func recoverLine(logPath string) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	now := time.Now().Unix()
+	if last := lineRecovered.Load(); now-last >= 60 && lineRecovered.CompareAndSwap(last, now) {
+		log.Printf("[webwatcher] %s: a line could not be processed and was skipped: %v\n%s", logPath, r, debug.Stack())
+	}
+}
+
 func (w *WebWatcher) processLine(logPath, line string) {
+	// Runs after every defer below (the mutex is unlocked first).
+	defer recoverLine(logPath)
+
 	w.mu.Lock()
 	server := w.sources[logPath].Server
 	w.mu.Unlock()
