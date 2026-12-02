@@ -8,6 +8,7 @@ import (
 
 // Message is the part of a DNS message the inspector needs.
 type Message struct {
+	ID       uint16
 	Response bool
 	RCode    uint8 // 3 = NXDOMAIN
 	Name     string
@@ -30,6 +31,7 @@ func parseMessage(b []byte) (Message, bool) {
 	if len(b) < 12 {
 		return m, false
 	}
+	m.ID = binary.BigEndian.Uint16(b[0:2])
 	flags := binary.BigEndian.Uint16(b[2:4])
 	m.Response = flags&0x8000 != 0
 	m.RCode = uint8(flags & 0x000f)
