@@ -7,7 +7,10 @@ package intel
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +22,7 @@ import (
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
+	"github.com/infrafence/infrafence-agent/internal/uapattern"
 	"github.com/infrafence/infrafence-agent/internal/watcher"
 )
 
@@ -200,7 +204,22 @@ func slugOf(pattern string) string {
 	return tok
 }
 
-// ParseCrawlerUserAgents parses monperrus/crawler-user-agents.
+// The bot lists are third-party files fetched from GitHub without a
+// signature, and their entries can ban visitors (a category the dashboard
+// blocks) or be written into the web server's configuration. So every
+// entry must pass uapattern.Check (an entry that does not is left out), a
+// list with an entry that matches ordinary browsers is refused as a whole,
+// and an update that changes too much of the previous list is refused
+// (CheckBotUpdate): the agent keeps the list it had.
+
+// ErrListRefused marks a bot list update that was refused (as opposed to
+// one that could not be downloaded).
+var ErrListRefused = errors.New("bot list refused")
+
+// ParseCrawlerUserAgents parses monperrus/crawler-user-agents. An entry
+// that is not a valid, specific pattern is left out; an error wrapping
+// uapattern.ErrBroad means an entry matches ordinary browsers and the list
+// must not be used.
 func ParseCrawlerUserAgents(data []byte) ([]watcher.BotFingerprintInput, error) {
 	var rows []struct {
 		Pattern string   `json:"pattern"`
@@ -214,7 +233,11 @@ func ParseCrawlerUserAgents(data []byte) ([]watcher.BotFingerprintInput, error) 
 		if r.Pattern == "" {
 			continue
 		}
-		if _, err := regexp.Compile(r.Pattern); err != nil {
+		if err := uapattern.Check(r.Pattern, true); err != nil {
+			if errors.Is(err, uapattern.ErrBroad) {
+				return nil, fmt.Errorf("entry %q: %w", uapattern.Printable(r.Pattern), err)
+			}
+			uapattern.LogRefused("bots", r.Pattern, err)
 			continue
 		}
 		category := "crawler"
@@ -241,7 +264,7 @@ func ParseCrawlerUserAgents(data []byte) ([]watcher.BotFingerprintInput, error) 
 }
 
 // ParseAIRobots parses ai-robots-txt/ai.robots.txt robots.json (keyed by
-// user-agent token).
+// user-agent token), with the same checks as ParseCrawlerUserAgents.
 func ParseAIRobots(data []byte) ([]watcher.BotFingerprintInput, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -249,7 +272,11 @@ func ParseAIRobots(data []byte) ([]watcher.BotFingerprintInput, error) {
 	}
 	out := make([]watcher.BotFingerprintInput, 0, len(m))
 	for name := range m {
-		if strings.TrimSpace(name) == "" {
+		if err := uapattern.Check(name, false); err != nil {
+			if errors.Is(err, uapattern.ErrBroad) {
+				return nil, fmt.Errorf("entry %q: %w", uapattern.Printable(name), err)
+			}
+			uapattern.LogRefused("bots", name, err)
 			continue
 		}
 		out = append(out, watcher.BotFingerprintInput{
@@ -295,14 +322,85 @@ func FetchBotFingerprints(ctx context.Context) ([]watcher.BotFingerprintInput, e
 		return nil, err
 	}
 	crawlers, err := ParseCrawlerUserAgents(body)
+	if errors.Is(err, uapattern.ErrBroad) {
+		return nil, fmt.Errorf("%w: crawler-user-agents: %w", ErrListRefused, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("crawler-user-agents: %w", err)
 	}
 	var ai []watcher.BotFingerprintInput
 	if body, err := get(ctx, aiRobotsURL); err == nil {
-		ai, _ = ParseAIRobots(body)
+		if ai, err = ParseAIRobots(body); errors.Is(err, uapattern.ErrBroad) {
+			return nil, fmt.Errorf("%w: ai.robots.txt: %w", ErrListRefused, err)
+		}
 	}
 	return MergeBots(crawlers, ai), nil
+}
+
+const (
+	// minBotEntries: a bot list update with fewer entries is refused (the
+	// two lists have about 1,600 together).
+	minBotEntries = 200
+	// maxBotChange: an update that adds, removes or recategorizes more than
+	// this share of the previous list's entries is refused.
+	maxBotChange = 0.25
+	// BotRefusalsToAccept: a list refused only for its change, downloaded
+	// the same this many days in a row, is taken (upstream really moved
+	// on; a poisoned list is usually reverted within a day).
+	BotRefusalsToAccept = 3
+)
+
+// ErrBotChange marks a refusal for too large a change only (see
+// BotRefusalsToAccept).
+var ErrBotChange = errors.New("too large a change")
+
+// BotListKey identifies a bot list's content, to tell the same refused
+// list downloaded again from another one.
+func BotListKey(fps []watcher.BotFingerprintInput) string {
+	h := sha256.New()
+	for _, fp := range fps {
+		fmt.Fprintf(h, "%s\x00%s\x00%s\x00%v\n", fp.Pattern, fp.Category, fp.Action, fp.IsRegex)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// CheckBotUpdate reports why next must not replace prev, the bot list in
+// use (nil when it may): too few entries, or too large a change. The error
+// wraps ErrListRefused.
+func CheckBotUpdate(prev, next []watcher.BotFingerprintInput) error {
+	if len(next) < minBotEntries {
+		return fmt.Errorf("%w: only %d entries (at least %d expected)", ErrListRefused, len(next), minBotEntries)
+	}
+	if len(prev) < minBotEntries {
+		return nil // nothing to compare with (first download)
+	}
+	key := func(fp watcher.BotFingerprintInput) string {
+		return fp.Pattern + "\x00" + fp.Category + "\x00" + fp.Action
+	}
+	old := make(map[string]bool, len(prev))
+	for _, fp := range prev {
+		old[key(fp)] = true
+	}
+	cur := make(map[string]bool, len(next))
+	changed := 0
+	for _, fp := range next {
+		k := key(fp)
+		if !cur[k] {
+			cur[k] = true
+			if !old[k] {
+				changed++
+			}
+		}
+	}
+	for k := range old {
+		if !cur[k] {
+			changed++
+		}
+	}
+	if float64(changed) > maxBotChange*float64(len(old)) {
+		return fmt.Errorf("%w: %w: %d of %d entries changed (at most %.0f%% at once)", ErrListRefused, ErrBotChange, changed, len(old), maxBotChange*100)
+	}
+	return nil
 }
 
 // ── Cache ───────────────────────────────────────────────────────────────

@@ -177,14 +177,51 @@ func TestHTTPFloodSkipsStaticFiles(t *testing.T) {
 	}
 }
 
+// A backlog of lines logged before the window (a replay, a tail that was
+// stopped) is not counted, nor one whose lines have no time.
 func TestHTTPFloodBacklogNotCounted(t *testing.T) {
-	w, rec, _ := newFloodWatcher(t)
+	w, rec, now := newFloodWatcher(t)
+	*now = now.Add(2 * floodWindowSecs * time.Second)
 	w.setFloodBacklog(floodLog, true)
 	send(w, floodLog, "203.0.113.16", 2*httpFloodDefault)
+	for i := range 2 * httpFloodDefault {
+		w.processLine(floodLog, fmt.Sprintf(`203.0.113.17 - - "GET /p%d HTTP/1.1" 200 1 "-" "x"`, i))
+	}
 	w.setFloodBacklog(floodLog, false)
 	settle()
 	if e, b := rec.snapshot(); len(e) != 0 || len(b) != 0 || len(w.flood.ips) != 0 {
 		t.Fatalf("backlog counted: events %v bans %v", e, b)
+	}
+}
+
+// A tail that falls behind during a flood reads it as a backlog: its lines
+// are recent, so they count, each in the bucket of its own time (a flood
+// read late is not counted as faster than it was).
+func TestHTTPFloodBacklogOfRecentLinesCounted(t *testing.T) {
+	w, rec, now := newFloodWatcher(t)
+	*now = now.Add(10 * time.Second) // lines logged 10 s ago
+	w.setFloodBacklog(floodLog, true)
+	send(w, floodLog, "203.0.113.18", 2*httpFloodDefault)
+	w.setFloodBacklog(floodLog, false)
+	settle()
+	if _, b := rec.snapshot(); len(b) != 1 || !strings.HasPrefix(b[0], "203.0.113.18 ") {
+		t.Fatalf("flood read late not banned: %v", b)
+	}
+	// Of a backlog, only the lines within the window before now count.
+	w2, rec2, now2 := newFloodWatcher(t)
+	*now2 = now2.Add(90 * time.Second)
+	w2.setFloodBacklog(floodLog, true)
+	send(w2, floodLog, "203.0.113.19", 2*httpFloodDefault) // 10:00:00, too old
+	for i := range 100 {
+		w2.processLine(floodLog, fmt.Sprintf(`203.0.113.19 - - [20/Nov/2026:10:01:20 +0000] "GET /p%d HTTP/1.1" 200 1 "-" "x"`, i))
+	}
+	w2.setFloodBacklog(floodLog, false)
+	settle()
+	if _, b := rec2.snapshot(); len(b) != 0 {
+		t.Fatalf("old lines counted: %v", b)
+	}
+	if c := w2.flood.ips["203.0.113.19"]; c == nil || max(c.sum[0], c.sum[1]) != 100 {
+		t.Fatalf("counter %+v, want the 100 recent lines", c)
 	}
 }
 

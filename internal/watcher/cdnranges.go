@@ -8,8 +8,10 @@ import (
 // CDN and reverse-proxy edge addresses. A request logged with one of them
 // as the client was relayed by the CDN for many visitors: the site logs the
 // edge, not the visitor (no mod_remoteip or real_ip), and banning the edge
-// would cut the site off for everyone behind it. http_flood never bans
-// them (httpflood.go). The lists are what each provider publishes (fetched
+// would cut the site off for everyone behind it. No rule bans them: a
+// request from one is counted for http_flood (which reports it, see
+// httpflood.go) and otherwise skipped (processLine), and the agent refuses
+// to ban one from the web watcher (CDNProvider). The lists are what each provider publishes (fetched
 // 2026-11-20); an edge missing from them is treated like any other client,
 // an extra address is only never banned for a flood.
 var cdnRanges = []struct {
@@ -99,32 +101,64 @@ type cdnNet struct {
 	provider string
 }
 
+// cdnNet4 is an IPv4 network as integers, for the per-request check.
+type cdnNet4 struct {
+	addr, mask uint32
+	provider   string
+}
+
 var (
-	cdnNets     []cdnNet
+	cdnNets     []cdnNet // IPv6
+	cdnNets4    []cdnNet4
 	cdnNetsOnce sync.Once
 )
 
+func ipv4Uint(a net.IP) uint32 {
+	return uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3])
+}
+
+// CDNProvider names the CDN whose edge ip is, "" when it is none.
+func CDNProvider(ip string) string { return cdnProvider(ip) }
+
 // cdnProvider names the CDN whose edge ip is, "" when it is none. Linear
-// over a few hundred networks: called once per address that crosses the
-// http_flood threshold, never per request.
+// over a few hundred networks, as integers for IPv4: called once per
+// request.
 func cdnProvider(ip string) string {
 	cdnNetsOnce.Do(func() {
 		for _, r := range cdnRanges {
 			for _, c := range r.cidrs {
-				if _, n, err := net.ParseCIDR(c); err == nil {
-					cdnNets = append(cdnNets, cdnNet{n, r.provider})
+				var n *net.IPNet
+				if _, cn, err := net.ParseCIDR(c); err == nil {
+					n = cn
 				} else if a := net.ParseIP(c); a != nil {
 					bits := 128
 					if v4 := a.To4(); v4 != nil {
 						a, bits = v4, 32
 					}
-					cdnNets = append(cdnNets, cdnNet{&net.IPNet{IP: a, Mask: net.CIDRMask(bits, bits)}, r.provider})
+					n = &net.IPNet{IP: a, Mask: net.CIDRMask(bits, bits)}
+				} else {
+					continue
+				}
+				if v4 := n.IP.To4(); v4 != nil && len(n.Mask) == net.IPv4len {
+					mask := ipv4Uint(net.IP(n.Mask))
+					cdnNets4 = append(cdnNets4, cdnNet4{ipv4Uint(v4) & mask, mask, r.provider})
+				} else {
+					cdnNets = append(cdnNets, cdnNet{n, r.provider})
 				}
 			}
 		}
 	})
 	a := net.ParseIP(ip)
 	if a == nil {
+		return ""
+	}
+	if v4 := a.To4(); v4 != nil {
+		u := ipv4Uint(v4)
+		for _, n := range cdnNets4 {
+			if u&n.mask == n.addr {
+				return n.provider
+			}
+		}
 		return ""
 	}
 	for _, n := range cdnNets {

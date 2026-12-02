@@ -67,6 +67,23 @@ var reverseScanPorts = []int{22, 80, 443, 8080, 3128, 8888}
 // reverseScanTimeout is the TCP connect timeout per port.
 const reverseScanTimeout = 2 * time.Second
 
+// scanSlots bounds the reverse port scans running at once; a request that
+// finds them all taken is reported without one.
+type scanSlots chan struct{}
+
+func (s scanSlots) TryAcquire() bool {
+	select {
+	case s <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s scanSlots) Release() { <-s }
+
+var reverseScanSlots = make(scanSlots, 8)
+
 // reversePortScan checks if a client IP has open server ports.
 // Returns the list of open ports found. Uses cache to avoid repeat scans.
 func (w *WebWatcher) reversePortScan(ip string) []int {

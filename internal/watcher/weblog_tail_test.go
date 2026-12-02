@@ -44,9 +44,10 @@ func TestTailBacklogOverSeveralReads(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The backlog: lines of an hour ago.
 	var b strings.Builder
 	for i := 0; b.Len() < maxTailRead+maxTailRead/4; i++ {
-		fmt.Fprintf(&b, "%s\n", floodLine("203.0.113.30", fmt.Sprintf("/page?id=%d", i), "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", 200))
+		fmt.Fprintf(&b, "%s\n", strings.Replace(floodLine("203.0.113.30", fmt.Sprintf("/page?id=%d", i), "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", 200), "10:00:00", "09:00:00", 1))
 	}
 	// An over-long line whose end looks like a request of its own.
 	b.WriteString(strings.Repeat("x", 2*maxTailLine) + floodLine("203.0.113.31", "/", "Mozilla/5.0", 200) + "\n")
@@ -82,4 +83,47 @@ func TestTailBacklogOverSeveralReads(t *testing.T) {
 			t.Errorf("ban from the backlog or a dropped line: %s", b)
 		}
 	}
+}
+
+// A log rotated by renaming it and creating a new one is read from the
+// start of the new one, even when it is already longer than the old one.
+func TestTailRotationByRename(t *testing.T) {
+	w := NewWebWatcher(nil, nil, func(string, string, int) {}, func(string, string, string, map[string]string) {})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	line := func(i int) string {
+		return combinedLine("198.51.100.9", "GET", fmt.Sprintf("/p%d", i), 200, chromeUA) + "\n"
+	}
+	os.WriteFile(path, []byte(line(0)), 0o644)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.tailWithContext(ctx, path); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	time.Sleep(300 * time.Millisecond)
+
+	f, _ := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	f.WriteString(line(1))
+	f.Close()
+	waitAnalyzed := func(want uint64) {
+		t.Helper()
+		var got uint64
+		for range 50 {
+			time.Sleep(100 * time.Millisecond)
+			if got += w.RequestsAnalyzed(); got >= want {
+				break
+			}
+		}
+		if got != want {
+			t.Fatalf("%d lines read, want %d", got, want)
+		}
+	}
+	waitAnalyzed(1)
+
+	os.Rename(path, path+".1")
+	var b strings.Builder
+	for i := 2; i < 7; i++ {
+		b.WriteString(line(i))
+	}
+	os.WriteFile(path, []byte(b.String()), 0o644)
+	waitAnalyzed(5)
 }

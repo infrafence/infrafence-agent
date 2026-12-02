@@ -39,12 +39,12 @@ func TestOpenLogFileRegularOnly(t *testing.T) {
 	go func() {
 		defer close(done)
 		for _, p := range []string{fifo, zero} {
-			if f, err := openLogFile(p); err == nil {
+			if f, err := openLogFile(p, false); err == nil {
 				f.Close()
 				t.Errorf("%s opened", p)
 			}
 		}
-		f, err := openLogFile(regular)
+		f, err := openLogFile(regular, false)
 		if err != nil {
 			t.Errorf("regular file: %v", err)
 			return

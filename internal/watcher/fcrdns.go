@@ -324,11 +324,16 @@ func (w *WebWatcher) withBotVerdict(ip, slug string, fn func(fcrdnsVerdict, stri
 	if !w.fcrdns.begin(key) {
 		return
 	}
+	noBan := w.noBanLine
 	go func() {
 		defer w.fcrdns.end(key)
 		v, h := w.botVerdict(ip, slug)
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		// As for the line that asked (an Untrusted log's bans nothing).
+		prev := w.noBanLine
+		w.noBanLine = noBan
+		defer func() { w.noBanLine = prev }()
 		fn(v, h)
 	}()
 }
