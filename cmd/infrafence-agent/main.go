@@ -2127,9 +2127,19 @@ func runSecurityMonitors(client *api.Client) {
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
 
+	// Each monitor runs in its own goroutine with a deadline (see
+	// boundedMonitor): one stuck on a read (a hung mount, a file a user
+	// controls) never holds up the others.
+	psRun := newBoundedMonitor("port_scan", 30*time.Second)
+	flRun := newBoundedMonitor("flood", 30*time.Second)
+	egRun := newBoundedMonitor("egress", 30*time.Second)
+	dnsRun := newBoundedMonitor("dns", 30*time.Second)
+	fiRun := newBoundedMonitor("integrity", 5*time.Minute)
+
 	// Establish file integrity baseline immediately
-	integrity.Scan()
-	log.Println("[monitor] file integrity baseline established")
+	if _, ok := fiRun.run(integrity.Scan); ok {
+		log.Println("[monitor] file integrity baseline established")
+	}
 
 	// Track latest results for health check reporting
 	var lastPS, lastFL, lastFI, lastEG, lastDNS monitor.ScanResult
@@ -2142,32 +2152,42 @@ func runSecurityMonitors(client *api.Client) {
 		// The packet-level watcher replaces the connection-table check
 		// where it runs (it sees attempts on closed ports too).
 		if !portScanWatcher.Running() {
-			lastPS = portScan.Scan()
-			if len(lastPS.Events) > 0 {
-				reportScanResult(client, "port_scan", lastPS)
+			if r, ok := psRun.run(portScan.Scan); ok {
+				lastPS = r
+				if len(lastPS.Events) > 0 {
+					reportScanResult(client, "port_scan", lastPS)
+				}
 			}
 		}
 
-		lastFL = flood.Scan()
-		if len(lastFL.Events) > 0 {
-			reportScanResult(client, "flood", lastFL)
+		if r, ok := flRun.run(flood.Scan); ok {
+			lastFL = r
+			if len(lastFL.Events) > 0 {
+				reportScanResult(client, "flood", lastFL)
+			}
 		}
 
-		lastEG = egress.Scan()
-		if len(lastEG.Events) > 0 {
-			reportScanResult(client, "egress_threat_match", lastEG)
+		if r, ok := egRun.run(egress.Scan); ok {
+			lastEG = r
+			if len(lastEG.Events) > 0 {
+				reportScanResult(client, "egress_threat_match", lastEG)
+			}
 		}
 
-		lastDNS = dns.Scan()
-		if len(lastDNS.Events) > 0 {
-			reportScanResult(client, "dns_watch", lastDNS)
+		if r, ok := dnsRun.run(dns.Scan); ok {
+			lastDNS = r
+			if len(lastDNS.Events) > 0 {
+				reportScanResult(client, "dns_watch", lastDNS)
+			}
 		}
 
 		// File integrity: every 30 min (tick 1800 at 60s interval)
 		if tick%30 == 0 {
-			lastFI = integrity.Scan()
-			if len(lastFI.Events) > 0 {
-				reportScanResult(client, "integrity_change", lastFI)
+			if r, ok := fiRun.run(integrity.Scan); ok {
+				lastFI = r
+				if len(lastFI.Events) > 0 {
+					reportScanResult(client, "integrity_change", lastFI)
+				}
 			}
 		}
 
@@ -2180,6 +2200,51 @@ func runSecurityMonitors(client *api.Client) {
 			reportHealthCheck(client, "egress_threat_match", lastEG)
 			reportHealthCheck(client, "dns_watch", lastDNS)
 		}
+	}
+}
+
+// boundedMonitor runs one monitor's scans, one at a time, each in its own
+// goroutine with a deadline. A scan past its deadline is left to finish
+// (or to stay stuck) on its own: the loop goes on with the other monitors,
+// and this one is skipped until the scan returns. A panic in a scan is
+// logged, not fatal.
+type boundedMonitor struct {
+	name    string
+	timeout time.Duration
+	busy    atomic.Bool
+	stuck   atomic.Bool // logged once per stuck scan
+}
+
+func newBoundedMonitor(name string, timeout time.Duration) *boundedMonitor {
+	return &boundedMonitor{name: name, timeout: timeout}
+}
+
+func (m *boundedMonitor) run(scan func() monitor.ScanResult) (monitor.ScanResult, bool) {
+	if !m.busy.CompareAndSwap(false, true) {
+		return monitor.ScanResult{}, false
+	}
+	done := make(chan monitor.ScanResult, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[monitor] %s scan failed: %v", m.name, r)
+			}
+			if m.stuck.Swap(false) {
+				log.Printf("[monitor] %s scan finished, back on schedule", m.name)
+			}
+			m.busy.Store(false)
+			close(done)
+		}()
+		done <- scan()
+	}()
+	select {
+	case r, ok := <-done:
+		return r, ok
+	case <-time.After(m.timeout):
+		if !m.stuck.Swap(true) {
+			log.Printf("[monitor] %s scan still running after %s: skipped until it returns, the other monitors go on", m.name, m.timeout)
+		}
+		return monitor.ScanResult{}, false
 	}
 }
 
