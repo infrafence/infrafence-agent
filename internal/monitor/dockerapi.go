@@ -5,16 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/infrafence/infrafence-agent/internal/syspath"
 )
 
 // staticSocketPaths are well-known locations for Docker/Podman sockets.
@@ -22,74 +24,71 @@ var staticSocketPaths = []string{
 	"/var/run/docker.sock",
 	"/run/docker.sock",
 	"/run/podman/podman.sock",
-	"/var/snap/docker/common/run/docker.sock",      // Snap Docker
-	"/run/user/0/docker.sock",                       // rootless Docker (root)
-	"/run/user/0/podman/podman.sock",                // rootless Podman (root)
-	"/var/run/podman/podman.sock",                   // system Podman
+	"/var/snap/docker/common/run/docker.sock", // Snap Docker
+	"/run/user/0/docker.sock",                 // rootless Docker (root)
+	"/run/user/0/podman/podman.sock",          // rootless Podman (root)
+	"/var/run/podman/podman.sock",             // system Podman
 }
 
 var (
 	resolvedSocket     string
 	resolvedSocketOnce sync.Once
+	// trustedSocket is syspath.Socket; replaced in tests.
+	trustedSocket = syspath.Socket
 )
 
-// findDockerSocket returns the Docker/Podman socket path.
-// First checks static paths, then scans /run for sockets if not found.
+// findDockerSocket returns the Docker/Podman socket path: the first of the
+// well-known paths, or else the first docker*/podman* socket under /run,
+// that is a socket owned by root in directories only root can change
+// (syspath.Socket). The agent believes what this API says (containers,
+// their logs, their mounts), so a socket a local account could have put
+// there (in /tmp, in its own /run/user/<uid>, or through $DOCKER_HOST) is
+// never used: a fake API would have it ban addresses and read host files.
 func findDockerSocket() string {
 	resolvedSocketOnce.Do(func() {
-		// 1. Check static well-known paths
+		var refused []string
 		for _, sock := range staticSocketPaths {
-			if isSocket(sock) {
-				resolvedSocket = sock
-				log.Printf("[docker] found socket at %s", sock)
-				return
+			if !isSocket(sock) {
+				continue
 			}
+			if err := trustedSocket(sock); err != nil {
+				refused = append(refused, sock)
+				continue
+			}
+			resolvedSocket = sock
+			log.Printf("[docker] found socket at %s", sock)
+			return
 		}
 
-		// 2. Check rootless Docker/Podman for other UIDs in /run/user/
-		entries, err := os.ReadDir("/run/user")
-		if err == nil {
-			for _, e := range entries {
-				if !e.IsDir() {
-					continue
-				}
-				if _, err := strconv.Atoi(e.Name()); err != nil {
-					continue
-				}
-				for _, name := range []string{"docker.sock", "podman/podman.sock"} {
-					sock := filepath.Join("/run/user", e.Name(), name)
-					if isSocket(sock) {
-						resolvedSocket = sock
-						log.Printf("[docker] found rootless socket at %s", sock)
-						return
-					}
-				}
+		// Any other docker or podman socket root keeps under /run.
+		filepath.WalkDir("/run", func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
 			}
-		}
-
-		// 3. Scan common directories for any docker*.sock or podman*.sock
-		for _, dir := range []string{"/run", "/var/run", "/tmp"} {
-			filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-				if err != nil {
-					return nil
-				}
-				// Don't recurse too deep
-				if strings.Count(path, "/") > 5 {
+			if d.IsDir() {
+				// Not into users' runtime directories, nor too deep.
+				if path == "/run/user" || strings.Count(path, "/") > 3 {
 					return filepath.SkipDir
 				}
-				if info.Mode()&os.ModeSocket != 0 {
-					base := strings.ToLower(info.Name())
-					if strings.Contains(base, "docker") || strings.Contains(base, "podman") {
-						resolvedSocket = path
-						log.Printf("[docker] found socket via scan at %s", path)
-						return fmt.Errorf("found") // stop walking
-					}
-				}
 				return nil
-			})
-			if resolvedSocket != "" {
-				return
 			}
+			if d.Type()&fs.ModeSocket == 0 {
+				return nil
+			}
+			base := strings.ToLower(d.Name())
+			if !strings.Contains(base, "docker") && !strings.Contains(base, "podman") {
+				return nil
+			}
+			if err := trustedSocket(path); err != nil {
+				refused = append(refused, path)
+				return nil
+			}
+			resolvedSocket = path
+			log.Printf("[docker] found socket via scan at %s", path)
+			return fs.SkipAll
+		})
+		if resolvedSocket == "" && len(refused) > 0 {
+			log.Printf("[docker] not using %s: not a socket owned by root in directories only root can change", strings.Join(refused, ", "))
 		}
 	})
 	return resolvedSocket
@@ -197,7 +196,7 @@ func InspectDockerMounts(containerID string) map[string]string {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxInspect))
 	if err != nil {
 		return nil
 	}
@@ -230,7 +229,7 @@ func DockerVersion() string {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
 		return ""
 	}

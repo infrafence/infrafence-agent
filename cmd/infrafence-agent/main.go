@@ -96,6 +96,7 @@ func main() {
 		runRegister(serverURL, name, token, mode)
 
 	case "start":
+		hardenProcessEnv()
 		if runtime.GOOS == "freebsd" {
 			// OPNsense: the appliance run loop (appliance.go), none of the
 			// server agent's Linux components.
