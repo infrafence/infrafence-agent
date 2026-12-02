@@ -2791,6 +2791,12 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 	if guarded(ip, "banning") {
 		return // an SSH login in the last 30 days (sshlogins.go)
 	}
+	if cdn := watcher.CDNProvider(ip); cdn != "" && source == "webwatcher" {
+		// A CDN edge relays many visitors' requests (internal/watcher):
+		// banning it would cut every site off for them.
+		log.Printf("[%s] %s is a %s edge address — not banned (%s)", source, ip, cdn, reason)
+		return
+	}
 	until, expiresAt := time.Now().Add(localBanFor), (*string)(nil)
 	if d > 0 {
 		until = time.Now().Add(d)

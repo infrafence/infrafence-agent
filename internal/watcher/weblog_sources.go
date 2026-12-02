@@ -740,7 +740,10 @@ func (w *WebWatcher) Detection() *WebDetection {
 func (w *WebWatcher) clientIP(logPath, line string, e *accessLogEntry) (string, bool) {
 	src := w.sources[logPath]
 	if e.format == formatCombined && src.Container == "" {
-		return e.ip, true
+		// Only an address, in its canonical form (::ffff:203.0.113.5 is
+		// 203.0.113.5): anything else is never banned.
+		ip := normIP(e.ip)
+		return ip, ip != ""
 	}
 	if src.Container != "" && e.format == formatCombined {
 		fixForwardedFor(e, line)

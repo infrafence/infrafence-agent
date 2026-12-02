@@ -173,6 +173,8 @@ type WebWatcher struct {
 	// cfWarned: logs already warned about Cloudflare requests without
 	// CF-Connecting-IP.
 	cfWarned map[string]bool
+	// cdnWarned: logs already warned about requests from CDN edges.
+	cdnWarned map[string]bool
 
 	// http_flood (httpflood.go): request counts per address, ban history.
 	flood *floodState
@@ -2194,6 +2196,19 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	// so an exempt flood is logged rather than invisible.
 	if !w.banned[ip] && w.isTypeEnabled(httpFloodType) && !w.floodBacklog[logPath] && !floodStatic(uriRaw, entry.status) {
 		w.countFlood(ip, logPath, line, server, &entry)
+	}
+
+	// A CDN edge relays the requests of many visitors (the log has the
+	// edge, not the visitor): no rule below may ban it.
+	if cdn := cdnProvider(ip); cdn != "" {
+		if !w.cdnWarned[logPath] {
+			if w.cdnWarned == nil {
+				w.cdnWarned = make(map[string]bool)
+			}
+			w.cdnWarned[logPath] = true
+			log.Printf("[webwatcher] %s: requests come from %s edge addresses, not from the visitors; they are not checked (an edge is never banned). Log the visitor's address: Apache mod_remoteip, nginx real_ip, LiteSpeed \"Use Client IP in Header\"", logPath, cdn)
+		}
+		return
 	}
 
 	// Skip private/reserved IPs (Docker bridge, localhost, etc.)
