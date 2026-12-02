@@ -44,9 +44,10 @@ func TestTailBacklogOverSeveralReads(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The backlog: lines of an hour ago.
 	var b strings.Builder
 	for i := 0; b.Len() < maxTailRead+maxTailRead/4; i++ {
-		fmt.Fprintf(&b, "%s\n", floodLine("203.0.113.30", fmt.Sprintf("/page?id=%d", i), "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", 200))
+		fmt.Fprintf(&b, "%s\n", strings.Replace(floodLine("203.0.113.30", fmt.Sprintf("/page?id=%d", i), "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", 200), "10:00:00", "09:00:00", 1))
 	}
 	// An over-long line whose end looks like a request of its own.
 	b.WriteString(strings.Repeat("x", 2*maxTailLine) + floodLine("203.0.113.31", "/", "Mozilla/5.0", 200) + "\n")

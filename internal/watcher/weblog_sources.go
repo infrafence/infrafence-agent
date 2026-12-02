@@ -386,7 +386,7 @@ func traefikAccessLogOf(d *monitor.ContainerDetails, mounts map[string]string) t
 func readBounded(path string, max int64) ([]byte, error) {
 	// Regular files only (see openLogFile): the path is in a container's
 	// mount, and a FIFO swapped in since it was checked must not block.
-	f, err := openLogFile(path)
+	f, err := openLogFile(path, false)
 	if err != nil {
 		return nil, err
 	}
