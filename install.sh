@@ -635,8 +635,10 @@ register_agent() {
 
     info "Registering agent '${agent_name}' with ${server_url}..."
 
-    if ! INFRAFENCE_CONFIG="${CONFIG_DIR}/config.json" \
-        "${INSTALL_DIR}/${BINARY_NAME}" register "$server_url" "$agent_name" "$install_token"; then
+    # The token goes on stdin, never on the command line (any local user
+    # can read the process list).
+    if ! printf '%s\n' "$install_token" | INFRAFENCE_CONFIG="${CONFIG_DIR}/config.json" \
+        "${INSTALL_DIR}/${BINARY_NAME}" register --token-stdin "$server_url" "$agent_name"; then
         local os_info
         os_info="$(collect_system_info)"
         echo ""
