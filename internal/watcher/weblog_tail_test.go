@@ -84,3 +84,46 @@ func TestTailBacklogOverSeveralReads(t *testing.T) {
 		}
 	}
 }
+
+// A log rotated by renaming it and creating a new one is read from the
+// start of the new one, even when it is already longer than the old one.
+func TestTailRotationByRename(t *testing.T) {
+	w := NewWebWatcher(nil, nil, func(string, string, int) {}, func(string, string, string, map[string]string) {})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	line := func(i int) string {
+		return combinedLine("198.51.100.9", "GET", fmt.Sprintf("/p%d", i), 200, chromeUA) + "\n"
+	}
+	os.WriteFile(path, []byte(line(0)), 0o644)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.tailWithContext(ctx, path); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	time.Sleep(300 * time.Millisecond)
+
+	f, _ := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	f.WriteString(line(1))
+	f.Close()
+	waitAnalyzed := func(want uint64) {
+		t.Helper()
+		var got uint64
+		for range 50 {
+			time.Sleep(100 * time.Millisecond)
+			if got += w.RequestsAnalyzed(); got >= want {
+				break
+			}
+		}
+		if got != want {
+			t.Fatalf("%d lines read, want %d", got, want)
+		}
+	}
+	waitAnalyzed(1)
+
+	os.Rename(path, path+".1")
+	var b strings.Builder
+	for i := 2; i < 7; i++ {
+		b.WriteString(line(i))
+	}
+	os.WriteFile(path, []byte(b.String()), 0o644)
+	waitAnalyzed(5)
+}

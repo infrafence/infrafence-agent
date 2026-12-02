@@ -201,8 +201,12 @@ func (w *WebWatcher) mayBan() bool { return !w.monitorMode && !w.noBanLine }
 
 // ── Log path detection ──────────────────────────────────────────────
 
-// customLogPaths holds additional log paths configured from the panel.
-var customLogPaths []string
+// customLogPaths holds additional log paths configured from the panel
+// (set by the sync, read by the hot reload: under customLogMu).
+var (
+	customLogMu    sync.Mutex
+	customLogPaths []string
+)
 
 // SetCustomLogPaths stores user-defined log paths from the panel sync.
 // staticExtensions are file extensions that should never trigger WAF rules.
@@ -276,7 +280,9 @@ func unhex(c byte) byte {
 }
 
 func SetCustomLogPaths(paths []string) {
-	customLogPaths = paths
+	customLogMu.Lock()
+	customLogPaths = append([]string(nil), paths...)
+	customLogMu.Unlock()
 }
 
 // DetectWebLogInfo returns all web server access log paths with associated domains.
@@ -315,7 +321,10 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 	}
 
 	// 0. Custom user-defined log paths from the panel (glob patterns supported)
-	for _, pattern := range customLogPaths {
+	customLogMu.Lock()
+	custom := customLogPaths
+	customLogMu.Unlock()
+	for _, pattern := range custom {
 		if matches, err := filepath.Glob(pattern); err == nil && len(matches) > 0 {
 			for _, m := range matches {
 				if info, err := os.Stat(m); err == nil && !info.IsDir() {
@@ -1890,6 +1899,11 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
+	// The file being read: a log rotated by renaming it and creating a new
+	// one is read from the start, even when the new one has grown past the
+	// old offset by the next tick.
+	cur := fi
+
 	var partial string
 	// skipLine: the end of a line dropped as too long is still to come.
 	// catchingUp: the tail is reading lines of the past (a replay, a tail
@@ -1913,6 +1927,9 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 		}
 
 		size := fi.Size()
+		if !os.SameFile(fi, cur) {
+			cur, offset, partial, skipLine = fi, 0, "", false // rotated: a new file
+		}
 		if size <= offset {
 			if size < offset {
 				offset = 0 // rotated
