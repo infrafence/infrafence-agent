@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,8 +13,10 @@ import (
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
+	"github.com/infrafence/infrafence-agent/internal/authlog"
 	"github.com/infrafence/infrafence-agent/internal/firewall"
 	"github.com/infrafence/infrafence-agent/internal/loginhistory"
+	"github.com/infrafence/infrafence-agent/internal/netstate"
 )
 
 // The login guard: nothing the agent does by itself locks out the people
@@ -151,6 +154,9 @@ func scanSSHLogins() {
 	log.Printf("[ssh-logins] read %d file(s), %d KiB (%v%s) in %s: %d login(s), %d address(es) with an SSH login in the last 30 days, never banned",
 		r.Files, r.Bytes>>10, r.Sources, map[bool]string{true: ", cut at the size limits", false: ""}[r.Truncated],
 		time.Since(start).Round(time.Millisecond), len(r.Logins), len(sshLoginStore.ProtectedIPs()))
+	if r.Unconfirmed > 0 {
+		log.Printf("[ssh-logins] %d login(s) of the log files left out: their address has no login in the journal or the login records (wtmp), and any local program can write such a line", r.Unconfirmed)
+	}
 	if svc := sshLoginStore.ServiceUsers(); len(svc) > 0 {
 		log.Printf("[ssh-logins] service users (their logins protect no address): %s; %d address(es) only they logged in from can be banned",
 			serviceUserList(svc), len(sshLoginStore.IPs())-len(sshLoginStore.ProtectedIPs()))
@@ -162,12 +168,70 @@ func scanSSHLogins() {
 	}
 }
 
+// Live logins read from a log file are believed only once confirmed: any
+// local account can write a line that reads as sshd's "Accepted ..." to
+// the file (logger -t sshd), and a login keeps its address from being
+// banned for 30 days. The journal says which process logged a message
+// (authlog.FollowJournal passes sshd's own only); a log file does not, so
+// there the address must also hold a logged-in SSH session
+// (netstate.SSHLoggedIn), checked a few times over liveLoginChecks.
+var (
+	liveLoginTrusted = sync.OnceValue(func() bool { return authlog.Detect().Journal })
+	sshLoggedIn      = netstate.SSHLoggedIn
+	liveLoginChecks  = []time.Duration{time.Second, 3 * time.Second, 10 * time.Second}
+	liveLoginPending sync.Map // address -> struct{}: a confirmation is running
+	liveLoginWaiting atomic.Int32
+	unverifiedLogged atomic.Bool
+)
+
+// maxLiveLoginPending bounds the confirmations running at once.
+const maxLiveLoginPending = 64
+
 // noteLiveLogin records a login seen as it happened (the auth watcher's
-// "Accepted" lines, the session tracker's events).
+// "Accepted" lines, the session tracker's events), once confirmed.
 func noteLiveLogin(ip, user string, at time.Time) {
 	if sshLoginStore == nil {
 		return
 	}
+	if liveLoginTrusted() {
+		recordLiveLogin(ip, user, at)
+		return
+	}
+	if _, running := liveLoginPending.LoadOrStore(ip, struct{}{}); running {
+		return
+	}
+	if liveLoginWaiting.Add(1) > maxLiveLoginPending {
+		liveLoginWaiting.Add(-1)
+		liveLoginPending.Delete(ip)
+		return
+	}
+	go func() {
+		defer func() { liveLoginWaiting.Add(-1); liveLoginPending.Delete(ip) }()
+		for _, wait := range liveLoginChecks {
+			time.Sleep(wait)
+			addrs, seen := sshLoggedIn()
+			if !seen {
+				// No OpenSSH server process visible (the agent in a
+				// container without the host's processes): nothing to
+				// confirm with, and an administrator must not be locked
+				// out. Believed, as before.
+				if unverifiedLogged.CompareAndSwap(false, true) {
+					log.Printf("[ssh-logins] no SSH server process visible: logins read from %s are believed without a session to confirm them", authlog.Detect())
+				}
+				recordLiveLogin(ip, user, at)
+				return
+			}
+			if slices.Contains(addrs, ip) {
+				recordLiveLogin(ip, user, at)
+				return
+			}
+		}
+		log.Printf("[ssh-logins] %s: an SSH login line without an SSH session from that address: not added (a line any local program could have written)", ip)
+	}()
+}
+
+// recordLiveLogin adds a confirmed live login.
+func recordLiveLogin(ip, user string, at time.Time) {
 	if guessedLogin(ip) {
 		log.Printf("[ssh-logins] %s logged in right after failing the brute-force threshold: not added (it stays bannable)", ip)
 		return
@@ -176,6 +240,7 @@ func noteLiveLogin(ip, user string, at time.Time) {
 		log.Printf("[ssh-logins] more than %d new addresses logged in within an hour: %s not added", liveLoginNewMax, ip)
 		return
 	}
+	noteAddr(sshLogins, ip, maxSSHLogins)
 	if sshLoginStore.Note(ip, user, at) {
 		log.Printf("[ssh-logins] %s logged in over SSH: never banned for 30 days", ip)
 		if err := sshLoginStore.Save(); err != nil {

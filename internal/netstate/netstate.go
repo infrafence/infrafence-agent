@@ -672,6 +672,14 @@ func SSHSessions() (addrs []string, seen bool) {
 	return out, seen
 }
 
+// SSHLoggedIn returns the public clients of the established connections
+// held by logged-in OpenSSH processes (loggedInSockAddrs): what the kernel
+// and sshd's own processes say, nothing a local account can write. seen is
+// false when no OpenSSH server process is visible at all.
+func SSHLoggedIn() (addrs []string, seen bool) {
+	return loggedInSockAddrs(procRoot, Sockets(), SSHPorts(), passwdUsers())
+}
+
 func sessionAddrs(root string, inbound func(port int) []string) []string {
 	entries, err := os.ReadDir(root)
 	if err != nil {

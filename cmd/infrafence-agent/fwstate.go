@@ -81,7 +81,7 @@ func noteEgressEvent(e api.EventRequest) {
 			ip = e.Details["ip"]
 		}
 		if p := net.ParseIP(strings.TrimSpace(ip)); p != nil {
-			noteAddr(sshLogins, p.String(), maxSSHLogins)
+			// Remembered (sshLogins) once noteLiveLogin believes it.
 			noteLiveLogin(p.String(), e.Details["user"], time.Time{})
 		}
 	}

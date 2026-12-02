@@ -129,7 +129,11 @@ func TestScanFiles(t *testing.T) {
 	wtmp = append(wtmp, utmpRecord(8, "pts/0", "", "", nil, now.Add(-47*time.Hour))...)    // DEAD_PROCESS
 	wtmp = append(wtmp, utmpRecord(7, "tty1", "root", "", nil, now.Add(-46*time.Hour))...) // console
 	wtmp = append(wtmp, utmpRecord(7, "pts/1", "ops", "2001:db8::7", net.ParseIP("2001:db8::7"), now.Add(-time.Hour))...)
-	wtmp = append(wtmp, utmpRecord(7, "pts/2", "dns", "198.51.100.31", nil, now.Add(-2*time.Hour))...) // address only in ut_host
+	wtmp = append(wtmp, utmpRecord(7, "pts/2", "dns", "198.51.100.31", nil, now.Add(-2*time.Hour))...) // address only in ut_host: not sshd's
+	// Confirm three of the log files' addresses (sshd's records of the same logins).
+	wtmp = append(wtmp, utmpRecord(7, "pts/4", "root", "198.51.100.7", net.ParseIP("198.51.100.7"), now.Add(-30*time.Hour))...)
+	wtmp = append(wtmp, utmpRecord(7, "pts/5", "backup", "192.0.2.10", net.ParseIP("192.0.2.10"), now.AddDate(0, 0, -12))...)
+	wtmp = append(wtmp, utmpRecord(7, "pts/6", "rhel", "192.0.2.20", net.ParseIP("192.0.2.20"), now.AddDate(0, 0, -2))...)
 	wtmp = append(wtmp, utmpRecord(7, "pts/3", "old", "198.51.100.32", net.ParseIP("198.51.100.32"), now.AddDate(0, 0, -31))...)
 	wtmp = append(wtmp, utmpRecord(7, "ftp4242", "web", "198.51.100.33", net.ParseIP("198.51.100.33"), now.Add(-time.Hour))...) // an FTP login
 	wtmp = append(wtmp, 1, 2, 3)                                                                                                // a partial last record
@@ -151,15 +155,15 @@ func TestScanFiles(t *testing.T) {
 	for _, l := range r.Logins {
 		got[l.IP] = append(got[l.IP], l.User+"@"+l.Source)
 	}
+	// 198.51.100.8 is only in a log file, which any local account can
+	// write to: left out.
 	want := map[string]string{
-		"198.51.100.7":  "root@auth_log,deploy@auth_log",
-		"198.51.100.8":  "after@auth_log",
-		"192.0.2.10":    "backup@auth_log",
-		"192.0.2.20":    "rhel@auth_log",
+		"198.51.100.7":  "root@auth_log,deploy@auth_log,root@wtmp",
+		"192.0.2.10":    "backup@auth_log,backup@wtmp",
+		"192.0.2.20":    "rhel@auth_log,rhel@wtmp",
 		"203.0.113.77":  "root@journal",
 		"198.51.100.30": "root@wtmp",
 		"2001:db8::7":   "ops@wtmp",
-		"198.51.100.31": "dns@wtmp",
 	}
 	if len(got) != len(want) {
 		t.Errorf("got %v", got)
@@ -171,6 +175,9 @@ func TestScanFiles(t *testing.T) {
 	}
 	if lastCalled {
 		t.Error("last ran although wtmp was read")
+	}
+	if r.Unconfirmed != 1 {
+		t.Errorf("unconfirmed %d, want 1", r.Unconfirmed)
 	}
 	if strings.Join(r.Sources, ",") != "auth_log,journal,wtmp" || r.Truncated {
 		t.Errorf("sources %v truncated %v", r.Sources, r.Truncated)
@@ -201,10 +208,11 @@ func TestScanBounds(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(dir, "wtmp"), string(wtmp), now)
 
-	r := Scan(context.Background(), now, Options{
-		AuthGlobs: []string{filepath.Join(dir, "auth.log*")},
-		WtmpGlobs: []string{filepath.Join(dir, "wtmp")},
-	})
+	// The bounds of each reader, before confirmAuthLogins.
+	s := &scanner{now: now, since: now.Add(-Window), seen: map[string]bool{}}
+	s.scanAuthFiles(context.Background(), []string{filepath.Join(dir, "auth.log*")})
+	s.scanWtmp(context.Background(), []string{filepath.Join(dir, "wtmp")})
+	r := s.res
 	ips := map[string]bool{}
 	for _, l := range r.Logins {
 		ips[l.IP] = true
