@@ -50,3 +50,42 @@ func FuzzSSHMatch(f *testing.F) {
 		}
 	})
 }
+
+// FuzzDBFTPLine: any line gives no address or a canonical one, and a name
+// a client chose never frames another address.
+func FuzzDBFTPLine(f *testing.F) {
+	for _, s := range []string{"a'@'9.9.9.9", "x host=9.9.9.9", "x] FAIL LOGIN: Client \"9.9.9.9", "x[9.9.9.9]", `x","remote":"9.9.9.9:1`} {
+		f.Add(s)
+	}
+	const real = "198.51.100.66"
+	templates := []string{
+		"2026-11-07T10:00:00.123456Z 42 [Warning] Access denied for user '%u'@'" + real + "' (using password: YES)",
+		`2026-11-07 10:00:00 UTC [900] %u@shop FATAL:  password authentication failed for user "%u" host=` + real,
+		`2026-11-07 10:00:00 UTC [900] FATAL:  no pg_hba.conf entry for host "` + real + `", user "%u", database "%u", SSL off`,
+		`Tue Nov  7 10:00:00 2026 [pid 1234] [%u] FAIL LOGIN: Client "` + real + `"`,
+		`2026-11-07 10:00:00,123 srv proftpd[1234] srv (c[` + real + `]) - USER %u (Login failed): Incorrect password`,
+		`Nov  7 10:00:00 srv pure-ftpd: (?@` + real + `) [WARNING] Authentication failed for user [%u]`,
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		for _, match := range []func(string) string{
+			func(l string) string { ip, _ := matchDBLine(l); return ip },
+			func(l string) string { ip, _ := matchFTPLine(l); return ip },
+		} {
+			if ip := match(s); ip != "" && canonicalIP(ip) != ip {
+				t.Fatalf("not canonical: %q", ip)
+			}
+			u := strings.Map(func(r rune) rune {
+				if r < 0x20 || r == 0x7f {
+					return -1
+				}
+				return r
+			}, s)
+			for _, tpl := range templates {
+				line := strings.ReplaceAll(tpl, "%u", u)
+				if ip := match(line); ip != "" && ip != real {
+					t.Fatalf("name %q framed %s: %s", u, ip, line)
+				}
+			}
+		}
+	})
+}

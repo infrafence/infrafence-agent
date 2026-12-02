@@ -20,28 +20,30 @@ type FTPPattern struct {
 	Reason string
 }
 
-// ftpPatterns contains all FTP auth detection patterns.
-// Each regex must have a capture group for the IP address.
+// ftpPatterns contains all FTP auth detection patterns, each with a group
+// "ip" for the client's address. A client chooses the user name these
+// lines quote, so the address is taken where the server writes it: at the
+// end of vsftpd's line (anchored), before the user name in ProFTPD's and
+// Pure-FTPd's (the first one).
 //
 // vsftpd:
-//   - "FAIL LOGIN: Client \"X.X.X.X\""
+//   - "[pid N] [user] FAIL LOGIN: Client \"X\"" (::ffff:X with listen_ipv6)
 //
 // ProFTPD:
-//   - "(user[X.X.X.X])...USER ...Login failed"
-//   - "proftpd...[X.X.X.X]...no such user"
+//   - "server (host[X]) - USER user (Login failed): ..."
+//   - "server (host[X]) - USER user: no such user found from host [X] to ..."
 //
 // Pure-FTPd:
-//   - "pure-ftpd:...[X.X.X.X]...Authentication failed"
+//   - "pure-ftpd: (?@X) [WARNING] Authentication failed for user [user]"
 var ftpPatterns = []FTPPattern{
 	// ── vsftpd ───────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`FAIL LOGIN: Client "([\d.]+)"`), Reason: "ftp_brute_force"},
+	{Re: regexp.MustCompile(`\] FAIL LOGIN: Client "` + dbIP + `"$`), Reason: "ftp_brute_force"},
 
 	// ── ProFTPD ──────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`\(\S+\[([\d.]+)\]\).*USER \S+.*Login failed`), Reason: "ftp_brute_force"},
-	{Re: regexp.MustCompile(`proftpd.*\[([\d.]+)\].*no such user`), Reason: "ftp_brute_force"},
+	{Re: regexp.MustCompile(`^.*?proftpd\[\d+\][^(]*\(\S*\[` + dbIP + `\]\)(?: -|:) USER .*(?:\(Login failed\)|no such user)`), Reason: "ftp_brute_force"},
 
 	// ── Pure-FTPd ────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`pure-ftpd:.*\[([\d.]+)\].*Authentication failed`), Reason: "ftp_brute_force"},
+	{Re: regexp.MustCompile(`^.*?pure-ftpd(?:\[\d+\])?: \((?:\?|[^@() ]*)@` + dbIP + `\) \[WARNING\] Authentication failed for user \[`), Reason: "ftp_brute_force"},
 }
 
 // FTPWatcher tails FTP logs and calls onBan when an IP exceeds the threshold.
@@ -233,16 +235,18 @@ func (w *FTPWatcher) tail() error {
 	return logtail.Follow(context.Background(), w.logPath, 0, w.processLine)
 }
 
-func (w *FTPWatcher) processLine(line string) {
-	var ip, reason string
+// matchFTPLine returns the client address and reason of an FTP log line.
+func matchFTPLine(line string) (ip, reason string) {
 	for _, p := range ftpPatterns {
-		m := p.Re.FindStringSubmatch(line)
-		if len(m) >= 2 {
-			ip = m[1]
-			reason = p.Reason
-			break
+		if m := p.Re.FindStringSubmatch(line); m != nil {
+			return canonicalIP(m[p.Re.SubexpIndex("ip")]), p.Reason
 		}
 	}
+	return "", ""
+}
+
+func (w *FTPWatcher) processLine(line string) {
+	ip, reason := matchFTPLine(line)
 	if ip == "" {
 		return
 	}
