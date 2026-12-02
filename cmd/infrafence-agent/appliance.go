@@ -187,9 +187,13 @@ func runAppliance() {
 	_ = a.syncs.Now("initial")
 
 	if cfg.ReverbURL != "" {
-		wsClient := ws.New(cfg.ReverbURL, cfg.ReverbAppKey, cfg.AuthEndpoint, cfg.AgentToken, cfg.AgentID, a.reverbHandlers())
-		wsClient.SetGate(client.Gate())
-		go wsClient.Run()
+		if err := checkAuthEndpoint(cfg.ServerURL, cfg.AuthEndpoint); err != nil {
+			log.Printf("[reverb] real-time push not started: %v", err)
+		} else {
+			wsClient := ws.New(cfg.ReverbURL, cfg.ReverbAppKey, cfg.AuthEndpoint, cfg.AgentToken, cfg.AgentID, a.reverbHandlers())
+			wsClient.SetGate(client.Gate())
+			go wsClient.Run()
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

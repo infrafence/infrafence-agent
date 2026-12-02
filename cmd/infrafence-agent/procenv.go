@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strings"
 
@@ -35,4 +37,26 @@ func hardenProcessEnv() {
 			log.Printf("[agent] DOCKER_HOST=%q ignored: only a Unix socket owned by root, in directories only root can change, is used", h)
 		}
 	}
+}
+
+// checkAuthEndpoint refuses a websocket auth endpoint (it receives the
+// agent's token as a bearer token) that is not on the dashboard's own host,
+// or is plain http while the dashboard is https: the endpoint comes from the
+// dashboard's replies, and the token must never go anywhere else.
+func checkAuthEndpoint(serverURL, endpoint string) error {
+	s, err := url.Parse(serverURL)
+	if err != nil || s.Host == "" {
+		return fmt.Errorf("server URL %q", serverURL)
+	}
+	e, err := url.Parse(endpoint)
+	if err != nil || e.Host == "" {
+		return fmt.Errorf("auth endpoint %q is not a URL", endpoint)
+	}
+	if !strings.EqualFold(e.Hostname(), s.Hostname()) {
+		return fmt.Errorf("auth endpoint %s is not on the dashboard's host %s", e.Host, s.Host)
+	}
+	if e.Scheme != "https" && (e.Scheme != "http" || s.Scheme != "http") {
+		return fmt.Errorf("auth endpoint %s: https required", endpoint)
+	}
+	return nil
 }

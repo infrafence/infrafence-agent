@@ -973,6 +973,10 @@ func runAgent() {
 	}
 
 	startReverb := func() {
+		if err := checkAuthEndpoint(cfg.ServerURL, cfg.AuthEndpoint); err != nil {
+			log.Printf("[reverb] real-time push not started: %v", err)
+			return
+		}
 		wsClient := ws.New(cfg.ReverbURL, cfg.ReverbAppKey, cfg.AuthEndpoint, cfg.AgentToken, cfg.AgentID, reverbHandlers)
 		wsClient.SetGate(apiClient.Gate())
 		go wsClient.Run()
