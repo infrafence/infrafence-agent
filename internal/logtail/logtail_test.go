@@ -126,3 +126,27 @@ func TestTailRotation(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// Drain reads a backlog of several MaxRead chunks at once, within its bound.
+func TestTailDrain(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "log")
+	appendFile(t, p, "")
+	tl := &Tail{Path: p, MaxRead: 100, MaxLine: 1000}
+	if err := tl.Start(); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, p, strings.Repeat("0123456789\n", 50)) // 550 bytes
+	n := 0
+	if err := tl.Drain(func(string) { n++ }); err != nil {
+		t.Fatal(err)
+	}
+	if n != 50 {
+		t.Fatalf("%d lines in one drain", n)
+	}
+	appendFile(t, p, strings.Repeat("0123456789\n", 500)) // 5500 bytes > 16 polls
+	n = 0
+	_ = tl.Drain(func(string) { n++ })
+	if n == 0 || n >= 500 {
+		t.Fatalf("%d lines: the drain must stop at its bound", n)
+	}
+}

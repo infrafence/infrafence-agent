@@ -178,7 +178,7 @@ func scanSSHLogins() {
 var (
 	liveLoginTrusted = sync.OnceValue(func() bool { return authlog.Detect().Journal })
 	sshLoggedIn      = netstate.SSHLoggedIn
-	liveLoginChecks  = []time.Duration{time.Second, 3 * time.Second, 10 * time.Second}
+	liveLoginChecks  = []time.Duration{0, time.Second, 3 * time.Second, 10 * time.Second}
 	liveLoginPending sync.Map // address -> struct{}: a confirmation is running
 	liveLoginWaiting atomic.Int32
 	unverifiedLogged atomic.Bool

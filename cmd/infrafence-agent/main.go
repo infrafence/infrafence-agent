@@ -2135,11 +2135,21 @@ func runSecurityMonitors(client *api.Client) {
 	// Each monitor runs in its own goroutine with a deadline (see
 	// boundedMonitor): one stuck on a read (a hung mount, a file a user
 	// controls) never holds up the others.
-	psRun := newBoundedMonitor("port_scan", 30*time.Second)
-	flRun := newBoundedMonitor("flood", 30*time.Second)
-	egRun := newBoundedMonitor("egress", 30*time.Second)
-	dnsRun := newBoundedMonitor("dns", 30*time.Second)
-	fiRun := newBoundedMonitor("integrity", 5*time.Minute)
+	// A scan that returns after its deadline still has its events
+	// reported (the integrity monitor has already taken the changes into
+	// its baseline).
+	late := func(monitorType string) func(monitor.ScanResult) {
+		return func(r monitor.ScanResult) {
+			if len(r.Events) > 0 {
+				reportScanResult(client, monitorType, r)
+			}
+		}
+	}
+	psRun := newBoundedMonitor("port_scan", 30*time.Second, late("port_scan"))
+	flRun := newBoundedMonitor("flood", 30*time.Second, late("flood"))
+	egRun := newBoundedMonitor("egress", 30*time.Second, late("egress_threat_match"))
+	dnsRun := newBoundedMonitor("dns", 30*time.Second, late("dns_watch"))
+	fiRun := newBoundedMonitor("integrity", 5*time.Minute, late("integrity_change"))
 
 	// Establish file integrity baseline immediately
 	if _, ok := fiRun.run(integrity.Scan); ok {
@@ -2216,12 +2226,16 @@ func runSecurityMonitors(client *api.Client) {
 type boundedMonitor struct {
 	name    string
 	timeout time.Duration
+	late    func(monitor.ScanResult) // the result of a scan past its deadline
 	busy    atomic.Bool
-	stuck   atomic.Bool // logged once per stuck scan
+	// mu hands a result over either to run's caller or, once timedOut is
+	// set, to late: never lost between the two.
+	mu       sync.Mutex
+	timedOut bool
 }
 
-func newBoundedMonitor(name string, timeout time.Duration) *boundedMonitor {
-	return &boundedMonitor{name: name, timeout: timeout}
+func newBoundedMonitor(name string, timeout time.Duration, late func(monitor.ScanResult)) *boundedMonitor {
+	return &boundedMonitor{name: name, timeout: timeout, late: late}
 }
 
 func (m *boundedMonitor) run(scan func() monitor.ScanResult) (monitor.ScanResult, bool) {
@@ -2233,22 +2247,43 @@ func (m *boundedMonitor) run(scan func() monitor.ScanResult) (monitor.ScanResult
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[monitor] %s scan failed: %v", m.name, r)
-			}
-			if m.stuck.Swap(false) {
-				log.Printf("[monitor] %s scan finished, back on schedule", m.name)
+				m.mu.Lock()
+				m.timedOut = false
+				m.mu.Unlock()
 			}
 			m.busy.Store(false)
 			close(done)
 		}()
-		done <- scan()
+		r := scan()
+		m.mu.Lock()
+		if m.timedOut {
+			m.timedOut = false
+			m.mu.Unlock()
+			log.Printf("[monitor] %s scan finished, back on schedule", m.name)
+			if m.late != nil {
+				m.late(r)
+			}
+			return
+		}
+		done <- r
+		m.mu.Unlock()
 	}()
+	timer := time.NewTimer(m.timeout)
+	defer timer.Stop()
 	select {
 	case r, ok := <-done:
 		return r, ok
-	case <-time.After(m.timeout):
-		if !m.stuck.Swap(true) {
-			log.Printf("[monitor] %s scan still running after %s: skipped until it returns, the other monitors go on", m.name, m.timeout)
+	case <-timer.C:
+		m.mu.Lock()
+		select {
+		case r, ok := <-done: // finished just as the deadline passed
+			m.mu.Unlock()
+			return r, ok
+		default:
+			m.timedOut = true
 		}
+		m.mu.Unlock()
+		log.Printf("[monitor] %s scan still running after %s: skipped until it returns, the other monitors go on", m.name, m.timeout)
 		return monitor.ScanResult{}, false
 	}
 }

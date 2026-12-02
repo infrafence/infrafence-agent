@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,7 +89,9 @@ func (d *IntegrityDetector) Scan() ScanResult {
 	for _, path := range files {
 		hash, size, err := hashMonitored(path)
 		if err != nil {
-			if _, had := d.baselines[path]; had {
+			// Gone: forgotten. Unreadable for now, or past the size limit:
+			// its baseline is kept.
+			if errors.Is(err, fs.ErrNotExist) {
 				delete(d.baselines, path)
 			}
 			continue

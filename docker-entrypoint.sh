@@ -44,23 +44,25 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
         # The dashboard serves the agent API itself (override with INFRAFENCE_API_URL).
         API_BASE="${INFRAFENCE_API_URL:-$SERVER_URL}"
 
-        # The payload (it holds the API key) goes on stdin, never on curl's
-        # command line (visible to the host with hostPID); a redirect is
-        # followed to https only and never sent the key again (no
-        # --post30x: curl turns the POST into a GET without a body). The
-        # response holds the agent token: a private temporary file,
+        # The payload (it holds the API key) goes to curl in a file, never
+        # on its command line (visible to the host with hostPID), and a
+        # redirect is followed to https only. The files (the response
+        # holds the agent token) are in a private temporary directory,
         # removed at once.
         REG_DIR=$(mktemp -d)
-        HTTP_CODE=$(printf '%s' "${PAYLOAD}" | curl -sS -o "${REG_DIR}/response.json" -w "%{http_code}" \
+        trap 'rm -rf "${REG_DIR}"' EXIT
+        ( umask 077; printf '%s' "${PAYLOAD}" > "${REG_DIR}/payload.json" )
+        HTTP_CODE=$(curl -sS -o "${REG_DIR}/response.json" -w "%{http_code}" \
             -X POST "${API_BASE}/api/v1/agents/register-k8s" \
             -H "Content-Type: application/json" \
             -H "User-Agent: InfraFenceAgent/${AGENT_VERSION}" \
-            -L --proto-redir =https \
-            --data-binary @- 2>"${REG_DIR}/error.txt")
+            -L --post301 --post302 --post303 --proto-redir =https \
+            --data-binary "@${REG_DIR}/payload.json" 2>"${REG_DIR}/error.txt")
 
         RESPONSE=$(cat "${REG_DIR}/response.json" 2>/dev/null)
         CURL_ERR=$(cat "${REG_DIR}/error.txt" 2>/dev/null)
         rm -rf "${REG_DIR}"
+        trap - EXIT
 
         if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "201" ]]; then
             echo "[infrafence] ERROR: K8s registration failed (HTTP ${HTTP_CODE})."

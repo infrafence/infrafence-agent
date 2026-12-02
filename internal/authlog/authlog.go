@@ -24,6 +24,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -178,9 +179,9 @@ func readJournal(r io.Reader, onLine func(string)) error {
 			if !long {
 				entry = append(entry, chunk...)
 				if len(entry) <= maxJournalEntry {
-					if line, ok := journalLine(entry); ok {
+					if line, ok, untrusted := journalLine(entry); ok {
 						onLine(line)
-					} else if line == "untrusted" {
+					} else if untrusted {
 						if dropped++; dropped == 1 || dropped%1000 == 0 {
 							log.Printf("[authlog] dropped %d journal message(s) that name sshd but were not logged by sshd running as root", dropped)
 						}
@@ -215,17 +216,26 @@ type journalEntry struct {
 // sshdNames are the names OpenSSH's server processes log under.
 var sshdNames = map[string]bool{"sshd": true, "sshd-session": true, "sshd-auth": true}
 
+// reJournalIdent: a syslog name as programs use them ("sshd",
+// "postfix/smtpd"); reJournalPID a pid. A name or pid with a space, a
+// bracket or a colon would let the rebuilt line's tag read as another
+// program's ("x sshd[1]").
+var (
+	reJournalIdent = regexp.MustCompile(`^[A-Za-z0-9_.@/-]{1,64}$`)
+	reJournalPID   = regexp.MustCompile(`^\d{1,10}$`)
+)
+
 // journalLine turns one JSON entry into a short-format line. ok is false
-// for an entry without a message, and for a message that names sshd
-// without coming from it (line is then "untrusted").
-func journalLine(b []byte) (line string, ok bool) {
+// for an entry without a message or with a malformed name or pid, and
+// untrusted is true for a message that names sshd without coming from it.
+func journalLine(b []byte) (line string, ok, untrusted bool) {
 	var e journalEntry
 	if err := json.Unmarshal(b, &e); err != nil {
-		return "", false
+		return "", false, false
 	}
 	msg := journalField(e.Message)
 	if msg == "" {
-		return "", false
+		return "", false, false
 	}
 	ident, comm := journalField(e.Identifier), journalField(e.Comm)
 	if ident == "" {
@@ -233,12 +243,15 @@ func journalLine(b []byte) (line string, ok bool) {
 	}
 	if sshdNames[ident] || sshdNames[comm] {
 		if !sshdNames[comm] || journalField(e.UID) != "0" {
-			return "untrusted", false
+			return "", false, true
 		}
 	}
 	pid := journalField(e.SyslogPID)
 	if pid == "" {
 		pid = journalField(e.PID)
+	}
+	if (ident != "" && !reJournalIdent.MatchString(ident)) || (pid != "" && !reJournalPID.MatchString(pid)) {
+		return "", false, strings.Contains(ident, "sshd")
 	}
 	tag := ident
 	if tag == "" {
@@ -259,7 +272,7 @@ func journalLine(b []byte) (line string, ok bool) {
 	if i := strings.IndexAny(msg, "\r\n"); i >= 0 {
 		msg = msg[:i]
 	}
-	return t.Format("Jan _2 15:04:05") + " " + host + " " + tag + ": " + msg, true
+	return t.Format("Jan _2 15:04:05") + " " + host + " " + tag + ": " + msg, true, false
 }
 
 // journalField decodes a JSON string field, or one given as an array of

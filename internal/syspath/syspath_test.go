@@ -14,9 +14,10 @@ import (
 func asRoot(t *testing.T) string {
 	t.Helper()
 	me := uint32(os.Getuid())
-	old := trustedUID
+	old, oldGroup := trustedUID, groupHasMembers
 	trustedUID = func(uid uint32) bool { return uid == 0 || uid == me }
-	t.Cleanup(func() { trustedUID = old })
+	groupHasMembers = func(uint32) bool { return true }
+	t.Cleanup(func() { trustedUID, groupHasMembers = old, oldGroup })
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -160,5 +161,27 @@ func TestSafePATH(t *testing.T) {
 	}
 	if strings.Join(dropped, ",") != ",.,bin,"+bad {
 		t.Errorf("dropped %q", dropped)
+	}
+}
+
+// A directory writable by a group nobody is in (Debian's /usr/local, 2775
+// root:staff) is root's alone; by a group with members, it is not.
+func TestGroupWritableEmptyGroup(t *testing.T) {
+	dir := asRoot(t)
+	bin := filepath.Join(dir, "local")
+	if err := os.Mkdir(bin, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bin, 0o2775); err != nil {
+		t.Fatal(err)
+	}
+	// The test's group (not root's, nor the test user's uid) owns it.
+	groupHasMembers = func(uint32) bool { return true }
+	if _, _, err := Check(bin); err == nil {
+		t.Error("group with members accepted")
+	}
+	groupHasMembers = func(uint32) bool { return false }
+	if _, _, err := Check(bin); err != nil {
+		t.Errorf("empty group refused: %v", err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -24,7 +25,8 @@ var ErrUntrusted = errors.New("not controlled by root alone")
 
 // rootOnly reports whether only root can change fi: owned by root, not
 // writable by others, and writable by its group only when that group is
-// root's too.
+// root's too or has no member at all (Debian's /usr/local is 2775
+// root:staff, a group nobody is in unless an administrator adds them).
 func rootOnly(fi fs.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok || !trustedUID(st.Uid) {
@@ -34,10 +36,34 @@ func rootOnly(fi fs.FileInfo) bool {
 	if perm&0o002 != 0 {
 		return false
 	}
-	if perm&0o020 != 0 && !trustedUID(st.Gid) {
+	if perm&0o020 != 0 && st.Gid != 0 && groupHasMembers(st.Gid) {
 		return false
 	}
 	return true
+}
+
+// groupHasMembers reports whether any account is in group gid (listed in
+// /etc/group, or with it as primary group in /etc/passwd); true when that
+// can't be read. Replaced in tests.
+var groupHasMembers = func(gid uint32) bool {
+	g, err1 := os.ReadFile("/etc/group")
+	p, err2 := os.ReadFile("/etc/passwd")
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	id := strconv.FormatUint(uint64(gid), 10)
+	for _, line := range strings.Split(string(g), "\n") {
+		f := strings.Split(line, ":")
+		if len(f) >= 4 && f[2] == id && strings.TrimSpace(f[3]) != "" {
+			return true
+		}
+	}
+	for _, line := range strings.Split(string(p), "\n") {
+		if f := strings.Split(line, ":"); len(f) >= 4 && f[3] == id {
+			return true
+		}
+	}
+	return false
 }
 
 // dirsRootOnly checks every directory from "/" down to the parent of the

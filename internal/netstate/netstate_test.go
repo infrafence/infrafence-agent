@@ -37,10 +37,17 @@ func fakeProc(t *testing.T) {
 	}
 	_ = os.WriteFile(filepath.Join(dir, "net/tcp"), []byte(procTCP), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "net/tcp6"), []byte(procTCP6), 0o644)
-	old, oldCT := procRoot, conntrackTable
+	old, oldCT, oldCreds := procRoot, conntrackTable, procCreds
 	procRoot = dir
 	conntrackTable = func() string { return "" }
-	t.Cleanup(func() { procRoot, conntrackTable = old, oldCT })
+	// Processes run as root unless the test writes a status file.
+	procCreds = func(d string) (int, int, bool) {
+		if _, err := os.Stat(d + "/status"); err != nil {
+			return 0, 1, true
+		}
+		return oldCreds(d)
+	}
+	t.Cleanup(func() { procRoot, conntrackTable, procCreds = old, oldCT, oldCreds })
 }
 
 func TestParseAddr(t *testing.T) {
@@ -207,6 +214,11 @@ func TestSessionAddrs(t *testing.T) {
 	mkProc(t, exes, "200", "bash", "/usr/bin/bash", "HOME=/root\x00SSH_CONNECTION=198.51.100.7 54321 10.0.0.1 6379\x00")
 	mkProc(t, exes, "201", "sleep", "/usr/bin/sleep", "SSH_CONNECTION=203.0.113.9 1 10.0.0.1 6379\x00")
 	mkProc(t, exes, "202", "sleep", "/usr/bin/sleep", "SSH_CONNECTION=198.51.100.9 50000 10.0.0.1 8443\x00")
+	// The system's sshd binary run by a user (uid 1000, parent a shell):
+	// not the server's, even holding a connection.
+	mkProc(t, exes, "400", "sshd", "/usr/sbin/sshd", "", 5)
+	_ = os.WriteFile(filepath.Join(procRoot, "400", "status"), []byte("Name:\tsshd\nPPid:\t300\nUid:\t1000\t1000\t1000\t1000\n"), 0o644)
+	mkProc(t, exes, "203", "sleep", "/usr/bin/sleep", "SSH_CONNECTION=198.51.100.9 50000 10.0.0.1 8443\x00")
 	mkProc(t, exes, "300", "nginx", "/usr/sbin/nginx", "PATH=/usr/bin\x00")
 	if got := sessionAddrs(procRoot, Sockets()); !reflect.DeepEqual(got, []string{"198.51.100.7"}) {
 		t.Fatalf("got %v", got)
@@ -293,6 +305,7 @@ func TestSSHDBinary(t *testing.T) {
 		"/usr/sbin/sshd":                    true,
 		"/usr/lib/openssh/sshd-session":     true,
 		"/usr/libexec/openssh/sshd-session": true,
+		"/usr/lib/ssh/sshd-session":         true,
 		"/usr/sbin/sshd (deleted)":          true,
 		"/tmp/sshd":                         false,
 		"/usr/sbin/x/sshd":                  false,

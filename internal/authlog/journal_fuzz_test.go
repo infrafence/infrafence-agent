@@ -12,7 +12,7 @@ func FuzzJournalLine(f *testing.F) {
 	f.Add(`{"MESSAGE":"x","SYSLOG_IDENTIFIER":"sshd","_COMM":"logger","_UID":"1000"}`)
 	f.Add(`{"MESSAGE":[1,2,300],"_COMM":"sshd","_UID":"0"}`)
 	f.Fuzz(func(t *testing.T, s string) {
-		line, ok := journalLine([]byte(s))
+		line, ok, _ := journalLine([]byte(s))
 		if !ok {
 			return
 		}

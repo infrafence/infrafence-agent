@@ -579,8 +579,7 @@ func sshdSocketInodes(root string) map[uint64]bool {
 			break
 		}
 		dir := root + "/" + pid
-		comm, err := os.ReadFile(dir + "/comm")
-		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(comm)), "sshd") || !sshdBinary(readExe(dir)) {
+		if !rootSSHD(root, dir) {
 			continue
 		}
 		fds, _ := os.ReadDir(dir + "/fd")
@@ -795,6 +794,60 @@ func procTitle(dir string) string {
 	return strings.TrimSpace(t)
 }
 
+// isSSHD reports whether the process in dir is an OpenSSH server process:
+// comm "sshd*" and a binary sshdBinary accepts.
+func isSSHD(dir string) bool {
+	comm, err := os.ReadFile(dir + "/comm")
+	return err == nil && strings.HasPrefix(strings.TrimSpace(string(comm)), "sshd") && sshdBinary(readExe(dir))
+}
+
+// rootSSHD reports whether the process in dir is root's OpenSSH server: an
+// OpenSSH process running as root, or one whose parent is (a session's
+// unprivileged child, under its root monitor). An sshd a local user starts
+// from the system's binary runs as that user, and so does its parent: its
+// sessions are not the server's.
+func rootSSHD(root, dir string) bool {
+	if !isSSHD(dir) {
+		return false
+	}
+	uid, ppid, ok := procCreds(dir)
+	if !ok {
+		return false
+	}
+	if uid == 0 {
+		return true
+	}
+	parent := root + "/" + strconv.Itoa(ppid)
+	puid, _, ok := procCreds(parent)
+	return ok && puid == 0 && ppid > 1 && isSSHD(parent)
+}
+
+// procCreds returns the real uid and the parent pid of a process
+// (/proc/<pid>/status); replaced in tests.
+var procCreds = func(dir string) (uid, ppid int, ok bool) {
+	b, err := os.ReadFile(dir + "/status")
+	if err != nil {
+		return 0, 0, false
+	}
+	gotUID, gotPPid := false, false
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, _ := strings.Cut(line, ":")
+		f := strings.Fields(v)
+		if len(f) == 0 {
+			continue
+		}
+		switch k {
+		case "Uid":
+			uid, err = strconv.Atoi(f[0])
+			gotUID = err == nil
+		case "PPid":
+			ppid, err = strconv.Atoi(f[0])
+			gotPPid = err == nil
+		}
+	}
+	return uid, ppid, gotUID && gotPPid
+}
+
 // sshdBinary reports whether exe (the target of /proc/<pid>/exe) is an
 // OpenSSH server binary installed by the system: a process can name itself
 // "sshd", it cannot run from these root-owned directories unless root put
@@ -806,7 +859,7 @@ func sshdBinary(exe string) bool {
 	default:
 		return false
 	}
-	for _, dir := range []string{"/usr/sbin/", "/usr/bin/", "/sbin/", "/usr/lib/openssh/", "/usr/libexec/openssh/", "/usr/libexec/", "/usr/local/sbin/", "/usr/local/libexec/"} {
+	for _, dir := range []string{"/usr/sbin/", "/usr/bin/", "/sbin/", "/usr/lib/openssh/", "/usr/lib/ssh/", "/usr/libexec/openssh/", "/usr/libexec/", "/usr/local/sbin/", "/usr/local/libexec/"} {
 		if strings.HasPrefix(exe, dir) && !strings.Contains(exe[len(dir):], "/") {
 			return true
 		}
@@ -864,8 +917,7 @@ func loggedInSockAddrs(root string, socks []Conn, sshPorts []int, users map[stri
 			break
 		}
 		dir := root + "/" + pid
-		comm, err := os.ReadFile(dir + "/comm")
-		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(comm)), "sshd") || !sshdBinary(readExe(dir)) {
+		if !rootSSHD(root, dir) {
 			continue
 		}
 		seen = true

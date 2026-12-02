@@ -28,6 +28,9 @@ type DBPattern struct {
 	Reason string
 	Port   int
 	OneIP  bool
+	// ByPID: the line has no client address of PostgreSQL's own: it is
+	// the one of the backend's "connection received" line (pgClients).
+	ByPID bool
 }
 
 // dbPatterns contains all database auth detection patterns.
@@ -46,10 +49,16 @@ type DBPattern struct {
 //   - "Host 'X' is blocked because of many connection errors"
 //   - "Aborted connection N to db: 'd' user: 'u' host: 'X' (Got an error reading communication packets)"
 //
-// PostgreSQL (with the client's address in log_line_prefix, %h or %r):
-//   - "FATAL: password authentication failed for user ... host=X"
-//   - "FATAL: no pg_hba.conf entry for host \"X\", user ..."
-//   - "LOG: could not receive data from client: Connection reset by peer ... host=X"
+// PostgreSQL (with log_connections, and %p in log_line_prefix):
+//   - "[pid] LOG: connection received: host=X port=N" gives the backend's
+//     client; its later lines are counted for that client:
+//   - "[pid] FATAL: password authentication failed for user ..."
+//   - "[pid] LOG: could not receive data from client: Connection reset by peer"
+//   - "FATAL: no pg_hba.conf entry for host \"X\", user ..." (the address is
+//     in the message itself)
+//
+// An address log_line_prefix shows (%h, %r) is never taken: a role or
+// database name in the same prefix (%u, %d) can read "host=X" too.
 //
 // MongoDB:
 //   - 4.4 and later (JSON): "msg":"Authentication failed", "remote":"X:port"
@@ -59,13 +68,12 @@ var dbPatterns = []DBPattern{
 	// ── MySQL / MariaDB ───────────────────────────────────────────────
 	{Re: regexp.MustCompile(`Access denied for user '.*'@'` + dbIP + `' \(using password: (?:YES|NO)\)\.?$`), Reason: "db_brute_force", Port: 3306},
 	{Re: regexp.MustCompile(`Host '` + dbIP + `' is blocked because of many connection errors(?:; unblock with 'mysqladmin flush-hosts')?\.?$`), Reason: "db_brute_force", Port: 3306},
-	{Re: regexp.MustCompile(`Aborted connection \d+ to db: '.*' user: '.*' host: '` + dbIP + `' \([A-Za-z ]+\)\.?$`), Reason: "db_suspicious", Port: 3306},
+	{Re: regexp.MustCompile(`Aborted connection \d+ to db: '.*' user: '.*' host: '` + dbIP + `' \([^()]*\)\.?$`), Reason: "db_suspicious", Port: 3306},
 
-	// ── PostgreSQL ────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`FATAL:\s+password authentication failed for user .*(?:host|client)[= ]+"?` + dbIP), Reason: "db_brute_force", Port: 5432, OneIP: true},
-	{Re: regexp.MustCompile(`(?:host|client)[= ]+"?` + dbIP + `.* FATAL:\s+password authentication failed for user `), Reason: "db_brute_force", Port: 5432, OneIP: true},
+	// ── PostgreSQL (the client is found by its backend pid: pgClients) ──
 	{Re: regexp.MustCompile(`FATAL:\s+no pg_hba\.conf entry for host "?` + dbIP), Reason: "db_brute_force", Port: 5432, OneIP: true},
-	{Re: regexp.MustCompile(`could not receive data from client.*(?:host|client)[= ]+"?` + dbIP), Reason: "db_suspicious", Port: 5432, OneIP: true},
+	{Re: regexp.MustCompile(`FATAL:\s+password authentication failed for user "`), Reason: "db_brute_force", Port: 5432, ByPID: true},
+	{Re: regexp.MustCompile(`could not receive data from client: `), Reason: "db_suspicious", Port: 5432, ByPID: true},
 
 	// ── MongoDB (before 4.4; 4.4+ JSON lines: mongoJSONFailure) ───────
 	{Re: regexp.MustCompile(`(?:Failed to authenticate|[Aa]uthentication failed).*(?:from client|client:)\s*` + dbIP), Reason: "db_brute_force", Port: 27017, OneIP: true},
@@ -76,17 +84,87 @@ var dbPatterns = []DBPattern{
 // and MongoDB write IPv4 clients as ::ffff:a.b.c.d on IPv6 sockets.
 const dbIP = `(?P<ip>[0-9A-Fa-f:.]{2,45})`
 
+// pgConnReceived is PostgreSQL's own message (log_connections), written
+// before the backend knows the role or the database: the address ends it.
+var pgConnReceived = regexp.MustCompile(`LOG:\s+connection received: host=` + dbIP + `(?: port=\d+)?$`)
+
+// rePGPID: the backend pid of log_line_prefix's "[%p]", the first one.
+var rePGPID = regexp.MustCompile(`\[(\d{1,10})\]`)
+
+// pgClients remembers the client of each PostgreSQL backend for a minute
+// (at most pgClientsMax backends).
+var pgClients = struct {
+	sync.Mutex
+	m map[string]pgClient
+}{m: map[string]pgClient{}}
+
+type pgClient struct {
+	ip string
+	at time.Time
+}
+
+const pgClientsMax = 10000
+
+func pgClientOf(line string) string {
+	m := rePGPID.FindStringSubmatch(line)
+	if m == nil {
+		return ""
+	}
+	pgClients.Lock()
+	defer pgClients.Unlock()
+	c, ok := pgClients.m[m[1]]
+	if !ok || time.Since(c.at) > time.Minute {
+		return ""
+	}
+	return c.ip
+}
+
+func notePGClient(line string) bool {
+	m := pgConnReceived.FindStringSubmatch(line)
+	if m == nil {
+		return false
+	}
+	pid := rePGPID.FindStringSubmatch(line)
+	ip := canonicalIP(m[1])
+	if pid == nil || ip == "" {
+		return true
+	}
+	pgClients.Lock()
+	defer pgClients.Unlock()
+	if len(pgClients.m) >= pgClientsMax {
+		for k, c := range pgClients.m {
+			if time.Since(c.at) > time.Minute {
+				delete(pgClients.m, k)
+			}
+		}
+		if len(pgClients.m) >= pgClientsMax {
+			return true
+		}
+	}
+	pgClients.m[pid[1]] = pgClient{ip, time.Now()}
+	return true
+}
+
 // matchDBLine returns the client address and the pattern of a database log
 // line, or "" and nil.
 func matchDBLine(line string) (string, *DBPattern) {
 	if ip, ok := mongoJSONFailure(line); ok {
 		return ip, &mongoJSONPattern
 	}
+	if notePGClient(line) {
+		return "", nil
+	}
 	for i := range dbPatterns {
 		p := &dbPatterns[i]
 		m := p.Re.FindStringSubmatch(line)
 		if m == nil {
 			continue
+		}
+		if p.ByPID {
+			if ip := pgClientOf(line); ip != "" {
+				return ip, p
+			}
+			return "", nil
 		}
 		ip := canonicalIP(stripPort(m[p.Re.SubexpIndex("ip")]))
 		if ip == "" || (p.OneIP && !onlyAddress(line, ip)) {

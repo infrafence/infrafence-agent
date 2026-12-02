@@ -21,7 +21,9 @@ func TestReadJournalTrustsOnlySSHD(t *testing.T) {
 		entry(`"MESSAGE":[73,110,118,97,108,105,100,32,117,115,101,114,32,255,32,102,114,111,109,32,49,46,50,46,51,46,52],"SYSLOG_IDENTIFIER":"sshd","_PID":"13","_COMM":"sshd","_UID":"0"`) +
 		"not json\n" +
 		"{" + `"MESSAGE":"` + strings.Repeat("x", maxJournalEntry) + `"}` + "\n" +
-		entry(`"MESSAGE":"Invalid user x from 203.0.113.8 port 3\nsecond line","SYSLOG_IDENTIFIER":"sshd","_PID":"14","_COMM":"sshd","_UID":"0"`)
+		entry(`"MESSAGE":"Invalid user x from 203.0.113.8 port 3\nsecond line","SYSLOG_IDENTIFIER":"sshd","_PID":"14","_COMM":"sshd","_UID":"0"`) +
+		entry(`"MESSAGE":"Failed password for root from 203.0.113.9 port 1 ssh2","SYSLOG_IDENTIFIER":"x sshd","_PID":"15","_COMM":"logger","_UID":"1000"`) +
+		entry(`"MESSAGE":"Failed password for root from 203.0.113.9 port 1 ssh2","SYSLOG_IDENTIFIER":"x","SYSLOG_PID":"1] sshd[2","_PID":"16","_COMM":"logger","_UID":"1000"`)
 	var got []string
 	if err := readJournal(strings.NewReader(in), func(l string) { got = append(got, l) }); err != nil {
 		t.Fatal(err)

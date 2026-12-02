@@ -157,6 +157,7 @@ const (
 func (w *AuditLogWatcher) tail() error {
 	t := logtail.New(w.logPath)
 	t.MaxRead, t.MaxLine = maxAuditRead, maxAuditLine
+	t.OnReset = func() { w.cur = auditEntryState{} } // rotated mid-entry
 	if err := t.Start(); err != nil {
 		return err
 	}
@@ -171,7 +172,7 @@ func (w *AuditLogWatcher) tail() error {
 			return nil
 		case <-ticker.C:
 		}
-		if err := t.Poll(w.feedLine); err != nil {
+		if err := t.Drain(w.feedLine); err != nil {
 			return err
 		}
 	}
@@ -187,7 +188,18 @@ type auditEntryState struct {
 	id       string
 	section  string
 	sections map[string]*strings.Builder
+	started  time.Time
 }
+
+// auditEntryStale: an entry whose Z boundary never came (a line dropped as
+// too long, a writer killed) is given up this long after its A boundary,
+// when another transaction's A boundary comes. A request body is written
+// with the rest of its entry, at once, so a boundary inside it never comes
+// that late.
+const auditEntryStale = 30 * time.Second
+
+// auditNow is replaced in tests.
+var auditNow = time.Now
 
 // parsedSections are the sections parseSections reads.
 var parsedSections = map[string]bool{"A": true, "B": true, "F": true, "H": true}
@@ -199,8 +211,9 @@ func (w *AuditLogWatcher) feedLine(line string) {
 	if m := sectionBoundary.FindStringSubmatch(line); m != nil {
 		id, sec := m[1], m[2]
 		switch {
-		case cur.id == "" && sec == "A", cur.id == id && sec == "A":
-			*cur = auditEntryState{id: id, section: "A", sections: map[string]*strings.Builder{}}
+		case cur.id == "" && sec == "A", cur.id == id && sec == "A",
+			sec == "A" && auditNow().Sub(cur.started) > auditEntryStale:
+			*cur = auditEntryState{id: id, section: "A", sections: map[string]*strings.Builder{}, started: auditNow()}
 			cur.sections["A"] = &strings.Builder{}
 			return
 		case cur.id != "" && cur.id == id && sec == "Z":

@@ -60,7 +60,8 @@ func FuzzDBFTPLine(f *testing.F) {
 	const real = "198.51.100.66"
 	templates := []string{
 		"2026-11-07T10:00:00.123456Z 42 [Warning] Access denied for user '%u'@'" + real + "' (using password: YES)",
-		`2026-11-07 10:00:00 UTC [900] %u@shop FATAL:  password authentication failed for user "%u" host=` + real,
+		`2026-11-07 10:00:00 UTC [77] %u@%u FATAL:  password authentication failed for user "%u"`,
+		`2026-11-07 10:00:00 UTC [78] %u@%u host=` + real + ` FATAL:  password authentication failed for user "%u"`,
 		`2026-11-07 10:00:00 UTC [900] FATAL:  no pg_hba.conf entry for host "` + real + `", user "%u", database "%u", SSL off`,
 		`Tue Nov  7 10:00:00 2026 [pid 1234] [%u] FAIL LOGIN: Client "` + real + `"`,
 		`2026-11-07 10:00:00,123 srv proftpd[1234] srv (c[` + real + `]) - USER %u (Login failed): Incorrect password`,

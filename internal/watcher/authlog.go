@@ -91,12 +91,17 @@ func sshRe(msg string) *regexp.Regexp {
 // (OpenSSH 9.8 and 10.0 split it), with the pid.
 var reSSHDTag = regexp.MustCompile(`^sshd(?:-session|-auth)?(?:\[\d+\])?$`)
 
+// reBusyboxSSHD: busybox syslogd's layout, with the facility and level
+// before the tag ("Mmm dd hh:mm:ss host auth.info sshd[pid]: message").
+var reBusyboxSSHD = regexp.MustCompile(`^[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \S+ [a-z0-9]+\.[a-z]+ sshd(?:-session|-auth)?(?:\[\d+\])?: (.*)$`)
+
 // sshdMessage returns sshd's message of a syslog-format line: the text
-// after the "sshd[pid]: " tag, which must end the line's header (the first
-// ": " of the line; a host name or a time holds none). A line of another
-// program, whatever text it carries, is not sshd's. A line with no header
-// at all is taken as the bare message (the patterns are anchored on its
-// start).
+// after the "sshd[pid]: " tag, which must end the line's header (a host
+// name or a time holds no ": "). A line of another program, or with a tag
+// that is not exactly sshd's ("x sshd[1]", which a local program can log
+// under), is not sshd's. A line with no header at all is taken as the bare
+// message: the patterns are anchored on its start, so a line with a header
+// of another layout never matches.
 func sshdMessage(line string) (string, bool) {
 	if tag, msg, ok := loginhistory.SyslogMessage(line); ok {
 		if reSSHDTag.MatchString(tag) {
@@ -104,17 +109,8 @@ func sshdMessage(line string) (string, bool) {
 		}
 		return "", false
 	}
-	if i := strings.Index(line, ": "); i >= 0 {
-		head := line[:i]
-		if j := strings.LastIndexAny(head, " \t"); j >= 0 {
-			if reSSHDTag.MatchString(head[j+1:]) {
-				return line[i+2:], true
-			}
-			return line, true
-		}
-		if reSSHDTag.MatchString(head) {
-			return line[i+2:], true
-		}
+	if m := reBusyboxSSHD.FindStringSubmatch(line); m != nil {
+		return m[1], true
 	}
 	return line, true
 }

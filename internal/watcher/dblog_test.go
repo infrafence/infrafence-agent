@@ -54,7 +54,7 @@ func accessDenied(ip string) string {
 
 const (
 	abortedLine = "2026-11-07T10:00:00.123456Z 43 [Warning] Aborted connection 43 to db: 'shop' user: 'app' host: '%s' (Got an error reading communication packets)"
-	pgDropLine  = `2026-11-07 10:00:00 UTC [812] app@shop LOG:  could not receive data from client: Connection reset by peer connection host=%s`
+	pgDropLine  = `2026-11-07 10:00:00 UTC [812] app@shop LOG:  could not receive data from client: Connection reset by peer`
 )
 
 // Dropped connections (MySQL "Aborted connection", PostgreSQL "could not
@@ -64,7 +64,8 @@ func TestDBSuspiciousNeverBans(t *testing.T) {
 	w, bans, evs := newTestDBWatcher()
 	for i := 0; i < 20; i++ {
 		w.processLine(fmt.Sprintf(abortedLine, "203.0.113.20"))
-		w.processLine(fmt.Sprintf(pgDropLine, "203.0.113.21"))
+		w.processLine(`2026-11-07 10:00:00 UTC [812] [unknown]@[unknown] LOG:  connection received: host=203.0.113.21 port=5000`)
+		w.processLine(pgDropLine)
 	}
 	b, e := collectDB(bans, evs)
 	if len(b) != 0 {
@@ -299,7 +300,9 @@ func TestDBKnownClientPostgreSQL(t *testing.T) {
 	})
 	for i := 0; i < 5; i++ {
 		for _, ip := range []string{"203.0.113.50", "203.0.113.60"} {
-			w.processLine(fmt.Sprintf(`2026-11-07 10:00:00 UTC [900] app@shop FATAL:  password authentication failed for user "app" connection authorized: host=%s`, ip))
+			pid := map[string]string{"203.0.113.50": "900", "203.0.113.60": "901"}[ip]
+			w.processLine(fmt.Sprintf(`2026-11-07 10:00:00 UTC [%s] [unknown]@[unknown] LOG:  connection received: host=%s port=5000`, pid, ip))
+			w.processLine(fmt.Sprintf(`2026-11-07 10:00:00 UTC [%s] app@shop FATAL:  password authentication failed for user "app"`, pid))
 		}
 	}
 	b, e := collectDB(bans, evs)

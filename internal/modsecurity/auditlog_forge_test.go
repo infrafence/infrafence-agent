@@ -73,3 +73,24 @@ func TestAuditTailBounded(t *testing.T) {
 		}
 	}
 }
+
+// An entry whose Z boundary never came is given up once it is stale, so
+// the next entries are read; a forged A inside a body (written at once)
+// is not.
+func TestAuditStaleEntryGivenUp(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	old := auditNow
+	auditNow = func() time.Time { return now }
+	t.Cleanup(func() { auditNow = old })
+	var got []AuditEntry
+	w := &AuditLogWatcher{onEvent: func(e AuditEntry) { got = append(got, e) }, recentIPs: map[string]time.Time{}}
+	cut := strings.Split(vpatchAuditEntry, "--8a7f1c2e-Z--")[0]
+	buf := strings.ReplaceAll(cut, "8a7f1c2e", "11111111")
+	w.processBuffer(&buf)
+	now = now.Add(time.Minute)
+	buf = vpatchAuditEntry
+	w.processBuffer(&buf)
+	if len(got) != 1 || got[0].SourceIP != "198.51.100.23" {
+		t.Fatalf("got %+v", got)
+	}
+}

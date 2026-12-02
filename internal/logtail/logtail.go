@@ -60,6 +60,10 @@ type Tail struct {
 	Path    string
 	MaxRead int64 // bytes read per poll at most
 	MaxLine int   // longer lines are dropped up to their end
+	// OnReset, when set, runs when the file is read again from its start
+	// (replaced or truncated): what the caller kept of an unfinished
+	// record of the old file is no longer to be continued.
+	OnReset func()
 
 	offset   int64
 	ino      uint64
@@ -107,6 +111,9 @@ func (t *Tail) Poll(onLine func(string)) error {
 	if ino := inode(fi); ino != t.ino || size < t.offset {
 		t.ino, t.offset = ino, 0
 		t.partial, t.skipLine = t.partial[:0], false
+		if t.OnReset != nil {
+			t.OnReset()
+		}
 	}
 	if size <= t.offset {
 		return nil
@@ -186,10 +193,34 @@ func (t *Tail) Follow(ctx context.Context, poll time.Duration, onLine func(strin
 			return ctx.Err()
 		case <-ticker.C:
 		}
-		if err := t.Poll(onLine); err != nil {
+		if err := t.Drain(onLine); err != nil {
 			return err
 		}
 	}
+}
+
+// maxDrain bounds the polls Drain makes at once: a log written faster than
+// that is read on the next ticks.
+const maxDrain = 16
+
+// Drain polls until the file is read to its end, at most maxDrain times
+// (MaxRead bytes each): a burst of lines (a local program flooding syslog)
+// does not hold the tail behind for long.
+func (t *Tail) Drain(onLine func(string)) error {
+	maxRead := t.MaxRead
+	if maxRead <= 0 {
+		maxRead = DefaultMaxRead
+	}
+	for range maxDrain {
+		before := t.offset
+		if err := t.Poll(onLine); err != nil {
+			return err
+		}
+		if t.offset-before < maxRead {
+			return nil
+		}
+	}
+	return nil
 }
 
 func inode(fi os.FileInfo) uint64 {

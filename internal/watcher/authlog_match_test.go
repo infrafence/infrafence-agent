@@ -49,6 +49,9 @@ func TestMatchSSHRealFormats(t *testing.T) {
 		{"Nov  3 10:00:00 web1 pure-ftpd: Failed password for root from 203.0.113.7 port 1 ssh2", "", ""},
 		{"Nov  3 10:00:00 web1 CRON[1]: Invalid user x from 203.0.113.7 port 1", "", ""},
 		{"Nov  3 10:00:00 web1 sshd[10]: Invalid user admin from not.an.ip port 43210", "", ""},
+		// A tag that only ends in "sshd[pid]" (logger -t "x sshd").
+		{"Dec  2 10:00:00 web1 x sshd[1]: Failed password for root from 203.0.113.7 port 1 ssh2", "", ""},
+		{"Dec  2 10:00:00 web1 x[1] sshd[2]: Failed password for root from 203.0.113.7 port 1 ssh2", "", ""},
 	}
 	for _, c := range cases {
 		ip, reason := matchSSH(c.line)
