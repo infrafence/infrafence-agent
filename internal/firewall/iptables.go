@@ -228,9 +228,13 @@ func isLocalIP(ip net.IP) bool {
 	return localIPs[ip.String()]
 }
 
-// isReservedIP returns true for loopback, link-local, and private IPs
-// that must never be banned via iptables.
+// isReservedIP returns true for loopback, link-local, private and shared
+// (carrier-grade NAT, 100.64.0.0/10: a provider's own network, or a VPN
+// such as Tailscale's) IPs that must never be banned via iptables.
 func isReservedIP(ip net.IP) bool {
+	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1]&0xc0 == 64 {
+		return true
+	}
 	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate()
 }
 

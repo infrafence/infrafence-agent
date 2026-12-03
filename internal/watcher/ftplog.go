@@ -1,7 +1,7 @@
 package watcher
 
 import (
-	"io"
+	"context"
 	"log"
 	"net"
 	"os"
@@ -10,36 +10,49 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/infrafence/infrafence-agent/internal/loginhistory"
+	"github.com/infrafence/infrafence-agent/internal/logtail"
 )
 
-// FTPPattern pairs a compiled regex with the event reason.
+// FTPPattern pairs a compiled regex with the event reason, for the lines
+// of program Prog in a syslog file ("": the program's own log file).
 type FTPPattern struct {
+	Prog   string
 	Re     *regexp.Regexp
 	Reason string
 }
 
-// ftpPatterns contains all FTP auth detection patterns.
-// Each regex must have a capture group for the IP address.
+// ftpPatterns contains all FTP auth detection patterns, each with a group
+// "ip" for the client's address, for one program's lines: in a syslog file
+// (Prog: the line's tag, the pattern applied to its message), or in the
+// program's own log file (Prog "": the pattern applied to the whole line,
+// from its start). A client chooses the user name these lines quote, and
+// other programs' lines in the same syslog file quote what their clients
+// chose too (an SSH user name), so each pattern is anchored on where the
+// server writes the address: at the end of vsftpd's line, before the user
+// name in ProFTPD's and Pure-FTPd's.
 //
 // vsftpd:
-//   - "FAIL LOGIN: Client \"X.X.X.X\""
+//   - "[pid N] [user] FAIL LOGIN: Client \"X\"" (::ffff:X with listen_ipv6)
 //
 // ProFTPD:
-//   - "(user[X.X.X.X])...USER ...Login failed"
-//   - "proftpd...[X.X.X.X]...no such user"
+//   - "server (host[X]) - USER user (Login failed): ..."
+//   - "server (host[X]): USER user: no such user found from host [X] to ..."
 //
 // Pure-FTPd:
-//   - "pure-ftpd:...[X.X.X.X]...Authentication failed"
+//   - "pure-ftpd: (?@X) [WARNING] Authentication failed for user [user]"
 var ftpPatterns = []FTPPattern{
 	// ── vsftpd ───────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`FAIL LOGIN: Client "([\d.]+)"`), Reason: "ftp_brute_force"},
+	{Prog: "vsftpd", Re: regexp.MustCompile(`^(?:\[pid \d+\] )?\[.*\] FAIL LOGIN: Client "` + dbIP + `"$`), Reason: "ftp_brute_force"},
+	{Re: regexp.MustCompile(`^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4} \[pid \d+\] \[.*\] FAIL LOGIN: Client "` + dbIP + `"$`), Reason: "ftp_brute_force"},
 
 	// ── ProFTPD ──────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`\(\S+\[([\d.]+)\]\).*USER \S+.*Login failed`), Reason: "ftp_brute_force"},
-	{Re: regexp.MustCompile(`proftpd.*\[([\d.]+)\].*no such user`), Reason: "ftp_brute_force"},
+	{Prog: "proftpd", Re: regexp.MustCompile(`^\S+ \(\S*\[` + dbIP + `\]\)(?: -|:) USER .*(?:\(Login failed\)|no such user)`), Reason: "ftp_brute_force"},
+	{Re: regexp.MustCompile(`^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ \S+ proftpd\[\d+\] \S+ \(\S*\[` + dbIP + `\]\)(?: -|:) USER .*(?:\(Login failed\)|no such user)`), Reason: "ftp_brute_force"},
 
 	// ── Pure-FTPd ────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`pure-ftpd:.*\[([\d.]+)\].*Authentication failed`), Reason: "ftp_brute_force"},
+	{Prog: "pure-ftpd", Re: regexp.MustCompile(`^\((?:\?|[^@() ]*)@` + dbIP + `\) \[WARNING\] Authentication failed for user \[`), Reason: "ftp_brute_force"},
 }
 
 // FTPWatcher tails FTP logs and calls onBan when an IP exceeds the threshold.
@@ -226,80 +239,34 @@ func (w *FTPWatcher) cleanupLoop() {
 	}
 }
 
+// tail follows the FTP log within logtail's bounds.
 func (w *FTPWatcher) tail() error {
-	f, err := os.Open(w.logPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
+	return logtail.Follow(context.Background(), w.logPath, 0, w.processLine)
+}
 
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := fi.Size()
-
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	var partial string
-
-	for range ticker.C {
-		fi, err = os.Stat(w.logPath)
-		if err != nil {
-			return err
-		}
-
-		size := fi.Size()
-		if size <= offset {
-			if size < offset {
-				offset = 0 // file rotated
+// matchFTPLine returns the client address and reason of an FTP log line.
+func matchFTPLine(line string) (ip, reason string) {
+	tag, msg, syslog := loginhistory.SyslogMessage(line)
+	prog, _, _ := strings.Cut(tag, "[")
+	for _, p := range ftpPatterns {
+		text := line
+		if p.Prog != "" {
+			if !syslog || prog != p.Prog {
+				continue
 			}
+			text = msg
+		} else if syslog {
 			continue
 		}
-
-		readF, err := os.Open(w.logPath)
-		if err != nil {
-			return err
-		}
-
-		readF.Seek(offset, io.SeekStart)
-		buf := make([]byte, size-offset)
-		n, err := io.ReadFull(readF, buf)
-		readF.Close()
-
-		if n > 0 {
-			partial += string(buf[:n])
-			offset += int64(n)
-
-			for {
-				idx := strings.IndexByte(partial, '\n')
-				if idx < 0 {
-					break
-				}
-				w.processLine(partial[:idx])
-				partial = partial[idx+1:]
-			}
-		}
-
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return err
+		if m := p.Re.FindStringSubmatch(text); m != nil {
+			return canonicalIP(m[p.Re.SubexpIndex("ip")]), p.Reason
 		}
 	}
-
-	return nil
+	return "", ""
 }
 
 func (w *FTPWatcher) processLine(line string) {
-	var ip, reason string
-	for _, p := range ftpPatterns {
-		m := p.Re.FindStringSubmatch(line)
-		if len(m) >= 2 {
-			ip = m[1]
-			reason = p.Reason
-			break
-		}
-	}
+	ip, reason := matchFTPLine(line)
 	if ip == "" {
 		return
 	}

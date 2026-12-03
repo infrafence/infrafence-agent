@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/hex"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -503,7 +504,8 @@ func SSHPorts() []int {
 	for _, p := range parseSocketListen(sshSocketListen()) {
 		set[p] = true
 	}
-	for _, p := range sshSessionPorts() {
+	declared := maps.Clone(set)
+	for _, p := range sshSessionPorts(declared) {
 		set[p] = true
 	}
 	if len(set) == 0 {
@@ -555,18 +557,18 @@ func parseSocketListen(out string) []int {
 const maxProcs = 20000
 
 // sshSessionPorts is replaced in tests.
-var sshSessionPorts = func() []int { return sessionPorts(procRoot, Sockets()) }
+var sshSessionPorts = func(declared map[int]bool) []int { return sessionPorts(procRoot, Sockets(), declared) }
 
-// sessionPorts returns the local ports of the SSH sessions open right now:
-// established sockets held by an sshd process (sshd, sshd-session), and the
-// server port of SSH_CONNECTION in the environment of any process.
-func sessionPorts(root string, socks []Conn) []int {
+// sshdSocketInodes returns the inodes of the sockets held by OpenSSH server
+// processes: comm "sshd*" and a binary sshdBinary accepts (a process can
+// name itself "sshd", it cannot run from those directories unless root put
+// it there).
+func sshdSocketInodes(root string) map[uint64]bool {
+	inodes := map[uint64]bool{}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil
+		return inodes
 	}
-	inodes := map[uint64]bool{}
-	set := map[int]bool{}
 	n := 0
 	for _, e := range entries {
 		pid := e.Name()
@@ -577,22 +579,47 @@ func sessionPorts(root string, socks []Conn) []int {
 			break
 		}
 		dir := root + "/" + pid
-		if comm, err := os.ReadFile(dir + "/comm"); err == nil && strings.HasPrefix(strings.TrimSpace(string(comm)), "sshd") {
-			fds, _ := os.ReadDir(dir + "/fd")
-			for _, fd := range fds {
-				link, err := os.Readlink(dir + "/fd/" + fd.Name())
-				if err != nil {
-					continue
-				}
-				if v, ok := strings.CutPrefix(link, "socket:["); ok {
-					if i, err := strconv.ParseUint(strings.TrimSuffix(v, "]"), 10, 64); err == nil {
-						inodes[i] = true
-					}
+		if !rootSSHD(root, dir) {
+			continue
+		}
+		fds, _ := os.ReadDir(dir + "/fd")
+		for _, fd := range fds {
+			link, err := os.Readlink(dir + "/fd/" + fd.Name())
+			if err != nil {
+				continue
+			}
+			if v, ok := strings.CutPrefix(link, "socket:["); ok {
+				if i, err := strconv.ParseUint(strings.TrimSuffix(v, "]"), 10, 64); err == nil {
+					inodes[i] = true
 				}
 			}
 		}
-		if p := sshConnectionPort(dir + "/environ"); p > 0 {
-			set[p] = true
+	}
+	return inodes
+}
+
+// sessionPorts returns the local ports of the SSH sessions open right now:
+// established sockets held by an OpenSSH server process
+// (sshdSocketInodes), and the server port of SSH_CONNECTION in the
+// environment of a process when it is one sshd is declared to listen on
+// (declared). Any process can set SSH_CONNECTION: the variable alone must
+// not make another port (6379, say) an SSH port that is never closed.
+func sessionPorts(root string, socks []Conn, declared map[int]bool) []int {
+	inodes := sshdSocketInodes(root)
+	set := map[int]bool{}
+	if entries, err := os.ReadDir(root); err == nil {
+		n := 0
+		for _, e := range entries {
+			pid := e.Name()
+			if pid == "" || pid[0] < '0' || pid[0] > '9' {
+				continue
+			}
+			if n++; n > maxProcs {
+				break
+			}
+			if p := sshConnectionPort(root + "/" + pid + "/environ"); p > 0 && declared[p] {
+				set[p] = true
+			}
 		}
 	}
 	for _, c := range socks {
@@ -606,16 +633,16 @@ func sessionPorts(root string, socks []Conn) []int {
 // sshConnectionPort returns the server port of SSH_CONNECTION
 // ("client_ip client_port server_ip server_port") in an environ file, or 0.
 func sshConnectionPort(path string) int {
-	_, port := sshConnection(path)
+	_, _, port := sshConnection(path)
 	return port
 }
 
-// sshConnection returns the client address and the server port of
-// SSH_CONNECTION in an environ file (nil, 0 without one).
-func sshConnection(path string) (net.IP, int) {
+// sshConnection returns the client address and port and the server port of
+// SSH_CONNECTION in an environ file (nil, 0, 0 without one).
+func sshConnection(path string) (net.IP, int, int) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0
+		return nil, 0, 0
 	}
 	defer f.Close()
 	buf := make([]byte, 64*1024)
@@ -623,13 +650,15 @@ func sshConnection(path string) (net.IP, int) {
 	for _, kv := range strings.Split(string(buf[:n]), "\x00") {
 		if v, ok := strings.CutPrefix(kv, "SSH_CONNECTION="); ok {
 			if f := strings.Fields(v); len(f) == 4 {
-				if p, err := strconv.Atoi(f[3]); err == nil && p > 0 && p < 65536 {
-					return net.ParseIP(f[0]), p
+				cp, err1 := strconv.Atoi(f[1])
+				p, err2 := strconv.Atoi(f[3])
+				if err1 == nil && err2 == nil && p > 0 && p < 65536 {
+					return net.ParseIP(f[0]), cp, p
 				}
 			}
 		}
 	}
-	return nil, 0
+	return nil, 0, 0
 }
 
 // SSHSessionAddrs returns the public client addresses of the SSH sessions
@@ -644,8 +673,8 @@ func SSHSessionAddrs() []string {
 // connection still authenticating (a brute force holds many of those):
 //
 //   - SSH_CONNECTION in the environment of a process (sshd sets it only for
-//     the session's processes, after authentication) whose address still
-//     has an established connection to that server port;
+//     the session's processes, after authentication) naming a connection
+//     an OpenSSH server process holds (any process can set the variable);
 //   - the client of an established connection to an SSH port held by a
 //     logged-in OpenSSH process (loggedInSockAddrs), which also covers a
 //     session without a shell (ssh -N, port forwarding).
@@ -657,7 +686,7 @@ func SSHSessionAddrs() []string {
 // a session.
 func SSHSessions() (addrs []string, seen bool) {
 	set := map[string]bool{}
-	for _, a := range sessionAddrs(procRoot, PublicInbound) {
+	for _, a := range sessionAddrs(procRoot, Sockets()) {
 		set[a] = true
 	}
 	logged, seen := loggedInSockAddrs(procRoot, Sockets(), SSHPorts(), passwdUsers())
@@ -672,12 +701,36 @@ func SSHSessions() (addrs []string, seen bool) {
 	return out, seen
 }
 
-func sessionAddrs(root string, inbound func(port int) []string) []string {
+// SSHLoggedIn returns the public clients of the established connections
+// held by logged-in OpenSSH processes (loggedInSockAddrs): what the kernel
+// and sshd's own processes say, nothing a local account can write. seen is
+// false when no OpenSSH server process is visible at all.
+func SSHLoggedIn() (addrs []string, seen bool) {
+	return loggedInSockAddrs(procRoot, Sockets(), SSHPorts(), passwdUsers())
+}
+
+// sessionAddrs returns the public clients named by SSH_CONNECTION in the
+// environment of a process, when that exact connection (client address and
+// port, server port) is an established socket held by an OpenSSH server
+// process: any process can set the variable, so on its own it names no
+// session.
+func sessionAddrs(root string, socks []Conn) []string {
+	type tuple struct {
+		ip           string
+		cport, sport int
+	}
+	inodes := sshdSocketInodes(root)
+	held := map[tuple]bool{}
+	for _, c := range socks {
+		if c.State == stateEstablished && c.Inode != 0 && inodes[c.Inode] && IsPublic(c.RemoteIP) {
+			held[tuple{c.RemoteIP.String(), c.RemotePort, c.LocalPort}] = true
+		}
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
-	clients := map[int]map[string]bool{} // server port -> client addresses
+	set := map[string]bool{}
 	n := 0
 	for _, e := range entries {
 		pid := e.Name()
@@ -687,19 +740,8 @@ func sessionAddrs(root string, inbound func(port int) []string) []string {
 		if n++; n > maxProcs {
 			break
 		}
-		if ip, port := sshConnection(root + "/" + pid + "/environ"); ip != nil && IsPublic(ip) {
-			if clients[port] == nil {
-				clients[port] = map[string]bool{}
-			}
-			clients[port][ip.String()] = true
-		}
-	}
-	set := map[string]bool{}
-	for port, ips := range clients {
-		for _, a := range inbound(port) {
-			if p := net.ParseIP(a); p != nil && ips[p.String()] {
-				set[p.String()] = true
-			}
+		if ip, cport, sport := sshConnection(root + "/" + pid + "/environ"); ip != nil && held[tuple{ip.String(), cport, sport}] {
+			set[ip.String()] = true
 		}
 	}
 	out := make([]string, 0, len(set))
@@ -752,6 +794,60 @@ func procTitle(dir string) string {
 	return strings.TrimSpace(t)
 }
 
+// isSSHD reports whether the process in dir is an OpenSSH server process:
+// comm "sshd*" and a binary sshdBinary accepts.
+func isSSHD(dir string) bool {
+	comm, err := os.ReadFile(dir + "/comm")
+	return err == nil && strings.HasPrefix(strings.TrimSpace(string(comm)), "sshd") && sshdBinary(readExe(dir))
+}
+
+// rootSSHD reports whether the process in dir is root's OpenSSH server: an
+// OpenSSH process running as root, or one whose parent is (a session's
+// unprivileged child, under its root monitor). An sshd a local user starts
+// from the system's binary runs as that user, and so does its parent: its
+// sessions are not the server's.
+func rootSSHD(root, dir string) bool {
+	if !isSSHD(dir) {
+		return false
+	}
+	uid, ppid, ok := procCreds(dir)
+	if !ok {
+		return false
+	}
+	if uid == 0 {
+		return true
+	}
+	parent := root + "/" + strconv.Itoa(ppid)
+	puid, _, ok := procCreds(parent)
+	return ok && puid == 0 && ppid > 1 && isSSHD(parent)
+}
+
+// procCreds returns the real uid and the parent pid of a process
+// (/proc/<pid>/status); replaced in tests.
+var procCreds = func(dir string) (uid, ppid int, ok bool) {
+	b, err := os.ReadFile(dir + "/status")
+	if err != nil {
+		return 0, 0, false
+	}
+	gotUID, gotPPid := false, false
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, _ := strings.Cut(line, ":")
+		f := strings.Fields(v)
+		if len(f) == 0 {
+			continue
+		}
+		switch k {
+		case "Uid":
+			uid, err = strconv.Atoi(f[0])
+			gotUID = err == nil
+		case "PPid":
+			ppid, err = strconv.Atoi(f[0])
+			gotPPid = err == nil
+		}
+	}
+	return uid, ppid, gotUID && gotPPid
+}
+
 // sshdBinary reports whether exe (the target of /proc/<pid>/exe) is an
 // OpenSSH server binary installed by the system: a process can name itself
 // "sshd", it cannot run from these root-owned directories unless root put
@@ -763,7 +859,7 @@ func sshdBinary(exe string) bool {
 	default:
 		return false
 	}
-	for _, dir := range []string{"/usr/sbin/", "/usr/bin/", "/sbin/", "/usr/lib/openssh/", "/usr/libexec/openssh/", "/usr/libexec/", "/usr/local/sbin/", "/usr/local/libexec/"} {
+	for _, dir := range []string{"/usr/sbin/", "/usr/bin/", "/sbin/", "/usr/lib/openssh/", "/usr/lib/ssh/", "/usr/libexec/openssh/", "/usr/libexec/", "/usr/local/sbin/", "/usr/local/libexec/"} {
 		if strings.HasPrefix(exe, dir) && !strings.Contains(exe[len(dir):], "/") {
 			return true
 		}
@@ -821,8 +917,7 @@ func loggedInSockAddrs(root string, socks []Conn, sshPorts []int, users map[stri
 			break
 		}
 		dir := root + "/" + pid
-		comm, err := os.ReadFile(dir + "/comm")
-		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(comm)), "sshd") || !sshdBinary(readExe(dir)) {
+		if !rootSSHD(root, dir) {
 			continue
 		}
 		seen = true

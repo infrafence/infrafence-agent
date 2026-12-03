@@ -3,12 +3,16 @@ package monitor
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
 )
@@ -83,25 +87,18 @@ func (d *IntegrityDetector) Scan() ScanResult {
 	filesChanged := 0
 
 	for _, path := range files {
-		info, err := os.Stat(path)
+		hash, size, err := hashMonitored(path)
 		if err != nil {
-			if _, had := d.baselines[path]; had {
+			// Gone: forgotten. Unreadable for now, or past the size limit:
+			// its baseline is kept.
+			if errors.Is(err, fs.ErrNotExist) {
 				delete(d.baselines, path)
 			}
 			continue
 		}
-
-		if info.Size() > maxFileSize {
-			continue
-		}
-
-		hash, err := hashFile(path)
-		if err != nil {
-			continue
-		}
 		filesChecked++
 
-		current := fileBaseline{hash: hash, size: info.Size()}
+		current := fileBaseline{hash: hash, size: size}
 		prev, exists := d.baselines[path]
 
 		if !exists {
@@ -154,18 +151,66 @@ func (d *IntegrityDetector) Scan() ScanResult {
 	}
 }
 
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
+// errNotMonitored: the path is not a regular file of at most maxFileSize
+// bytes reached the way hashMonitored allows.
+var errNotMonitored = errors.New("not a regular file within the size limit")
+
+// userTrees are where a file's directory belongs to a user, who may put a
+// FIFO, a device or a symbolic link in a monitored file's place.
+var userTrees = []string{"/home/"}
+
+// hashMonitored returns the SHA-256 and size of a monitored file. It reads
+// only a regular file of at most maxFileSize bytes, never waits on it (a
+// FIFO is opened without blocking, then refused) and never reads more than
+// that size (/dev/zero or a growing file can't keep it busy). In a user's
+// tree (~/.ssh/authorized_keys) neither the file nor its directory may be
+// a symbolic link: a user could point them at root's files.
+func hashMonitored(path string) (string, int64, error) {
+	f, err := openMonitored(path)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	fi, err := f.Stat()
+	if err != nil {
+		return "", 0, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	if !fi.Mode().IsRegular() || fi.Size() > maxFileSize {
+		return "", 0, errNotMonitored
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxFileSize+1))
+	if err != nil {
+		return "", 0, err
+	}
+	if n > maxFileSize {
+		return "", 0, errNotMonitored
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func openMonitored(path string) (*os.File, error) {
+	const flags = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC
+	inUserTree := false
+	for _, t := range userTrees {
+		if strings.HasPrefix(path, t) {
+			inUserTree = true
+		}
+	}
+	if !inUserTree {
+		return os.OpenFile(path, flags, 0)
+	}
+	// The directory, then the file in it, neither through a symlink.
+	dfd, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dfd)
+	fd, err := unix.Openat(dfd, filepath.Base(path), flags|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func fileSeverity(path string) string {

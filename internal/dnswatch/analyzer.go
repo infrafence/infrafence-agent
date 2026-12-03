@@ -21,6 +21,19 @@ const (
 	dgaMaxWordLike = 0.55 // share of common letter pairs: real words >= 0.75, random strings ~0.38
 	dgaMinLength   = 12
 	maxTracked     = 5000 // bound on per-window state
+
+	// Answers count only for a query the host sent (same resolver, local
+	// port, id and name) at most pendingFor ago; at most maxPending
+	// queries wait for theirs.
+	pendingFor = 5 * time.Second
+	maxPending = 8192
+	// maxReported bounds the cooldown keys; maxAnswers the answers read of
+	// one response; perSourceRate the packets read from one address in a
+	// second (maxSources addresses counted).
+	maxReported   = 10000
+	maxAnswers    = 16
+	perSourceRate = 1000
+	maxSources    = 1024
 )
 
 // Sources are what the analyzer consults; overridable in tests.
@@ -40,6 +53,20 @@ type Analyzer struct {
 	subs      map[string]map[string]time.Time // base domain -> subdomain part -> seen
 	nx        map[string]time.Time            // non-existent random-looking domains
 	loopQuery map[string]loopSeen             // name -> app that asked the local stub
+	pending   map[pendingKey]time.Time        // queries sent, waiting for their answer
+	pruned    time.Time
+	second    time.Time      // start of the second perSource counts
+	perSource map[string]int // packets per source address this second
+}
+
+// pendingKey identifies a query the host sent: its answer comes from the
+// resolver it was sent to, to the same local port, with the same id and
+// name. A spoofed answer has to guess the id and the port.
+type pendingKey struct {
+	resolver string
+	port     uint16
+	id       uint16
+	name     string
 }
 
 type loopSeen struct {
@@ -58,6 +85,8 @@ func NewAnalyzer(src Sources) *Analyzer {
 		subs:      map[string]map[string]time.Time{},
 		nx:        map[string]time.Time{},
 		loopQuery: map[string]loopSeen{},
+		pending:   map[pendingKey]time.Time{},
+		perSource: map[string]int{},
 	}
 }
 
@@ -70,18 +99,55 @@ func (a *Analyzer) Handle(p Packet) []api.EventRequest {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.src.Now()
-	a.prune(now)
+	// Pruned once a second, not per packet: a flood must not make every
+	// packet walk every map.
+	if now.Sub(a.pruned) >= time.Second || now.Before(a.pruned) {
+		a.prune(now)
+		a.pruned = now
+	}
+	if !a.allowSource(p.Src.String(), now) {
+		return nil
+	}
 
 	// Only this server's own lookups: queries it sends and the answers it
 	// receives. If it runs a DNS server, the queries it answers for others
 	// are not its own lookups.
 	if !msg.Response && p.DstPort == 53 && p.Outgoing {
+		if len(a.pending) < maxPending {
+			a.pending[pendingKey{p.Dst.String(), p.SrcPort, msg.ID, msg.Name}] = now
+		}
 		return a.query(p, msg, now)
 	}
 	if msg.Response && p.SrcPort == 53 && (!p.Outgoing || p.Src.IsLoopback()) {
+		// Only the answer to a query the host sent, once: anyone can send
+		// a UDP packet "from port 53" with any content (and the capture
+		// sees it before the firewall).
+		k := pendingKey{p.Src.String(), p.DstPort, msg.ID, msg.Name}
+		if t, ok := a.pending[k]; !ok || now.Sub(t) > pendingFor {
+			return nil
+		}
+		delete(a.pending, k)
 		return a.response(p, msg, now)
 	}
 	return nil
+}
+
+// allowSource counts a packet from src in the current second: false past
+// perSourceRate (one address can't take the whole packet budget).
+func (a *Analyzer) allowSource(src string, now time.Time) bool {
+	if now.Sub(a.second) >= time.Second || now.Before(a.second) {
+		a.second = now
+		clear(a.perSource)
+	}
+	n, known := a.perSource[src]
+	if !known && len(a.perSource) >= maxSources {
+		return true // not counted: the global packet limit still applies
+	}
+	if n >= perSourceRate {
+		return false
+	}
+	a.perSource[src] = n + 1
+	return true
 }
 
 func (a *Analyzer) query(p Packet, msg Message, now time.Time) []api.EventRequest {
@@ -140,8 +206,12 @@ func (a *Analyzer) response(p Packet, msg Message, now time.Time) []api.EventReq
 	var out []api.EventRequest
 	v6 := p.Dst.To4() == nil
 
-	// A domain that resolves to a malicious IP.
-	for _, ip := range msg.Answers {
+	// A domain that resolves to a malicious IP (the first maxAnswers).
+	answers := msg.Answers
+	if len(answers) > maxAnswers {
+		answers = answers[:maxAnswers]
+	}
+	for _, ip := range answers {
 		if bad, source := a.threat(ip); bad && a.due("answer:"+msg.Name+":"+ip.String(), now) {
 			owner := a.owner(p.DstPort, v6, msg.Name, now)
 			d := details(owner, msg.Name, p.Src.String())
@@ -203,6 +273,11 @@ func (a *Analyzer) due(key string, now time.Time) bool {
 	if t, ok := a.reported[key]; ok && now.Sub(t) < cooldown {
 		return false
 	}
+	if len(a.reported) >= maxReported {
+		// Full: nothing new is reported until keys expire (bounded memory
+		// whatever the traffic).
+		return false
+	}
 	a.reported[key] = now
 	return true
 }
@@ -231,6 +306,11 @@ func (a *Analyzer) prune(now time.Time) {
 	for k, l := range a.loopQuery {
 		if now.Sub(l.at) > 10*time.Second {
 			delete(a.loopQuery, k)
+		}
+	}
+	for k, t := range a.pending {
+		if now.Sub(t) > pendingFor {
+			delete(a.pending, k)
 		}
 	}
 }

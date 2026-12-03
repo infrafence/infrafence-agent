@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/infrafence/infrafence-agent/internal/uapattern"
 )
 
 const (
@@ -131,10 +133,13 @@ func UpdateNginxUABlocklist(fps []UAFingerprint, report EventReporter) error {
 	}
 
 	content := generateNginxBlocklist(fps)
+	if err := checkNginxBlocklist(content); err != nil {
+		return err // never written
+	}
 
 	// If setup hasn't run yet, just write the file — it'll be used when setup runs
 	if _, err := os.Stat(nginxSentinel); os.IsNotExist(err) {
-		return os.WriteFile(nginxBlocklist, []byte(content), 0644)
+		return writeConfig(nginxBlocklist, content)
 	}
 
 	// Skip reload if content hasn't changed
@@ -142,20 +147,21 @@ func UpdateNginxUABlocklist(fps []UAFingerprint, report EventReporter) error {
 		return nil
 	}
 
-	// Backup current blocklist
+	// Backup current blocklist (only one this version could have written:
+	// an older or edited one is not restored)
 	var backup []byte
-	if data, err := os.ReadFile(nginxBlocklist); err == nil {
+	if data, err := os.ReadFile(nginxBlocklist); err == nil && checkNginxBlocklist(string(data)) == nil {
 		backup = data
 	}
 
-	if err := os.WriteFile(nginxBlocklist, []byte(content), 0644); err != nil {
+	if err := writeConfig(nginxBlocklist, content); err != nil {
 		return fmt.Errorf("write %s: %w", nginxBlocklist, err)
 	}
 
 	if err := nginxTest(); err != nil {
-		if backup != nil {
-			os.WriteFile(nginxBlocklist, backup, 0644) //nolint:errcheck
-		}
+		// Back to the previous list, or to an empty one (the map includes
+		// the file, so it must exist).
+		writeConfig(nginxBlocklist, string(backup)) //nolint:errcheck
 		if report != nil {
 			report("webserver_config_error", "warning", map[string]string{
 				"error":     err.Error(),
@@ -167,10 +173,8 @@ func UpdateNginxUABlocklist(fps []UAFingerprint, report EventReporter) error {
 	}
 
 	if err := nginxReload(); err != nil {
-		if backup != nil {
-			os.WriteFile(nginxBlocklist, backup, 0644) //nolint:errcheck
-			nginxReload()                              //nolint:errcheck
-		}
+		writeConfig(nginxBlocklist, string(backup)) //nolint:errcheck
+		nginxReload()                               //nolint:errcheck
 		if report != nil {
 			report("webserver_config_error", "warning", map[string]string{
 				"error":     err.Error(),
@@ -199,7 +203,7 @@ func SetupApacheUABlock(report EventReporter) error {
 	confPath, useA2enconf := apacheConfPath()
 	content := generateApacheConf(nil)
 
-	if err := os.WriteFile(confPath, []byte(content), 0644); err != nil {
+	if err := writeConfig(confPath, content); err != nil {
 		return fmt.Errorf("write %s: %w", confPath, err)
 	}
 
@@ -252,10 +256,13 @@ func SetupApacheUABlock(report EventReporter) error {
 func UpdateApacheUABlock(fps []UAFingerprint, report EventReporter) error {
 	confPath, _ := apacheConfPath()
 	content := generateApacheConf(fps)
+	if err := checkApacheConf(content); err != nil {
+		return err // never written
+	}
 
 	// If setup hasn't run yet, just write the file
 	if _, err := os.Stat(apacheSentinel); os.IsNotExist(err) {
-		return os.WriteFile(confPath, []byte(content), 0644)
+		return writeConfig(confPath, content)
 	}
 
 	// Skip reload if content hasn't changed
@@ -263,19 +270,23 @@ func UpdateApacheUABlock(fps []UAFingerprint, report EventReporter) error {
 		return nil
 	}
 
+	// Only a file this version could have written is restored.
 	var backup []byte
-	if data, err := os.ReadFile(confPath); err == nil {
+	if data, err := os.ReadFile(confPath); err == nil && checkApacheConf(string(data)) == nil {
 		backup = data
 	}
 
-	if err := os.WriteFile(confPath, []byte(content), 0644); err != nil {
+	if err := writeConfig(confPath, content); err != nil {
 		return fmt.Errorf("write %s: %w", confPath, err)
 	}
 
+	// Without a previous file, the rollback is the empty config (the header
+	// only): the file stays enabled and valid.
+	if backup == nil {
+		backup = []byte(apacheConfHeader)
+	}
 	if out, err := exec.Command("apachectl", "-t").CombinedOutput(); err != nil {
-		if backup != nil {
-			os.WriteFile(confPath, backup, 0644) //nolint:errcheck
-		}
+		writeConfig(confPath, string(backup)) //nolint:errcheck
 		if report != nil {
 			report("webserver_config_error", "warning", map[string]string{
 				"error":     strings.TrimSpace(string(out)),
@@ -287,10 +298,8 @@ func UpdateApacheUABlock(fps []UAFingerprint, report EventReporter) error {
 	}
 
 	if err := apacheGraceful(); err != nil {
-		if backup != nil {
-			os.WriteFile(confPath, backup, 0644) //nolint:errcheck
-			apacheGraceful()                     //nolint:errcheck
-		}
+		writeConfig(confPath, string(backup)) //nolint:errcheck
+		apacheGraceful()                      //nolint:errcheck
 		if report != nil {
 			report("webserver_config_error", "warning", map[string]string{
 				"error":     err.Error(),
@@ -307,47 +316,176 @@ func UpdateApacheUABlock(fps []UAFingerprint, report EventReporter) error {
 
 // ─── Content generators ─────────────────────────────────────────────────────
 
-func generateNginxBlocklist(fps []UAFingerprint) string {
-	if len(fps) == 0 {
-		return ""
-	}
-	var sb strings.Builder
+// The patterns come from public bot lists and from the dashboard, and the
+// web server runs its configuration as root: a pattern that closed the
+// quoted string could add any directive (an Apache piped ErrorLog runs a
+// command). So a pattern is written only when uapattern.ConfigSafe accepts
+// it, and the generated text is checked again, line by line, before it is
+// written (checkNginxBlocklist, checkApacheConf).
+
+// configPatterns returns the regular expressions of fps to write into a
+// web server's configuration, each once: a literal pattern is quoted
+// (regexp.QuoteMeta) first. A pattern that would match ordinary browsers
+// (uapattern.Check) or is not safe in a configuration file
+// (uapattern.ConfigSafe) is left out and logged once.
+func configPatterns(fps []UAFingerprint) []string {
+	var out []string
+	seen := make(map[string]bool)
 	for _, fp := range fps {
-		var pat string
-		if fp.IsRegex {
-			pat = fp.Pattern
-		} else {
+		if err := uapattern.Check(fp.Pattern, fp.IsRegex); err != nil {
+			uapattern.LogRefused("ua-block", fp.Pattern, err)
+			continue
+		}
+		pat := fp.Pattern
+		if !fp.IsRegex {
 			pat = regexp.QuoteMeta(fp.Pattern)
 		}
-		// ~* = case-insensitive PCRE match in nginx map
-		// Patterns with spaces or semicolons MUST be quoted for nginx map syntax
-		if strings.ContainsAny(pat, " \t;{}") {
-			fmt.Fprintf(&sb, "\"~*%s\"    1;\n", pat)
-		} else {
-			fmt.Fprintf(&sb, "~*%s    1;\n", pat)
+		if err := uapattern.ConfigSafe(pat); err != nil {
+			uapattern.LogRefused("ua-block", fp.Pattern, err)
+			continue
 		}
+		if !seen[pat] {
+			seen[pat] = true
+			out = append(out, pat)
+		}
+	}
+	return out
+}
+
+func generateNginxBlocklist(fps []UAFingerprint) string {
+	var sb strings.Builder
+	for _, pat := range configPatterns(fps) {
+		// ~* = case-insensitive PCRE match in nginx map; always quoted, so
+		// a space or a semicolon stays in the pattern.
+		fmt.Fprintf(&sb, "\"~*%s\"    1;\n", pat)
 	}
 	return sb.String()
 }
 
 func generateApacheConf(fps []UAFingerprint) string {
 	var sb strings.Builder
-	sb.WriteString("# InfraFence UA blocking — managed automatically, do not edit\n")
-	for _, fp := range fps {
-		var pat string
-		if fp.IsRegex {
-			pat = fp.Pattern
-		} else {
-			// Escape double-quotes; Apache SetEnvIfNoCase interprets as regex
-			pat = strings.ReplaceAll(regexp.QuoteMeta(fp.Pattern), `"`, `\"`)
-		}
+	sb.WriteString(apacheConfHeader)
+	pats := configPatterns(fps)
+	for _, pat := range pats {
 		// SetEnvIfNoCase does case-insensitive matching
 		fmt.Fprintf(&sb, "SetEnvIfNoCase User-Agent \"%s\" infrafence_blocked_ua=1\n", pat)
 	}
-	if len(fps) > 0 {
-		sb.WriteString("<If \"reqenv('infrafence_blocked_ua') == '1'\">\n    Require all denied\n</If>\n")
+	if len(pats) > 0 {
+		sb.WriteString(apacheConfFooter)
 	}
 	return sb.String()
+}
+
+const (
+	apacheConfHeader = "# InfraFence UA blocking — managed automatically, do not edit\n"
+	apacheConfFooter = "<If \"reqenv('infrafence_blocked_ua') == '1'\">\n    Require all denied\n</If>\n"
+)
+
+var (
+	nginxBlockLine  = regexp.MustCompile(`^"~\*([^"]*)"    1;$`)
+	apacheBlockLine = regexp.MustCompile(`^SetEnvIfNoCase User-Agent "([^"]*)" infrafence_blocked_ua=1$`)
+)
+
+// checkNginxBlocklist verifies that content is only map entries the
+// generator writes, each with a pattern ConfigSafe accepts.
+func checkNginxBlocklist(content string) error {
+	if content == "" {
+		return nil
+	}
+	if !strings.HasSuffix(content, "\n") {
+		return fmt.Errorf("generated nginx blocklist does not end with a newline")
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(content, "\n"), "\n") {
+		m := nginxBlockLine.FindStringSubmatch(line)
+		if m == nil {
+			return fmt.Errorf("generated nginx blocklist has an unexpected line %q", uapattern.Printable(line))
+		}
+		if err := uapattern.ConfigSafe(m[1]); err != nil {
+			return fmt.Errorf("generated nginx blocklist: %v", err)
+		}
+	}
+	return nil
+}
+
+// checkApacheConf verifies that content is the header, SetEnvIfNoCase
+// lines the generator writes, each with a pattern ConfigSafe accepts, and
+// the <If> block: nothing else.
+func checkApacheConf(content string) error {
+	body, ok := strings.CutPrefix(content, apacheConfHeader)
+	if !ok {
+		return fmt.Errorf("generated Apache config does not start with its header")
+	}
+	if body == "" {
+		return nil
+	}
+	body, ok = strings.CutSuffix(body, apacheConfFooter)
+	if !ok || body == "" {
+		return fmt.Errorf("generated Apache config does not end with its <If> block")
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(body, "\n"), "\n") {
+		m := apacheBlockLine.FindStringSubmatch(line)
+		if m == nil {
+			return fmt.Errorf("generated Apache config has an unexpected line %q", uapattern.Printable(line))
+		}
+		if err := uapattern.ConfigSafe(m[1]); err != nil {
+			return fmt.Errorf("generated Apache config: %v", err)
+		}
+	}
+	return nil
+}
+
+// writeConfig replaces path with content through a temporary file in the
+// same directory (named so no Include glob of Apache or nginx takes it), so
+// the web server never reads half a file.
+func writeConfig(path, content string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".infrafence-ua-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.WriteString(content)
+	if err == nil {
+		err = f.Chmod(0644)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
+}
+
+// RepairUABlock replaces the UA blocking file of wsType ("nginx" or
+// "apache") with an empty list when it is not one this version could have
+// written (an earlier version wrote patterns as they came: such a file may
+// hold any directive), then tests and reloads. It does nothing when the
+// file is absent or valid; called when there is no list to write.
+func RepairUABlock(wsType string, report EventReporter) error {
+	switch wsType {
+	case "nginx":
+		data, err := os.ReadFile(nginxBlocklist)
+		if err != nil || checkNginxBlocklist(string(data)) == nil {
+			return nil
+		}
+		log.Printf("[ua-block] %s is not a list this agent writes: replaced with an empty one", nginxBlocklist)
+		return UpdateNginxUABlocklist(nil, report)
+	case "apache":
+		confPath, _ := apacheConfPath()
+		data, err := os.ReadFile(confPath)
+		if err != nil || checkApacheConf(string(data)) == nil {
+			return nil
+		}
+		log.Printf("[ua-block] %s is not a file this agent writes: replaced with an empty one", confPath)
+		return UpdateApacheUABlock(nil, report)
+	}
+	return nil
 }
 
 // ─── Nginx config helpers ────────────────────────────────────────────────────
@@ -515,12 +653,16 @@ func RemoveApacheUABlock() error {
 		os.Remove(apacheSentinel)
 		return nil // nothing of ours
 	}
+	if checkApacheConf(string(content)) != nil {
+		// Not one this version could have written: never put it back.
+		content = []byte(apacheConfHeader)
+	}
 	if useA2enconf {
 		exec.Command("a2disconf", "infrafence-ua-block").Run() //nolint:errcheck
 	}
 	os.Remove(confPath)
 	if out, err := exec.Command("apachectl", "-t").CombinedOutput(); err != nil {
-		os.WriteFile(confPath, content, 0644) //nolint:errcheck
+		writeConfig(confPath, string(content)) //nolint:errcheck
 		if useA2enconf {
 			exec.Command("a2enconf", "infrafence-ua-block").Run() //nolint:errcheck
 		}

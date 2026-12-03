@@ -64,7 +64,21 @@ func (i *Inspector) setRunning(v bool) {
 	i.mu.Unlock()
 }
 
+// maxQueuedReports bounds the event batches waiting to be sent; more are
+// dropped (and counted in the log).
+const maxQueuedReports = 64
+
 func (i *Inspector) run(ctx context.Context) {
+	// One sender, a bounded queue: a burst of events never starts a
+	// goroutine per packet.
+	reports := make(chan []api.EventRequest, maxQueuedReports)
+	defer close(reports)
+	go func() {
+		for ev := range reports {
+			i.report(ev)
+		}
+	}()
+	dropped := 0
 	owners := newOwnerFinder()
 	a := NewAnalyzer(Sources{Configured: i.configured, Threat: i.threat, Owner: owners.Lookup})
 	second, count, skipped := time.Now(), 0, 0
@@ -77,6 +91,10 @@ func (i *Inspector) run(ctx context.Context) {
 			if skipped > 0 {
 				log.Printf("[dns-inspect] %d DNS packets skipped in the last second (limit %d/s)", skipped, maxPacketsPerSecond)
 			}
+			if dropped > 0 {
+				log.Printf("[dns-inspect] %d event batch(es) dropped: the queue to the dashboard is full", dropped)
+				dropped = 0
+			}
 			second, count, skipped = now, 0, 0
 		}
 		if count >= maxPacketsPerSecond {
@@ -85,7 +103,11 @@ func (i *Inspector) run(ctx context.Context) {
 		}
 		count++
 		if ev := a.Handle(p); len(ev) > 0 {
-			go i.report(ev)
+			select {
+			case reports <- ev:
+			default:
+				dropped++
+			}
 		}
 	})
 	i.setRunning(false)

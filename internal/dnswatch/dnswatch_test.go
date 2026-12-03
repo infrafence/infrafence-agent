@@ -37,6 +37,7 @@ func dnsQuery(name string, qtype uint16) []byte {
 // NXDOMAIN when ips is empty and nx is true.
 func dnsResponse(name string, nx bool, ips ...string) []byte {
 	b := make([]byte, 12)
+	binary.BigEndian.PutUint16(b[0:2], 0x1234) // the id dnsQuery uses
 	flags := uint16(0x8180)
 	if nx {
 		flags |= rcodeNX
@@ -63,6 +64,13 @@ func query(src string, sport uint16, dst, name string) Packet {
 
 func answer(resolver, host string, dport uint16, payload []byte) Packet {
 	return Packet{Src: net.ParseIP(resolver), Dst: net.ParseIP(host), SrcPort: 53, DstPort: dport, Payload: payload}
+}
+
+// asked is answer for a query the host sent first (only those count).
+func asked(a *Analyzer, resolver, host string, dport uint16, payload []byte) []api.EventRequest {
+	m, _ := parseMessage(payload)
+	a.Handle(query(host, dport, resolver, m.Name))
+	return a.Handle(answer(resolver, host, dport, payload))
 }
 
 // randomLabel makes a DGA-like label of n random lower-case letters.
@@ -234,7 +242,7 @@ func TestThreatResolverAndAnswer(t *testing.T) {
 	if len(ev) != 1 || ev[0].Type != "dns_threat_resolver" || ev[0].Severity != "critical" {
 		t.Fatalf("threat resolver: %v", types(ev))
 	}
-	ev = a.Handle(answer("209.126.15.53", "10.0.0.5", 40004, dnsResponse("bad.example", false, "198.51.100.9")))
+	ev = asked(a, "209.126.15.53", "10.0.0.5", 40004, dnsResponse("bad.example", false, "198.51.100.9"))
 	if len(ev) != 1 || ev[0].Type != "dns_threat_answer" || ev[0].Details["resolved_ip"] != "198.51.100.9" || ev[0].Details["process"] != "curl" {
 		t.Fatalf("threat answer: %+v", ev)
 	}
@@ -272,7 +280,7 @@ func TestDGA(t *testing.T) {
 	var got []api.EventRequest
 	for i := 0; i < 40; i++ {
 		name := randomLabel(uint64(i+1), 15) + ".com"
-		got = append(got, a.Handle(answer("209.126.15.53", "10.0.0.5", 40008, dnsResponse(name, true)))...)
+		got = append(got, asked(a, "209.126.15.53", "10.0.0.5", 40008, dnsResponse(name, true))...)
 	}
 	if len(got) != 1 || got[0].Type != "dns_dga" || got[0].Details["process"] != "curl" {
 		t.Fatalf("dga: %+v", got)
@@ -280,14 +288,14 @@ func TestDGA(t *testing.T) {
 	// Long real words that don't exist as domains: not random-looking.
 	w, _ := newTestAnalyzer(nil)
 	for _, n := range []string{"stackoverflowx", "microsoftonlinex", "exampledomainx", "cloudflaretestx", "wikipediaarchive", "facebookmessenger", "internationalbank", "photographystudio", "restaurantguide", "universityportal", "developmentserver", "productioncluster", "accountingoffice", "weatherforecastx", "marketingagencyx", "insurancebrokers", "constructionsite", "hospitalnetwork", "architecturefirm", "entertainmentnews", "educationcenter", "technologyblog"} {
-		if ev := w.Handle(answer("209.126.15.53", "10.0.0.5", 40011, dnsResponse(n+".com", true))); len(ev) != 0 {
+		if ev := asked(w, "209.126.15.53", "10.0.0.5", 40011, dnsResponse(n+".com", true)); len(ev) != 0 {
 			t.Fatalf("real words reported as DGA: %v", types(ev))
 		}
 	}
 	// Typos and dead links: a few short non-existent names.
 	b, _ := newTestAnalyzer(nil)
 	for _, n := range []string{"gogle.com", "exampel.org", "old-site.net", "wwww.example.com"} {
-		if ev := b.Handle(answer("209.126.15.53", "10.0.0.5", 40009, dnsResponse(n, true))); len(ev) != 0 {
+		if ev := asked(b, "209.126.15.53", "10.0.0.5", 40009, dnsResponse(n, true)); len(ev) != 0 {
 			t.Fatalf("typo reported: %v", types(ev))
 		}
 	}
@@ -307,7 +315,7 @@ func TestStubQueryAttributedToTheApp(t *testing.T) {
 	// upstream from its own port. Events are attributed to the app.
 	a, _ := newTestAnalyzer(map[uint16]*monitor.ProcInfo{41000: appProc, 42000: resolvedProc}, "198.51.100.9")
 	a.Handle(query("127.0.0.1", 41000, "127.0.0.53", "bad.example"))
-	ev := a.Handle(answer("209.126.15.53", "10.0.0.5", 42000, dnsResponse("bad.example", false, "198.51.100.9")))
+	ev := asked(a, "209.126.15.53", "10.0.0.5", 42000, dnsResponse("bad.example", false, "198.51.100.9"))
 	if len(ev) != 1 || ev[0].Details["process"] != "curl" {
 		t.Fatalf("attribution: %+v", ev)
 	}
@@ -318,5 +326,88 @@ func TestUnknownProcessIsSaid(t *testing.T) {
 	ev := a.Handle(query("10.0.0.5", 40010, "1.1.1.1", "example.org"))
 	if len(ev) != 1 || ev[0].Details["process"] != "unknown" || ev[0].Details["process_note"] == "" {
 		t.Fatalf("got %+v", ev)
+	}
+}
+
+// Spoofed answers (no query sent, or another id, port, resolver or name)
+// are not analyzed, nor an answer twice; the state stays bounded whatever
+// comes in.
+func TestSpoofedAnswersIgnored(t *testing.T) {
+	a, clock := newTestAnalyzer(map[uint16]*monitor.ProcInfo{40020: appProc}, "198.51.100.9")
+	bad := dnsResponse("bad.example", false, "198.51.100.9")
+	if ev := a.Handle(answer("209.126.15.53", "10.0.0.5", 40020, bad)); len(ev) != 0 {
+		t.Fatalf("unsolicited answer: %v", types(ev))
+	}
+	a.Handle(query("10.0.0.5", 40020, "209.126.15.53", "bad.example"))
+	for _, p := range []Packet{
+		answer("209.126.15.54", "10.0.0.5", 40020, bad),                                                 // another resolver
+		answer("209.126.15.53", "10.0.0.5", 40021, bad),                                                 // another port
+		answer("209.126.15.53", "10.0.0.5", 40020, dnsResponse("other.example", false, "198.51.100.9")), // another name
+	} {
+		if ev := a.Handle(p); len(ev) != 0 {
+			t.Fatalf("mismatched answer analyzed: %v", types(ev))
+		}
+	}
+	wrongID := append([]byte(nil), bad...)
+	wrongID[0] = 0x99
+	if ev := a.Handle(answer("209.126.15.53", "10.0.0.5", 40020, wrongID)); len(ev) != 0 {
+		t.Fatal("another id analyzed")
+	}
+	if ev := a.Handle(answer("209.126.15.53", "10.0.0.5", 40020, bad)); len(ev) != 1 {
+		t.Fatalf("the real answer: %v", types(ev))
+	}
+	clock.t = clock.t.Add(time.Hour)
+	if ev := a.Handle(answer("209.126.15.53", "10.0.0.5", 40020, bad)); len(ev) != 0 {
+		t.Fatal("an answer counted twice")
+	}
+	// Too late.
+	a.Handle(query("10.0.0.5", 40022, "209.126.15.53", "late.example"))
+	clock.t = clock.t.Add(pendingFor + time.Second)
+	if ev := a.Handle(answer("209.126.15.53", "10.0.0.5", 40022, dnsResponse("late.example", false, "198.51.100.9"))); len(ev) != 0 {
+		t.Fatal("a late answer analyzed")
+	}
+
+	// A flood of unsolicited answers with many bad addresses leaves no state.
+	f, fclock := newTestAnalyzer(nil, "198.51.100.9")
+	ips := make([]string, 64)
+	for i := range ips {
+		ips[i] = "198.51.100.9"
+	}
+	for i := 0; i < 20000; i++ {
+		fclock.t = fclock.t.Add(time.Millisecond)
+		f.Handle(answer("203.0.113.1", "10.0.0.5", uint16(i), dnsResponse(fmt.Sprintf("q%d.example", i), false, ips...)))
+	}
+	if len(f.reported) != 0 || len(f.pending) != 0 {
+		t.Fatalf("state after a spoofed flood: %d reported, %d pending", len(f.reported), len(f.pending))
+	}
+	// Queries are bounded too.
+	for i := 0; i < maxPending+500; i++ {
+		f.Handle(query("10.0.0.5", uint16(i), "209.126.15.53", fmt.Sprintf("q%d.example", i)))
+		if i%900 == 0 {
+			fclock.t = fclock.t.Add(time.Second) // under the per-source rate
+		}
+	}
+	if len(f.pending) > maxPending {
+		t.Fatalf("%d pending", len(f.pending))
+	}
+}
+
+// One address can't use more than perSourceRate packets a second.
+func TestPerSourceRate(t *testing.T) {
+	a, clock := newTestAnalyzer(nil)
+	for i := 0; i < perSourceRate; i++ {
+		if !a.allowSource("203.0.113.1", clock.t) {
+			t.Fatalf("packet %d refused", i)
+		}
+	}
+	if a.allowSource("203.0.113.1", clock.t) {
+		t.Fatal("over the rate")
+	}
+	if !a.allowSource("203.0.113.2", clock.t) {
+		t.Fatal("another source refused")
+	}
+	clock.t = clock.t.Add(time.Second)
+	if !a.allowSource("203.0.113.1", clock.t) {
+		t.Fatal("next second refused")
 	}
 }

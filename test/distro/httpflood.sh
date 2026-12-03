@@ -30,7 +30,12 @@ if curl -s -o /dev/null http://127.0.0.1/; then
   sleep 2
   # 400 requests on one connection (curl's URL range reuses it): the
   # connection count stays at 1, the request count crosses 200.
-  ip netns exec cl curl -s -o /dev/null --interface "$flooder" "http://203.0.113.1/flood.html?n=[1-400]"
+  # Bounded: on a slow runner the ban lands before the 400th request, the
+  # raw-table drop silences the connection, and curl alone would wait for
+  # TCP to give up (about 15 minutes). By then the mock dashboard, which
+  # never lists the ban, has had it cleaned up (10 minutes after the
+  # report), and the check below found no ban.
+  ip netns exec cl timeout 20 curl -s -o /dev/null --interface "$flooder" "http://203.0.113.1/flood.html?n=[1-400]"
   # ev: the details up to the first "}" (status_mix holds one); action and
   # ban_seconds come before it (the keys are sorted).
   ev=""

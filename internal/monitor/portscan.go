@@ -33,7 +33,7 @@ func (d *PortScanDetector) SetWhitelists(ips []string) {
 }
 
 func (d *PortScanDetector) Scan() ScanResult {
-	conns, err := ParseProcNetTCP()
+	conns, err := InboundTCP()
 	if err != nil {
 		log.Printf("[portscan] error reading /proc/net/tcp: %v", err)
 		return ScanResult{Summary: map[string]string{"error": err.Error()}}

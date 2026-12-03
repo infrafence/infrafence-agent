@@ -1,6 +1,7 @@
 package session
 
 import (
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -41,156 +42,159 @@ type ParsedLine struct {
 	Raw        string            // original log line
 }
 
-// Package-level compiled regexes for zero-allocation matching.
+// Each pattern applies to the message of one program only (its syslog tag)
+// and is anchored at the start of that message: a client controls text in
+// many log messages (the user name of sshd's "Invalid user NAME from ...",
+// a sudo command line), so "useradd[1]: new user: ..." written inside
+// another program's message is no account creation.
 var (
-	// SSH login: sshd[PID]: Accepted METHOD for USER from IP port PORT,
-	// for a key followed by "ssh2: ED25519 SHA256:..." (type, fingerprint).
+	// SSH login (sshd, sshd-session): Accepted METHOD for USER from IP port
+	// PORT, for a key followed by "ssh2: ED25519 SHA256:..." (type,
+	// fingerprint).
 	reSSHLogin = regexp.MustCompile(
-		`sshd(?:-session)?\[(\d+)\]: Accepted (\w+) for (\S+) from ([\d.]+) port (\d+)(?: ssh2)?(?:: ([A-Z0-9-]+(?:-CERT)?) ((?:SHA256|MD5):\S+))?`,
+		`^Accepted (\w+) for (\S+) from ([0-9A-Fa-f:.]+) port (\d+)(?: ssh2)?(?:: ([A-Z0-9-]+(?:-CERT)?) ((?:SHA256|MD5):\S+))?`,
 	)
 
-	// SSH logout: sshd[PID]: pam_unix(sshd:session): session closed for user USER
+	// SSH logout (sshd, sshd-session): pam_unix(sshd:session): session closed for user USER
 	reSSHLogout = regexp.MustCompile(
-		`sshd(?:-session)?\[(\d+)\]: pam_unix\(sshd:session\): session closed for user (\S+)`,
+		`^pam_unix\(sshd:session\): session closed for user (\S+)$`,
 	)
 
-	// Sudo: sudo:   USER  : TTY=... ; PWD=... ; USER=... ; COMMAND=...
+	// Sudo (sudo): USER : TTY=... ; PWD=... ; USER=... ; COMMAND=...
 	reSudo = regexp.MustCompile(
-		`sudo:\s+(\S+)\s+: TTY=(\S+) ; PWD=([^;]+) ; USER=(\S+) ; COMMAND=(.*)`,
+		`^\s*(\S+)\s+: TTY=(\S+) ; PWD=([^;]+) ; USER=(\S+) ; COMMAND=(.*)`,
 	)
 
-	// Useradd: useradd[PID]: new user: name=NAME, UID=N, GID=N, home=PATH, shell=SHELL
+	// Useradd (useradd): new user: name=NAME, UID=N, GID=N, home=PATH, shell=SHELL
 	reUseradd = regexp.MustCompile(
-		`useradd\[(\d+)\]: new user: name=(\S+), UID=(\d+), GID=(\d+), home=([^,]+), shell=(\S+)`,
+		`^new user: name=(\S+), UID=(\d+), GID=(\d+), home=([^,]+), shell=([^,\s]+)`,
 	)
 
-	// Userdel: userdel[PID]: delete user 'NAME'
+	// Userdel (userdel): delete user 'NAME'
 	reUserdel = regexp.MustCompile(
-		`userdel\[(\d+)\]: delete user '(\S+)'`,
+		`^delete user '(\S+)'$`,
 	)
 
-	// Passwd: passwd.*pam_unix(passwd:chauthtok): password changed for USER
+	// Passwd (passwd): pam_unix(passwd:chauthtok): password changed for USER
 	rePasswd = regexp.MustCompile(
-		`passwd.*pam_unix\(passwd:chauthtok\): password changed for (\S+)`,
+		`^pam_unix\(passwd:chauthtok\): password changed for (\S+)$`,
 	)
 
-	// Crontab: crontab[PID]: (USER) REPLACE|DELETE|LIST
+	// Crontab (crontab): (USER) REPLACE|DELETE|LIST
 	reCrontab = regexp.MustCompile(
-		`crontab\[(\d+)\]: \((\S+)\) (REPLACE|DELETE|LIST)`,
+		`^\((\S+)\) (REPLACE|DELETE|LIST)`,
 	)
 
-	// Su: su.*pam_unix(su:session): session opened for user USER by BYUSER(uid=N)
+	// Su (su): pam_unix(su:session): session opened for user USER by BYUSER(uid=N)
 	reSu = regexp.MustCompile(
-		`su.*pam_unix\(su:session\): session opened for user (\S+) by (\S+)\(uid=\d+\)`,
+		`^pam_unix\(su(?:-l)?:session\): session opened for user (\S+) by (\S+)\(uid=\d+\)`,
 	)
 )
 
-// sshLoginMatch matches reSSHLogin on sshd's own message only: a client
-// controls the text of many sshd messages (the user name of "Invalid user
-// NAME from ..."), so an "Accepted ..." elsewhere in the line is no login.
-func sshLoginMatch(line string) []string {
-	if !strings.Contains(line, "Accepted ") {
-		return nil
+// splitTag splits a syslog tag ("sshd[42]", "sudo") into the program and
+// its pid.
+func splitTag(tag string) (prog, pid string) {
+	prog, rest, found := strings.Cut(tag, "[")
+	if !found {
+		return tag, ""
 	}
-	tag, msg, ok := loginhistory.SyslogMessage(line)
-	if !ok || !strings.HasPrefix(msg, "Accepted ") {
-		return nil
+	pid, ok := strings.CutSuffix(rest, "]")
+	if !ok {
+		return tag, ""
 	}
-	m := reSSHLogin.FindStringSubmatchIndex(tag + ": " + msg)
-	if m == nil || m[0] != 0 {
-		return nil
+	for _, c := range pid {
+		if c < '0' || c > '9' {
+			return tag, ""
+		}
 	}
-	return reSSHLogin.FindStringSubmatch(tag + ": " + msg)
+	return prog, pid
 }
 
-// ParseLine tries each regex in order and returns the first match.
-// Returns nil if no pattern matches.
+// ParseLine reads one syslog-format line and returns its event, or nil.
 func ParseLine(line string) *ParsedLine {
-	if m := sshLoginMatch(line); m != nil {
-		port, _ := strconv.Atoi(m[5])
-		return &ParsedLine{
-			Type:    SSHLogin,
-			PID:     m[1],
-			Method:  m[2],
-			User:    m[3],
-			IP:      m[4],
-			Port:    port,
-			KeyType: m[6],
-			KeyFP:   m[7],
-			Raw:     line,
+	tag, msg, ok := loginhistory.SyslogMessage(line)
+	if !ok {
+		return nil
+	}
+	prog, pid := splitTag(tag)
+	switch prog {
+	case "sshd", "sshd-session":
+		if pid == "" {
+			return nil
+		}
+		if m := reSSHLogin.FindStringSubmatch(msg); m != nil {
+			ip := net.ParseIP(m[3])
+			if ip == nil {
+				return nil
+			}
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+			}
+			port, _ := strconv.Atoi(m[4])
+			return &ParsedLine{
+				Type:    SSHLogin,
+				PID:     pid,
+				Method:  m[1],
+				User:    m[2],
+				IP:      ip.String(),
+				Port:    port,
+				KeyType: m[5],
+				KeyFP:   m[6],
+				Raw:     line,
+			}
+		}
+		if m := reSSHLogout.FindStringSubmatch(msg); m != nil {
+			return &ParsedLine{Type: SSHLogout, PID: pid, User: m[1], Raw: line}
+		}
+
+	case "sudo":
+		if m := reSudo.FindStringSubmatch(msg); m != nil {
+			return &ParsedLine{
+				Type:       Sudo,
+				User:       m[1],
+				TTY:        m[2],
+				PWD:        strings.TrimSpace(m[3]),
+				TargetUser: m[4],
+				Command:    strings.TrimSpace(m[5]),
+				Raw:        line,
+			}
+		}
+
+	case "useradd":
+		if m := reUseradd.FindStringSubmatch(msg); m != nil {
+			return &ParsedLine{
+				Type: Useradd,
+				PID:  pid,
+				Details: map[string]string{
+					"name":  strings.TrimSuffix(m[1], ","),
+					"UID":   m[2],
+					"GID":   m[3],
+					"home":  strings.TrimSpace(m[4]),
+					"shell": m[5],
+				},
+				Raw: line,
+			}
+		}
+
+	case "userdel":
+		if m := reUserdel.FindStringSubmatch(msg); m != nil {
+			return &ParsedLine{Type: Userdel, PID: pid, User: m[1], Raw: line}
+		}
+
+	case "passwd":
+		if m := rePasswd.FindStringSubmatch(msg); m != nil {
+			return &ParsedLine{Type: Passwd, User: m[1], Raw: line}
+		}
+
+	case "crontab":
+		if m := reCrontab.FindStringSubmatch(msg); m != nil {
+			return &ParsedLine{Type: Crontab, PID: pid, User: m[1], Raw: line}
+		}
+
+	case "su":
+		if m := reSu.FindStringSubmatch(msg); m != nil {
+			return &ParsedLine{Type: Su, User: m[1], ByUser: m[2], Raw: line}
 		}
 	}
-
-	if m := reSSHLogout.FindStringSubmatch(line); m != nil {
-		return &ParsedLine{
-			Type: SSHLogout,
-			PID:  m[1],
-			User: m[2],
-			Raw:  line,
-		}
-	}
-
-	if m := reSudo.FindStringSubmatch(line); m != nil {
-		return &ParsedLine{
-			Type:       Sudo,
-			User:       m[1],
-			TTY:        m[2],
-			PWD:        strings.TrimSpace(m[3]),
-			TargetUser: m[4],
-			Command:    strings.TrimSpace(m[5]),
-			Raw:        line,
-		}
-	}
-
-	if m := reUseradd.FindStringSubmatch(line); m != nil {
-		return &ParsedLine{
-			Type: Useradd,
-			PID:  m[1],
-			Details: map[string]string{
-				"name":  strings.TrimSuffix(m[2], ","),
-				"UID":   m[3],
-				"GID":   m[4],
-				"home":  strings.TrimSpace(m[5]),
-				"shell": m[6],
-			},
-			Raw: line,
-		}
-	}
-
-	if m := reUserdel.FindStringSubmatch(line); m != nil {
-		return &ParsedLine{
-			Type: Userdel,
-			PID:  m[1],
-			User: m[2],
-			Raw:  line,
-		}
-	}
-
-	if m := rePasswd.FindStringSubmatch(line); m != nil {
-		return &ParsedLine{
-			Type: Passwd,
-			User: m[1],
-			Raw:  line,
-		}
-	}
-
-	if m := reCrontab.FindStringSubmatch(line); m != nil {
-		return &ParsedLine{
-			Type: Crontab,
-			PID:  m[1],
-			User: m[2],
-			Raw:  line,
-		}
-	}
-
-	if m := reSu.FindStringSubmatch(line); m != nil {
-		return &ParsedLine{
-			Type:   Su,
-			User:   m[1],
-			ByUser: m[2],
-			Raw:    line,
-		}
-	}
-
 	return nil
 }

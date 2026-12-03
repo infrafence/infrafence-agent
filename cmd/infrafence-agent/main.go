@@ -96,6 +96,7 @@ func main() {
 		runRegister(serverURL, name, token, mode)
 
 	case "start":
+		hardenProcessEnv()
 		if runtime.GOOS == "freebsd" {
 			// OPNsense: the appliance run loop (appliance.go), none of the
 			// server agent's Linux components.
@@ -248,6 +249,9 @@ func runAgent() {
 
 	// Deploy recovery script for systemd ExecStartPre (self-heals corrupted binaries)
 	updater.DeployRecoveryScript()
+	// Units installed before the memory ceiling get it (after the line above:
+	// both edit the unit)
+	updater.EnsureMemoryLimits()
 
 	// Saved iptables rulesets restore at boot although they reference the agent's ipsets (bootsets.go);
 	// in the background: a wedged systemctl never holds up the start
@@ -969,6 +973,10 @@ func runAgent() {
 	}
 
 	startReverb := func() {
+		if err := checkAuthEndpoint(cfg.ServerURL, cfg.AuthEndpoint); err != nil {
+			log.Printf("[reverb] real-time push not started: %v", err)
+			return
+		}
 		wsClient := ws.New(cfg.ReverbURL, cfg.ReverbAppKey, cfg.AuthEndpoint, cfg.AgentToken, cfg.AgentID, reverbHandlers)
 		wsClient.SetGate(apiClient.Gate())
 		go wsClient.Run()
@@ -1542,11 +1550,11 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		webRoots := malware.DetectWebRoots(malwareCustomPaths)
 		for _, filePath := range sync.QuarantinePending {
 			log.Printf("[quarantine] processing request: %s", filePath)
-			err := malware.ValidateQuarantinePath(filePath, webRoots)
+			target, err := malware.ValidateQuarantinePath(filePath, webRoots)
 			if err != nil {
 				err = fmt.Errorf("refused: %w", err)
 			} else {
-				_, err = malware.QuarantineFile(filePath)
+				_, err = malware.QuarantineFile(target)
 			}
 			if err != nil {
 				log.Printf("[quarantine] failed to quarantine %s: %v", filePath, err)
@@ -2124,9 +2132,29 @@ func runSecurityMonitors(client *api.Client) {
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
 
+	// Each monitor runs in its own goroutine with a deadline (see
+	// boundedMonitor): one stuck on a read (a hung mount, a file a user
+	// controls) never holds up the others.
+	// A scan that returns after its deadline still has its events
+	// reported (the integrity monitor has already taken the changes into
+	// its baseline).
+	late := func(monitorType string) func(monitor.ScanResult) {
+		return func(r monitor.ScanResult) {
+			if len(r.Events) > 0 {
+				reportScanResult(client, monitorType, r)
+			}
+		}
+	}
+	psRun := newBoundedMonitor("port_scan", 30*time.Second, late("port_scan"))
+	flRun := newBoundedMonitor("flood", 30*time.Second, late("flood"))
+	egRun := newBoundedMonitor("egress", 30*time.Second, late("egress_threat_match"))
+	dnsRun := newBoundedMonitor("dns", 30*time.Second, late("dns_watch"))
+	fiRun := newBoundedMonitor("integrity", 5*time.Minute, late("integrity_change"))
+
 	// Establish file integrity baseline immediately
-	integrity.Scan()
-	log.Println("[monitor] file integrity baseline established")
+	if _, ok := fiRun.run(integrity.Scan); ok {
+		log.Println("[monitor] file integrity baseline established")
+	}
 
 	// Track latest results for health check reporting
 	var lastPS, lastFL, lastFI, lastEG, lastDNS monitor.ScanResult
@@ -2139,32 +2167,42 @@ func runSecurityMonitors(client *api.Client) {
 		// The packet-level watcher replaces the connection-table check
 		// where it runs (it sees attempts on closed ports too).
 		if !portScanWatcher.Running() {
-			lastPS = portScan.Scan()
-			if len(lastPS.Events) > 0 {
-				reportScanResult(client, "port_scan", lastPS)
+			if r, ok := psRun.run(portScan.Scan); ok {
+				lastPS = r
+				if len(lastPS.Events) > 0 {
+					reportScanResult(client, "port_scan", lastPS)
+				}
 			}
 		}
 
-		lastFL = flood.Scan()
-		if len(lastFL.Events) > 0 {
-			reportScanResult(client, "flood", lastFL)
+		if r, ok := flRun.run(flood.Scan); ok {
+			lastFL = r
+			if len(lastFL.Events) > 0 {
+				reportScanResult(client, "flood", lastFL)
+			}
 		}
 
-		lastEG = egress.Scan()
-		if len(lastEG.Events) > 0 {
-			reportScanResult(client, "egress_threat_match", lastEG)
+		if r, ok := egRun.run(egress.Scan); ok {
+			lastEG = r
+			if len(lastEG.Events) > 0 {
+				reportScanResult(client, "egress_threat_match", lastEG)
+			}
 		}
 
-		lastDNS = dns.Scan()
-		if len(lastDNS.Events) > 0 {
-			reportScanResult(client, "dns_watch", lastDNS)
+		if r, ok := dnsRun.run(dns.Scan); ok {
+			lastDNS = r
+			if len(lastDNS.Events) > 0 {
+				reportScanResult(client, "dns_watch", lastDNS)
+			}
 		}
 
 		// File integrity: every 30 min (tick 1800 at 60s interval)
 		if tick%30 == 0 {
-			lastFI = integrity.Scan()
-			if len(lastFI.Events) > 0 {
-				reportScanResult(client, "integrity_change", lastFI)
+			if r, ok := fiRun.run(integrity.Scan); ok {
+				lastFI = r
+				if len(lastFI.Events) > 0 {
+					reportScanResult(client, "integrity_change", lastFI)
+				}
 			}
 		}
 
@@ -2177,6 +2215,76 @@ func runSecurityMonitors(client *api.Client) {
 			reportHealthCheck(client, "egress_threat_match", lastEG)
 			reportHealthCheck(client, "dns_watch", lastDNS)
 		}
+	}
+}
+
+// boundedMonitor runs one monitor's scans, one at a time, each in its own
+// goroutine with a deadline. A scan past its deadline is left to finish
+// (or to stay stuck) on its own: the loop goes on with the other monitors,
+// and this one is skipped until the scan returns. A panic in a scan is
+// logged, not fatal.
+type boundedMonitor struct {
+	name    string
+	timeout time.Duration
+	late    func(monitor.ScanResult) // the result of a scan past its deadline
+	busy    atomic.Bool
+	// mu hands a result over either to run's caller or, once timedOut is
+	// set, to late: never lost between the two.
+	mu       sync.Mutex
+	timedOut bool
+}
+
+func newBoundedMonitor(name string, timeout time.Duration, late func(monitor.ScanResult)) *boundedMonitor {
+	return &boundedMonitor{name: name, timeout: timeout, late: late}
+}
+
+func (m *boundedMonitor) run(scan func() monitor.ScanResult) (monitor.ScanResult, bool) {
+	if !m.busy.CompareAndSwap(false, true) {
+		return monitor.ScanResult{}, false
+	}
+	done := make(chan monitor.ScanResult, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[monitor] %s scan failed: %v", m.name, r)
+				m.mu.Lock()
+				m.timedOut = false
+				m.mu.Unlock()
+			}
+			m.busy.Store(false)
+			close(done)
+		}()
+		r := scan()
+		m.mu.Lock()
+		if m.timedOut {
+			m.timedOut = false
+			m.mu.Unlock()
+			log.Printf("[monitor] %s scan finished, back on schedule", m.name)
+			if m.late != nil {
+				m.late(r)
+			}
+			return
+		}
+		done <- r
+		m.mu.Unlock()
+	}()
+	timer := time.NewTimer(m.timeout)
+	defer timer.Stop()
+	select {
+	case r, ok := <-done:
+		return r, ok
+	case <-timer.C:
+		m.mu.Lock()
+		select {
+		case r, ok := <-done: // finished just as the deadline passed
+			m.mu.Unlock()
+			return r, ok
+		default:
+			m.timedOut = true
+		}
+		m.mu.Unlock()
+		log.Printf("[monitor] %s scan still running after %s: skipped until it returns, the other monitors go on", m.name, m.timeout)
+		return monitor.ScanResult{}, false
 	}
 }
 
@@ -2321,6 +2429,8 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 	intelState.Unlock()
 	applyThreatIntel()
 	setDownloadedBots(webW, bots)
+	// The last list refused only for its change, and how many days in a row.
+	refusedKey, refusedDays := "", 0
 
 	for {
 		if time.Since(feedsAt) >= intel.RefreshInterval {
@@ -2345,9 +2455,31 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			fps, err := intel.FetchBotFingerprints(ctx)
 			cancel()
+			if err == nil {
+				err = intel.CheckBotUpdate(bots, fps)
+				if errors.Is(err, intel.ErrBotChange) {
+					if key := intel.BotListKey(fps); key == refusedKey {
+						refusedDays++
+					} else {
+						refusedKey, refusedDays = key, 1
+					}
+					if refusedDays >= intel.BotRefusalsToAccept {
+						log.Printf("[bots] the same bot list was downloaded %d days in a row: taken despite its change (%v)", refusedDays, err)
+						err = nil
+					}
+				}
+			}
+			if err == nil {
+				refusedKey, refusedDays = "", 0
+			}
+			if errors.Is(err, intel.ErrListRefused) {
+				// The list in use stays; the next attempt is a day later.
+				botsAt = time.Now()
+			}
 			if err != nil {
-				log.Printf("[bots] download: %v", err)
+				log.Printf("[bots] download: %v (the list in use is kept)", err)
 			} else {
+				bots = fps
 				botsAt = time.Now()
 				if err := intel.SaveCache("bot_fingerprints.json", fps); err != nil {
 					log.Printf("[bots] cache: %v", err)
@@ -2779,6 +2911,12 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 	}
 	if guarded(ip, "banning") {
 		return // an SSH login in the last 30 days (sshlogins.go)
+	}
+	if cdn := watcher.CDNProvider(ip); cdn != "" && source == "webwatcher" {
+		// A CDN edge relays many visitors' requests (internal/watcher):
+		// banning it would cut every site off for them.
+		log.Printf("[%s] %s is a %s edge address — not banned (%s)", source, ip, cdn, reason)
+		return
 	}
 	until, expiresAt := time.Now().Add(localBanFor), (*string)(nil)
 	if d > 0 {

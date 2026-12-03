@@ -75,8 +75,34 @@ const (
 var floodBanSteps = []time.Duration{30 * time.Minute, 6 * time.Hour, 24 * time.Hour}
 
 // floodBacklogBytes: a log chunk read at once beyond this is a backlog
-// (about 40,000 lines in half a second), not counted.
+// (about 40,000 lines in half a second). A line of a backlog counts only
+// when its own time is known and within the window, in the bucket of that
+// time (floodBacklogTime): a tail that falls behind during a flood still
+// counts it, a replay of old lines does not.
 const floodBacklogBytes = 8 << 20
+
+// floodBacklogTime is when the line of a backlog was logged, from the
+// "[02/Jan/2006:15:04:05 -0700]" field of the combined format; ok=false
+// when the line has none or it is not within the window before now (a
+// line from the future counts now).
+func floodBacklogTime(line string, now time.Time) (time.Time, bool) {
+	i := strings.IndexByte(line, '[')
+	if i < 0 || i > 512 {
+		return time.Time{}, false
+	}
+	j := strings.IndexByte(line[i:], ']')
+	if j < 0 {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse("02/Jan/2006:15:04:05 -0700", line[i+1:i+j])
+	if err != nil || now.Sub(ts) > floodWindowSecs*time.Second {
+		return time.Time{}, false
+	}
+	if ts.After(now) {
+		ts = now
+	}
+	return ts, true
+}
 
 // floodStatic: a request http_flood does not count, a static file served
 // as such (by its extension, answered below 400). Not by path prefix, and
@@ -470,6 +496,12 @@ func (w *WebWatcher) floodThreshold() int {
 // caller) and acts when the address crosses the threshold. O(1) per line.
 // Must be called with w.mu held.
 func (w *WebWatcher) countFlood(ip, logPath, line, server string, e *accessLogEntry) {
+	w.countFloodAt(ip, logPath, line, server, e, floodNow())
+}
+
+// countFloodAt is countFlood for a request made at at (a line of a backlog
+// counts when it was logged, not when it is read).
+func (w *WebWatcher) countFloodAt(ip, logPath, line, server string, e *accessLogEntry, at time.Time) {
 	if w.flood == nil {
 		w.flood = newFloodState()
 	}
@@ -492,7 +524,7 @@ func (w *WebWatcher) countFlood(ip, logPath, line, server string, e *accessLogEn
 		c = &floodCounter{}
 		f.ips[ip] = c
 	}
-	bucket := uint32(now.Unix() / floodBucketSecs)
+	bucket := uint32(at.Unix() / floodBucketSecs)
 	n := c.add(bucket, serverTag(server))
 	threshold := w.floodThreshold()
 	if c.sample == nil && n >= uint32(threshold/4) && f.samples < floodMaxSamples {

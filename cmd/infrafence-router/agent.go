@@ -117,8 +117,10 @@ func newAgent(cfg *config.Config, set settings) (*agent, error) {
 		mode:      fw.Learning,
 	}
 	a.client.SetVersion(version)
-	if err := os.MkdirAll(stateDir, 0o700); err == nil {
+	if err := ensureStateDir(stateDir); err == nil {
 		a.client.SetEventSpool(filepath.Join(stateDir, "events.spool"))
+	} else {
+		log.Printf("[agent] state directory: %v", err)
 	}
 	a.find = newFindings(a.client, a.inv, time.Now)
 	b, c2, d := sysinfo.DefaultCaps(info.MemTotal)

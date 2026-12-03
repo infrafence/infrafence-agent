@@ -1,8 +1,9 @@
 package watcher
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -14,47 +15,218 @@ import (
 	"sync"
 	"time"
 
+	"github.com/infrafence/infrafence-agent/internal/logtail"
 	"github.com/infrafence/infrafence-agent/internal/netstate"
 )
 
 // DBPattern pairs a compiled regex with the event reason and the default
-// port of its database (for the declared clients of that port).
+// port of its database (for the declared clients of that port). Its group
+// "ip" (or its first group) is the client's address. OneIP: the line must
+// hold no other address (see onlyAddress).
 type DBPattern struct {
 	Re     *regexp.Regexp
 	Reason string
 	Port   int
+	OneIP  bool
+	// ByPID: the line has no client address of PostgreSQL's own: it is
+	// the one of the backend's "connection received" line (pgClients).
+	ByPID bool
 }
 
 // dbPatterns contains all database auth detection patterns.
-// Each regex must have a capture group for the IP address.
+//
+// A client chooses the user and database names these messages quote, as
+// sent, so a pattern must not take an address out of them: "x host=9.9.9.9"
+// as a PostgreSQL role, or 'a'@'9.9.9.9' as a MySQL user, would frame
+// 9.9.9.9. MySQL ends its messages with its own text after the address, so
+// those are anchored at the end. PostgreSQL and the older MongoDB messages
+// quote names on both sides of the address (and log_line_prefix can put
+// %u before it): there the line must hold that one address only, or it is
+// not counted.
 //
 // MySQL / MariaDB:
-//   - "Access denied for user 'root'@'X.X.X.X'"
-//   - "Host 'X.X.X.X' is blocked because of many connection errors"
-//   - "Aborted connection ... (Got an error reading communication packets) host: 'X.X.X.X'"
+//   - "Access denied for user 'root'@'X' (using password: YES)"
+//   - "Host 'X' is blocked because of many connection errors"
+//   - "Aborted connection N to db: 'd' user: 'u' host: 'X' (Got an error reading communication packets)"
 //
-// PostgreSQL:
-//   - "FATAL: password authentication failed for user ... connection ... host=X.X.X.X"
-//   - "FATAL: no pg_hba.conf entry for host \"X.X.X.X\""
-//   - "LOG: could not receive data from client: Connection reset by peer ... host=X.X.X.X"
+// PostgreSQL (with log_connections, and %p in log_line_prefix):
+//   - "[pid] LOG: connection received: host=X port=N" gives the backend's
+//     client; its later lines are counted for that client:
+//   - "[pid] FATAL: password authentication failed for user ..."
+//   - "[pid] LOG: could not receive data from client: Connection reset by peer"
+//   - "FATAL: no pg_hba.conf entry for host \"X\", user ..." (the address is
+//     in the message itself)
+//
+// An address log_line_prefix shows (%h, %r) is never taken: a role or
+// database name in the same prefix (%u, %d) can read "host=X" too.
 //
 // MongoDB:
-//   - "Failed to authenticate ... client: X.X.X.X"
-//   - "Unauthorized ... client: X.X.X.X"
+//   - 4.4 and later (JSON): "msg":"Authentication failed", "remote":"X:port"
+//   - older: "Failed to authenticate u@db from client X:port ...",
+//     "... client: X"
 var dbPatterns = []DBPattern{
 	// ── MySQL / MariaDB ───────────────────────────────────────────────
-	{Re: regexp.MustCompile(`Access denied for user '\S+'@'([\d.]+)'`), Reason: "db_brute_force", Port: 3306},
-	{Re: regexp.MustCompile(`Host '([\d.]+)' is blocked because of many connection errors`), Reason: "db_brute_force", Port: 3306},
-	{Re: regexp.MustCompile(`Aborted connection.*host:\s*'([\d.]+)'`), Reason: "db_suspicious", Port: 3306},
+	{Re: regexp.MustCompile(`Access denied for user '.*'@'` + dbIP + `' \(using password: (?:YES|NO)\)\.?$`), Reason: "db_brute_force", Port: 3306},
+	{Re: regexp.MustCompile(`Host '` + dbIP + `' is blocked because of many connection errors(?:; unblock with 'mysqladmin flush-hosts')?\.?$`), Reason: "db_brute_force", Port: 3306},
+	{Re: regexp.MustCompile(`Aborted connection \d+ to db: '.*' user: '.*' host: '` + dbIP + `' \([^()]*\)\.?$`), Reason: "db_suspicious", Port: 3306},
 
-	// ── PostgreSQL ────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`FATAL:\s+password authentication failed for user.*host[= ]+"?([\d.]+)`), Reason: "db_brute_force", Port: 5432},
-	{Re: regexp.MustCompile(`FATAL:\s+no pg_hba\.conf entry for host "?([\d.]+)`), Reason: "db_brute_force", Port: 5432},
-	{Re: regexp.MustCompile(`could not receive data from client.*host[= ]+"?([\d.]+)`), Reason: "db_suspicious", Port: 5432},
+	// ── PostgreSQL (the client is found by its backend pid: pgClients) ──
+	{Re: regexp.MustCompile(`FATAL:\s+no pg_hba\.conf entry for host "?` + dbIP), Reason: "db_brute_force", Port: 5432, OneIP: true},
+	{Re: regexp.MustCompile(`FATAL:\s+password authentication failed for user "`), Reason: "db_brute_force", Port: 5432, ByPID: true},
+	{Re: regexp.MustCompile(`could not receive data from client: `), Reason: "db_suspicious", Port: 5432, ByPID: true},
 
-	// ── MongoDB ───────────────────────────────────────────────────────
-	{Re: regexp.MustCompile(`(?:Failed to authenticate|Authentication failed).*client:\s*([\d.]+)`), Reason: "db_brute_force", Port: 27017},
-	{Re: regexp.MustCompile(`Unauthorized.*client:\s*([\d.]+)`), Reason: "db_brute_force", Port: 27017},
+	// ── MongoDB (before 4.4; 4.4+ JSON lines: mongoJSONFailure) ───────
+	{Re: regexp.MustCompile(`(?:Failed to authenticate|[Aa]uthentication failed).*(?:from client|client:)\s*` + dbIP), Reason: "db_brute_force", Port: 27017, OneIP: true},
+	{Re: regexp.MustCompile(`Unauthorized.*client:\s*` + dbIP), Reason: "db_brute_force", Port: 27017, OneIP: true},
+}
+
+// dbIP captures an IPv4 or IPv6 address (net.ParseIP decides); vsftpd
+// and MongoDB write IPv4 clients as ::ffff:a.b.c.d on IPv6 sockets.
+const dbIP = `(?P<ip>[0-9A-Fa-f:.]{2,45})`
+
+// pgConnReceived is PostgreSQL's own message (log_connections), written
+// before the backend knows the role or the database: the address ends it.
+var pgConnReceived = regexp.MustCompile(`LOG:\s+connection received: host=` + dbIP + `(?: port=\d+)?$`)
+
+// rePGPID: the backend pid of log_line_prefix's "[%p]", the first one.
+var rePGPID = regexp.MustCompile(`\[(\d{1,10})\]`)
+
+// pgClients remembers the client of each PostgreSQL backend for a minute
+// (at most pgClientsMax backends).
+var pgClients = struct {
+	sync.Mutex
+	m map[string]pgClient
+}{m: map[string]pgClient{}}
+
+type pgClient struct {
+	ip string
+	at time.Time
+}
+
+const pgClientsMax = 10000
+
+func pgClientOf(line string) string {
+	m := rePGPID.FindStringSubmatch(line)
+	if m == nil {
+		return ""
+	}
+	pgClients.Lock()
+	defer pgClients.Unlock()
+	c, ok := pgClients.m[m[1]]
+	if !ok || time.Since(c.at) > time.Minute {
+		return ""
+	}
+	return c.ip
+}
+
+func notePGClient(line string) bool {
+	m := pgConnReceived.FindStringSubmatch(line)
+	if m == nil {
+		return false
+	}
+	pid := rePGPID.FindStringSubmatch(line)
+	ip := canonicalIP(m[1])
+	if pid == nil || ip == "" {
+		return true
+	}
+	pgClients.Lock()
+	defer pgClients.Unlock()
+	if len(pgClients.m) >= pgClientsMax {
+		for k, c := range pgClients.m {
+			if time.Since(c.at) > time.Minute {
+				delete(pgClients.m, k)
+			}
+		}
+		if len(pgClients.m) >= pgClientsMax {
+			return true
+		}
+	}
+	pgClients.m[pid[1]] = pgClient{ip, time.Now()}
+	return true
+}
+
+// matchDBLine returns the client address and the pattern of a database log
+// line, or "" and nil.
+func matchDBLine(line string) (string, *DBPattern) {
+	if ip, ok := mongoJSONFailure(line); ok {
+		return ip, &mongoJSONPattern
+	}
+	if notePGClient(line) {
+		return "", nil
+	}
+	for i := range dbPatterns {
+		p := &dbPatterns[i]
+		m := p.Re.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		if p.ByPID {
+			if ip := pgClientOf(line); ip != "" {
+				return ip, p
+			}
+			return "", nil
+		}
+		ip := canonicalIP(stripPort(m[p.Re.SubexpIndex("ip")]))
+		if ip == "" || (p.OneIP && !onlyAddress(line, ip)) {
+			return "", nil
+		}
+		return ip, p
+	}
+	return "", nil
+}
+
+var mongoJSONPattern = DBPattern{Reason: "db_brute_force", Port: 27017}
+
+// mongoJSONFailure reads a MongoDB 4.4+ structured log line: an
+// "Authentication failed" message and its attr.remote ("X:port", JSON
+// escaped, so a user name can't add fields).
+func mongoJSONFailure(line string) (string, bool) {
+	if !strings.HasPrefix(line, "{") || !strings.Contains(line, "Authentication failed") {
+		return "", false
+	}
+	var e struct {
+		Msg  string `json:"msg"`
+		Attr struct {
+			Remote string `json:"remote"`
+		} `json:"attr"`
+	}
+	if json.Unmarshal([]byte(line), &e) != nil || e.Msg != "Authentication failed" {
+		return "", false
+	}
+	host, _, err := net.SplitHostPort(e.Attr.Remote)
+	if err != nil {
+		return "", false
+	}
+	ip := canonicalIP(host)
+	return ip, ip != ""
+}
+
+// stripPort drops a ":port" after an IPv4 address ("1.2.3.4:5678").
+func stripPort(s string) string {
+	if i := strings.LastIndexByte(s, ':'); i > 0 && strings.Count(s, ":") == 1 {
+		return s[:i]
+	}
+	return s
+}
+
+// reAddrToken: the runs of characters an address is made of.
+var reAddrToken = regexp.MustCompile(`[0-9A-Fa-f:.]{2,}`)
+
+// onlyAddress reports whether ip is the only address in line (another
+// address, in a name a client chose, makes the line ambiguous: not
+// counted). "1.2.3.4:5678" counts as 1.2.3.4.
+func onlyAddress(line, ip string) bool {
+	for _, tok := range reAddrToken.FindAllString(line, -1) {
+		tok = strings.Trim(tok, ".:")
+		a := canonicalIP(tok)
+		if a == "" {
+			a = canonicalIP(stripPort(tok))
+		}
+		if a != "" && a != ip {
+			return false
+		}
+	}
+	return true
 }
 
 // DBLogPath holds a detected database log path and its type.
@@ -446,80 +618,18 @@ func (w *DBWatcher) tailFile(path string) {
 	}
 }
 
+// tail follows one database log within logtail's bounds (a log the
+// database's own account writes to may be made huge, sparse or a FIFO).
 func (w *DBWatcher) tail(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := fi.Size()
-
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	var partial string
-
-	for range ticker.C {
-		fi, err = os.Stat(path)
-		if err != nil {
-			return err
-		}
-		size := fi.Size()
-		if size <= offset {
-			if size < offset {
-				offset = 0
-			}
-			continue
-		}
-
-		readF, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		readF.Seek(offset, io.SeekStart)
-		buf := make([]byte, size-offset)
-		n, err := io.ReadFull(readF, buf)
-		readF.Close()
-
-		if n > 0 {
-			partial += string(buf[:n])
-			offset += int64(n)
-			for {
-				idx := strings.IndexByte(partial, '\n')
-				if idx < 0 {
-					break
-				}
-				w.processLine(partial[:idx])
-				partial = partial[idx+1:]
-			}
-		}
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return err
-		}
-	}
-	return nil
+	return logtail.Follow(context.Background(), path, 0, w.processLine)
 }
 
 func (w *DBWatcher) processLine(line string) {
-	var ip, reason string
-	port := 0
-	for _, p := range dbPatterns {
-		m := p.Re.FindStringSubmatch(line)
-		if len(m) >= 2 {
-			ip = m[1]
-			reason = p.Reason
-			port = p.Port
-			break
-		}
-	}
-	if ip == "" {
+	ip, p := matchDBLine(line)
+	if p == nil {
 		return
 	}
+	reason, port := p.Reason, p.Port
 	if isPrivateIP(ip) {
 		return
 	}

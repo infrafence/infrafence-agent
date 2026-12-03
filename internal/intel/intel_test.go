@@ -1,7 +1,13 @@
 package intel
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
+
+	"github.com/infrafence/infrafence-agent/internal/uapattern"
+	"github.com/infrafence/infrafence-agent/internal/watcher"
 )
 
 func TestParseDROP(t *testing.T) {
@@ -86,5 +92,78 @@ func TestSlugOf(t *testing.T) {
 		if got := slugOf(pattern); got != want {
 			t.Errorf("slugOf(%q) = %q, want %q", pattern, got, want)
 		}
+	}
+}
+
+func TestParseRefusesBroadLists(t *testing.T) {
+	for _, data := range []string{
+		`[{"pattern":"Googlebot\\/","tags":["search-engine"]},{"pattern":"Mozilla","tags":["ai-crawler"]}]`,
+		`[{"pattern":"AppleWebKit","tags":["ai-crawler"]}]`,
+		`[{"pattern":".*","tags":["scanner"]}]`,
+		`[{"pattern":"Chrome\\/[0-9]+","tags":["seo"]}]`,
+	} {
+		if _, err := ParseCrawlerUserAgents([]byte(data)); !errors.Is(err, uapattern.ErrBroad) {
+			t.Errorf("%s: err %v, want ErrBroad", data, err)
+		}
+	}
+	if _, err := ParseAIRobots([]byte(`{"GPTBot":{},"Mozilla":{}}`)); !errors.Is(err, uapattern.ErrBroad) {
+		t.Errorf("ai.robots.txt with Mozilla: err %v, want ErrBroad", err)
+	}
+}
+
+func TestParseDropsUnsafeEntries(t *testing.T) {
+	got, err := ParseCrawlerUserAgents([]byte(`[
+ {"pattern":"GPTBot","tags":["ai-crawler"]},
+ {"pattern":"ds9","tags":["advertising"]},
+ {"pattern":"` + strings.Repeat("x", 300) + `","tags":["seo"]}
+]`))
+	if err != nil || len(got) != 1 || got[0].Pattern != "GPTBot" {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+	ai, err := ParseAIRobots([]byte(`{"Amazonbot":{},"Dot":{}," ":{}}`))
+	if err != nil || len(ai) != 1 || ai[0].Name != "Amazonbot" {
+		t.Fatalf("got %+v, err %v", ai, err)
+	}
+}
+
+func botList(n int, category string) []watcher.BotFingerprintInput {
+	out := make([]watcher.BotFingerprintInput, n)
+	for i := range out {
+		out[i] = watcher.BotFingerprintInput{Pattern: fmt.Sprintf("Bot%04d", i), Category: category, Action: "allow"}
+	}
+	return out
+}
+
+func TestCheckBotUpdate(t *testing.T) {
+	prev := botList(1000, "crawler")
+	if err := CheckBotUpdate(nil, prev); err != nil {
+		t.Errorf("first list: %v", err)
+	}
+	if err := CheckBotUpdate(prev, botList(150, "crawler")); !errors.Is(err, ErrListRefused) {
+		t.Errorf("a list of 150: %v", err)
+	}
+	next := append(botList(1000, "crawler"), botList(1100, "x")[1000:]...) // 100 added
+	if err := CheckBotUpdate(prev, next); err != nil {
+		t.Errorf("100 added: %v", err)
+	}
+	if err := CheckBotUpdate(prev, botList(1000, "ai-crawler")); !errors.Is(err, ErrListRefused) {
+		t.Errorf("every entry recategorized: %v", err)
+	}
+	half := append(botList(700, "crawler"), botList(1000, "ai-crawler")[700:]...)
+	if err := CheckBotUpdate(prev, half); !errors.Is(err, ErrListRefused) {
+		t.Errorf("300 of 1000 recategorized: %v", err)
+	}
+}
+
+func TestBotListKey(t *testing.T) {
+	a, b := botList(300, "crawler"), botList(300, "seo")
+	if BotListKey(a) != BotListKey(botList(300, "crawler")) || BotListKey(a) == BotListKey(b) {
+		t.Error("BotListKey")
+	}
+	if err := CheckBotUpdate(a, b); !errors.Is(err, ErrBotChange) {
+		t.Errorf("a full recategorization: %v, want ErrBotChange", err)
+	}
+	if err := CheckBotUpdate(a, botList(100, "crawler")); errors.Is(err, ErrBotChange) {
+		t.Error("a short list is not a change refusal")
 	}
 }

@@ -9,10 +9,13 @@ import (
 	"strings"
 )
 
+// TCP states of /proc/net/tcp (include/net/tcp_states.h).
 const (
 	TCPEstablished = 0x01
-	TCPSynRecv     = 0x02
+	TCPSynSent     = 0x02 // our own connection attempt, not a client's
+	TCPSynRecv     = 0x03
 	TCPTimeWait    = 0x06
+	TCPListen      = 0x0A
 )
 
 type TCPConn struct {
@@ -130,6 +133,45 @@ func ParseProcNetTCP() ([]TCPConn, error) {
 	return conns, nil
 }
 
+// procNetTCPPaths are read by InboundTCP; replaced in tests.
+var procNetTCPPaths = []string{"/proc/net/tcp", "/proc/net/tcp6"}
+
+// InboundTCP returns the IPv4 and IPv6 TCP connections clients made to this
+// host: those whose local port is one the host listens on. A connection
+// the host (or any local user) opens to another server is left out, so a
+// local user can't make a remote address look like a scanner or a flood
+// by connecting to it.
+func InboundTCP() ([]TCPConn, error) {
+	var all []procNetEntry
+	for i, path := range procNetTCPPaths {
+		entries, err := parseProcNet(path)
+		if err != nil {
+			if i == 0 {
+				return nil, err
+			}
+			continue // no IPv6
+		}
+		all = append(all, entries...)
+	}
+	listening := map[uint16]bool{}
+	for _, e := range all {
+		if e.State == TCPListen {
+			listening[e.LocalPort] = true
+		}
+	}
+	var conns []TCPConn
+	for _, e := range all {
+		if e.State == TCPListen || !listening[e.LocalPort] {
+			continue
+		}
+		conns = append(conns, TCPConn{
+			LocalIP: e.LocalIP, RemoteIP: e.RemoteIP,
+			LocalPort: e.LocalPort, RemotePort: e.RemotePort, State: e.State,
+		})
+	}
+	return conns, nil
+}
+
 // ParseProcNetUDP reads UDP socket entries from /proc/net/udp.
 func ParseProcNetUDP() ([]UDPFlow, error) {
 	entries, err := parseProcNet("/proc/net/udp")
@@ -159,7 +201,7 @@ func parseHexAddr(s string) (net.IP, uint16, error) {
 	}
 
 	ipHex := parts[0]
-	if len(ipHex) != 8 {
+	if len(ipHex) != 8 && len(ipHex) != 32 {
 		return nil, 0, fmt.Errorf("invalid ip hex: %s", ipHex)
 	}
 
@@ -168,8 +210,19 @@ func parseHexAddr(s string) (net.IP, uint16, error) {
 		return nil, 0, err
 	}
 
-	// /proc/net/tcp uses little-endian for IPv4
-	ip := net.IPv4(ipBytes[3], ipBytes[2], ipBytes[1], ipBytes[0])
+	// /proc/net/tcp uses little-endian for IPv4; /proc/net/tcp6 four
+	// little-endian 32-bit words.
+	var ip net.IP
+	if len(ipBytes) == 4 {
+		ip = net.IPv4(ipBytes[3], ipBytes[2], ipBytes[1], ipBytes[0])
+	} else {
+		ip = make(net.IP, 16)
+		for w := 0; w < 4; w++ {
+			for i := 0; i < 4; i++ {
+				ip[w*4+i] = ipBytes[w*4+3-i]
+			}
+		}
+	}
 
 	port, err := strconv.ParseUint(parts[1], 16, 16)
 	if err != nil {

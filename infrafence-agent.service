@@ -11,6 +11,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/infrafence-agent start
+# Memory ceiling: a runaway agent is restarted instead of pressing on the host
+MemoryHigh=1G
+MemoryMax=2G
 Restart=always
 RestartSec=10
 StandardOutput=journal

@@ -7,19 +7,22 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/proxysites"
+	"github.com/infrafence/infrafence-agent/internal/uapattern"
+	"golang.org/x/sys/unix"
 )
 
 // EventFunc is called when a suspicious event is detected (may or may not result in a ban).
@@ -42,6 +45,10 @@ type LogPathInfo struct {
 	// of the container: only their requests have the client taken from
 	// X-Forwarded-For.
 	Proxies []string
+	// Untrusted: a log in a directory a site user controls (userLogGlobs),
+	// so its lines may be forged: they raise events, never a ban
+	// (processLine), and the file is opened without following a symlink.
+	Untrusted bool
 }
 
 // parseFileStats tracks parse success/failure rates per log file.
@@ -170,6 +177,8 @@ type WebWatcher struct {
 	// cfWarned: logs already warned about Cloudflare requests without
 	// CF-Connecting-IP.
 	cfWarned map[string]bool
+	// cdnWarned: logs already warned about requests from CDN edges.
+	cdnWarned map[string]bool
 
 	// http_flood (httpflood.go): request counts per address, ban history.
 	flood *floodState
@@ -178,12 +187,30 @@ type WebWatcher struct {
 	floodBacklog map[string]bool
 	onTimedBan TimedBanFunc
 	neverBan   func(ip string) bool
+	// untrustedAttempts: checkThresholdOnly's counters for the lines of
+	// Untrusted logs; untrustedBudget: their events per log and minute.
+	untrustedAttempts map[string][]time.Time
+	untrustedBudget   map[string]*eventBudget
+	// knownDomains: the names of domainMap (ruleDomain); nil to rebuild.
+	knownDomains map[string]bool
+	// noBanLine: the line being processed is from an Untrusted log; it
+	// raises events and never a ban (mayBan). Set with w.mu held, for the
+	// line (and the verdicts it waits for, withBotVerdict).
+	noBanLine bool
 }
+
+// mayBan: a rule may ban now (not Learning, not a line of an Untrusted
+// log). Must be called with w.mu held.
+func (w *WebWatcher) mayBan() bool { return !w.monitorMode && !w.noBanLine }
 
 // ── Log path detection ──────────────────────────────────────────────
 
-// customLogPaths holds additional log paths configured from the panel.
-var customLogPaths []string
+// customLogPaths holds additional log paths configured from the panel
+// (set by the sync, read by the hot reload: under customLogMu).
+var (
+	customLogMu    sync.Mutex
+	customLogPaths []string
+)
 
 // SetCustomLogPaths stores user-defined log paths from the panel sync.
 // staticExtensions are file extensions that should never trigger WAF rules.
@@ -196,51 +223,109 @@ var staticExtensions = []string{
 	".map", ".min.js", ".min.css",
 }
 
-// staticPathPrefixes are URL path prefixes that are always static content.
-var staticPathPrefixes = []string{
-	"/wp-content/uploads/",
-	"/wp-content/cache/",
-	"/wp-content/themes/",
-	"/wp-content/plugins/",
-	"/wp-includes/js/",
-	"/wp-includes/css/",
-	"/wp-includes/fonts/",
-	"/static/",
-	"/assets/",
-	"/media/",
-}
-
 // isStaticResource returns true if the URI is for a static file (CSS, JS, image, font).
 // These should be excluded from WAF scoring to prevent false positives.
+// Only by the extension of the path (the query string, cache busters
+// among them, is not looked at), and never a path with a script in it
+// (/index.php/a.css runs index.php) or going up a directory: a directory
+// alone (/wp-content/uploads/) does not make a request static, an
+// uploaded web shell is requested there.
 func isStaticResource(uriLower string) bool {
-	// Strip query string for extension check
 	path := uriLower
-	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
 		path = path[:idx]
 	}
-
-	// Check file extension
+	if hasScript(path) || strings.Contains(path, "..") {
+		return false
+	}
 	for _, ext := range staticExtensions {
 		if strings.HasSuffix(path, ext) {
 			return true
 		}
 	}
-
-	// Check path prefix (WordPress static dirs)
-	for _, prefix := range staticPathPrefixes {
-		if strings.HasPrefix(uriLower, prefix) {
-			// But allow wp-admin paths (could be attack targets)
-			if !strings.Contains(uriLower, "wp-admin") && !strings.Contains(uriLower, "admin-ajax") {
-				return true
-			}
+	// Documents and media uploaded to a site, not in staticExtensions
+	// (http_flood counts them).
+	for _, ext := range staticDocExtensions {
+		if strings.HasSuffix(path, ext) {
+			return true
 		}
 	}
-
 	return false
 }
 
+// staticDocExtensions: more files served as they are, for isStaticResource.
+var staticDocExtensions = []string{
+	".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".csv", ".txt", ".rtf",
+	".bmp", ".tif", ".tiff", ".heic", ".wav", ".mov", ".m4a", ".m4v", ".7z", ".rar", ".wasm",
+}
+
+// scriptExtensions: a path element ending with one of these runs code
+// (".php" anywhere does, as ".php5" and ".php.jpg" may).
+var scriptExtensions = []string{".phtml", ".pht", ".phar", ".cgi", ".pl", ".py", ".asp", ".aspx", ".jsp", ".sh"}
+
+// hasScript reports whether the path (lower case, no query) names a
+// script anywhere in it ("/x.phtml/a.css" runs x.phtml), or has a ";"
+// path parameter.
+func hasScript(path string) bool {
+	if strings.Contains(path, ".php") || strings.Contains(path, ";") {
+		return true
+	}
+	for _, ext := range scriptExtensions {
+		for i := 0; i < len(path); {
+			j := strings.Index(path[i:], ext)
+			if j < 0 {
+				break
+			}
+			if end := i + j + len(ext); end == len(path) || path[end] == '/' {
+				return true
+			}
+			i += j + 1
+		}
+	}
+	return false
+}
+
+// lenientUnescape decodes the %XX escapes of s and '+' as a space, as
+// url.QueryUnescape does, but leaves an invalid escape as it is instead of
+// giving up on the whole string: "%zz" added to a request must not keep
+// the rest of it from being decoded.
+func lenientUnescape(s string) string {
+	if strings.IndexByte(s, '%') < 0 && strings.IndexByte(s, '+') < 0 {
+		return s
+	}
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]):
+			b = append(b, unhex(s[i+1])<<4|unhex(s[i+2]))
+			i += 2
+		case c == '+':
+			b = append(b, ' ')
+		default:
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c >= 'a':
+		return c - 'a' + 10
+	case c >= 'A':
+		return c - 'A' + 10
+	}
+	return c - '0'
+}
+
 func SetCustomLogPaths(paths []string) {
-	customLogPaths = paths
+	customLogMu.Lock()
+	customLogPaths = append([]string(nil), paths...)
+	customLogMu.Unlock()
 }
 
 // DetectWebLogInfo returns all web server access log paths with associated domains.
@@ -253,6 +338,20 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 	add := func(info LogPathInfo) {
 		if info.Server == "" {
 			info.Server = serverOfLogPath(info.Path)
+		}
+		// A log file anywhere (a path in a web server's configuration, a
+		// custom path) that a login user can write to or swap is treated
+		// like the user areas' logs.
+		if !info.Untrusted && !strings.HasPrefix(info.Path, containerLogPrefix) && userControlled(info.Path) {
+			// Read by its real path: an Untrusted log is opened without
+			// following any symlink.
+			if real, err := filepath.EvalSymlinks(info.Path); err == nil {
+				info.Path = real
+			}
+			info.Untrusted = true
+		}
+		if info.Untrusted {
+			logUntrustedOnce(info.Path)
 		}
 		// The same file under two names (a symlink, /usr/local/apache/logs
 		// and /var/log/apache2 on cPanel) is read once: its requests would
@@ -273,7 +372,10 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 	}
 
 	// 0. Custom user-defined log paths from the panel (glob patterns supported)
-	for _, pattern := range customLogPaths {
+	customLogMu.Lock()
+	custom := customLogPaths
+	customLogMu.Unlock()
+	for _, pattern := range custom {
 		if matches, err := filepath.Glob(pattern); err == nil && len(matches) > 0 {
 			for _, m := range matches {
 				if info, err := os.Stat(m); err == nil && !info.IsDir() {
@@ -345,27 +447,23 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 
 	// 6. Per-domain logs: LiveConfig, Plesk, DirectAdmin, ISPConfig, and generic patterns.
 	// Each glob pattern tries to extract the domain from the filename or path.
+	// Those in directories a site user may control (userLogGlobs) are
+	// checked by userLogInfos.
+	for _, info := range userLogInfos() {
+		add(info)
+	}
 	perDomainGlobs := []string{
 		// LiveConfig
 		"/var/log/apache2/access-*.log",
 		"/var/log/apache2/access_*.log",
 		"/var/log/httpd/access-*.log",
 		"/var/log/httpd/access_*.log",
-		// Plesk
-		"/var/www/vhosts/*/logs/access_log",
-		"/var/www/vhosts/*/logs/access.log",
-		"/var/www/vhosts/system/*/logs/access_log",
 		// ISPConfig
 		"/var/log/ispconfig/httpd/*/access.log",
 		// DirectAdmin
 		"/var/log/httpd/domains/*.log",
 		// Generic per-domain
 		"/var/log/nginx/*/access.log",
-		"/var/www/*/logs/access.log",
-		"/home/*/logs/access.log",
-		// OpenLiteSpeed / CyberPanel vhost logs
-		"/usr/local/lsws/*/logs/access.log",
-		"/home/*/logs/*.access_log",
 	}
 	for _, pattern := range perDomainGlobs {
 		matches, _ := filepath.Glob(pattern)
@@ -404,6 +502,154 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 	}
 
 	return infos, domainMap
+}
+
+// userLogGlobs are per-domain logs under directories that a site user may
+// own (a Plesk subscription, a home directory, a vhost root): that user
+// could write lines into them, or put a symlink to any file in their place.
+var userLogGlobs = []string{
+	// Plesk (vhosts/<domain>/logs leads to vhosts/system/<domain>/logs)
+	"/var/www/vhosts/system/*/logs/access_log",
+	"/var/www/vhosts/*/logs/access_log",
+	"/var/www/vhosts/*/logs/access.log",
+	// Generic per-domain
+	"/var/www/*/logs/access.log",
+	"/home/*/logs/access.log",
+	// OpenLiteSpeed / CyberPanel vhost logs
+	"/usr/local/lsws/*/logs/access.log",
+	"/home/*/logs/*.access_log",
+}
+
+const (
+	// maxUserLogs bounds the logs taken from userLogGlobs, and
+	// maxUserLogsPerDir those from one directory: a user can create any
+	// number of files matching a glob.
+	maxUserLogs       = 2000
+	maxUserLogsPerDir = 20
+)
+
+// userLogInfos returns the logs found by userLogGlobs, each by its real
+// path (symlinks resolved). One whose file or any directory on its real
+// path a user other than the agent's (root) owns or can write to is
+// Untrusted; a non-regular file is left out.
+func userLogInfos() []LogPathInfo {
+	var out []LogPathInfo
+	perDir := map[string]int{}
+	seen := map[string]bool{}
+	for _, pattern := range userLogGlobs {
+		matches, _ := filepath.Glob(pattern)
+		for _, m := range matches {
+			if len(out) >= maxUserLogs {
+				return out
+			}
+			real, err := filepath.EvalSymlinks(m)
+			if err != nil || seen[real] {
+				continue
+			}
+			fi, err := os.Lstat(real)
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			dir := filepath.Dir(real)
+			if perDir[dir] >= maxUserLogsPerDir {
+				continue
+			}
+			perDir[dir]++
+			seen[real] = true
+			info := LogPathInfo{Path: real, Untrusted: !trustedLogPath(real)}
+			// The domain from the name found (vhosts/<domain>/...).
+			if domain := extractDomainFromLogPath(m); domain != "" {
+				info.Domains = []string{domain}
+			} else if domain := extractDomainFromLogPath(real); domain != "" {
+				info.Domains = []string{domain}
+			}
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
+// trustedLogPath: the regular file at path, a path without symlinks, and
+// every directory above it are owned by the agent's user and not writable
+// by group or others.
+func trustedLogPath(path string) bool {
+	if !trustedLogFile(path) {
+		return false
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if !rootOwnedDir(dir) {
+			return false
+		}
+		if dir == "/" {
+			return true
+		}
+	}
+}
+
+var untrustedLogged sync.Map
+
+// logUntrustedOnce says, once per log, that its lines will not ban.
+func logUntrustedOnce(path string) {
+	if _, seen := untrustedLogged.LoadOrStore(path, true); !seen {
+		log.Printf("[webwatcher] %s: a site user can write to or replace this log; its requests raise events but never a ban", path)
+	}
+}
+
+// userControlled reports whether a login user (UID_MIN and above, see
+// /etc/login.defs) owns the file at path or a directory on its real path,
+// or whether one of those directories can be written to by anyone (without
+// the sticky bit). The web servers' own users (www-data, nginx, apache)
+// are system users: their logs keep acting as before.
+func userControlled(path string) bool {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false // not there (yet): checked again by the hot reload
+	}
+	minUID := loginUIDMin()
+	for p := real; ; p = filepath.Dir(p) {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return true
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return true
+		}
+		if int(st.Uid) >= minUID && int(st.Uid) != os.Geteuid() {
+			return true
+		}
+		if fi.IsDir() && fi.Mode().Perm()&0o002 != 0 && fi.Mode()&os.ModeSticky == 0 {
+			return true
+		}
+		if p == "/" || p == "." {
+			return false
+		}
+	}
+}
+
+var (
+	uidMinOnce sync.Once
+	uidMin     = 1000
+)
+
+// loginUIDMin is UID_MIN of /etc/login.defs (1000 when not set; 500 on
+// older RHEL).
+func loginUIDMin() int {
+	uidMinOnce.Do(func() {
+		data, err := os.ReadFile("/etc/login.defs")
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			f := strings.Fields(line)
+			if len(f) == 2 && f[0] == "UID_MIN" {
+				if n, err := strconv.Atoi(f[1]); err == nil && n > 0 {
+					uidMin = n
+				}
+			}
+		}
+	})
+	return uidMin
 }
 
 // DetectWebLogPaths returns just the paths (backward compat wrapper).
@@ -571,7 +817,7 @@ func nginxBlocksToLogPathInfos(blocks []nginxBlock, mountMap map[string]string) 
 		for _, lp := range block.logPaths {
 			hostPath := lp
 			if mountMap != nil {
-				hostPath = resolveDockerMount(lp, mountMap)
+				hostPath = hostPathInMount(lp, mountMap) // inside a mount, without a symlink out of it
 				if hostPath == "" {
 					continue
 				}
@@ -1202,7 +1448,9 @@ func detectDockerLogInfo() ([]LogPathInfo, map[string]bool) {
 				continue
 			}
 			for _, e := range entries {
-				if e.IsDir() {
+				// Regular files only: the container writes to the mount,
+				// and a symlink or a FIFO there must not be followed.
+				if !e.Type().IsRegular() {
 					continue
 				}
 				lower := strings.ToLower(e.Name())
@@ -1259,6 +1507,8 @@ func dockerBindMounts(containerID string) map[string]string {
 // resolveDockerMount translates a container-internal file path to its host bind-mount path.
 // Uses longest-prefix matching across the mount table. Returns "" if no mount covers the path.
 func resolveDockerMount(containerPath string, mounts map[string]string) string {
+	// Cleaned first: "/var/log/nginx/../../../etc/x" is /etc/x, in no mount.
+	containerPath = filepath.Clean(containerPath)
 	type kv struct{ k, v string }
 	pairs := make([]kv, 0, len(mounts))
 	for k, v := range mounts {
@@ -1474,12 +1724,17 @@ func (w *WebWatcher) startTailGoroutine(path string) {
 			}
 
 			start := time.Now()
-			if err := w.tailWithContext(ctx, path); err != nil {
+			if err := w.tailRecovered(ctx, path); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
 				if !container {
-					log.Printf("[webwatcher] %s error: %v — retrying in 5s", filepath.Base(path), err)
+					// Logged when the error changes (a log replaced by a
+					// symlink fails the same way every time).
+					if msg := err.Error(); msg != lastErr {
+						lastErr = msg
+						log.Printf("[webwatcher] %s error: %v — retrying in 5s", filepath.Base(path), err)
+					}
 					time.Sleep(5 * time.Second)
 					continue
 				}
@@ -1506,6 +1761,17 @@ func (w *WebWatcher) startTailGoroutine(path string) {
 	}()
 }
 
+// tailRecovered is tailWithContext with a panic turned into an error, so
+// the tail is retried instead of the agent stopping.
+func (w *WebWatcher) tailRecovered(ctx context.Context, path string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("internal error: %v", r)
+		}
+	}()
+	return w.tailWithContext(ctx, path)
+}
+
 // hotReloadLoop periodically re-detects log paths and starts tailing new ones.
 func (w *WebWatcher) hotReloadLoop() {
 	ticker := time.NewTicker(5 * time.Minute)
@@ -1525,6 +1791,7 @@ func (w *WebWatcher) hotReloadLoop() {
 		for path, domains := range newDomainMap {
 			w.domainMap[path] = domains
 		}
+		w.knownDomains = nil
 		w.setSourcesLocked(newInfos)
 
 		// Find new paths not yet being watched
@@ -1591,12 +1858,84 @@ func (w *WebWatcher) cleanupLoop() {
 	}
 }
 
+// Some access logs are in directories a site user writes to (/home/*/logs):
+// the tail reads at most maxTailRead bytes at a time, and a line that has
+// no end after maxTailLine bytes is dropped, so a huge or sparse file
+// cannot exhaust the agent's memory.
+const (
+	maxTailRead = 2 * floodBacklogBytes
+	maxTailLine = 1 << 20
+)
+
+// openLogFile opens the access log at path for reading: a regular file
+// only, so a FIFO (which would block) or a device such as /dev/zero put
+// in its place is refused. With noSymlinks (an Untrusted log), no element
+// of path may be a symlink: a site user cannot make root read another
+// file in its place.
+func openLogFile(path string, noSymlinks bool) (*os.File, error) {
+	var f *os.File
+	var err error
+	if noSymlinks {
+		f, err = openNoSymlinks(path)
+	} else {
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	// A regular file: back to blocking reads.
+	if rc, err := f.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) { _ = syscall.SetNonblock(int(fd), false) })
+	}
+	return f, nil
+}
+
+// openNoSymlinks opens the file at path, an absolute path, from / one
+// element at a time without following a symlink (O_NOFOLLOW), the last one
+// without blocking.
+func openNoSymlinks(path string) (*os.File, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, fmt.Errorf("%s is not a clean absolute path", path)
+	}
+	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Open("/", dirFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	elems := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	for i, name := range elems {
+		flags := dirFlags
+		if i == len(elems)-1 {
+			flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+		}
+		next, err := unix.Openat(fd, name, flags, 0)
+		unix.Close(fd)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		fd = next
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+// testHookCaughtUp runs, in tests only, when a tail has read a backlog to
+// its end.
+var testHookCaughtUp func(logPath string)
+
 // tailWithContext follows a single access log file, respecting context cancellation.
 func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error {
 	if name, ok := strings.CutPrefix(logPath, containerLogPrefix); ok {
 		return w.tailContainer(ctx, logPath, name)
 	}
-	f, err := os.Open(logPath)
+	w.mu.Lock()
+	untrusted := w.sources[logPath].Untrusted
+	w.mu.Unlock()
+	f, err := openLogFile(logPath, untrusted)
 	if err != nil {
 		return err
 	}
@@ -1620,7 +1959,16 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
+	// The file being read: a log rotated by renaming it and creating a new
+	// one is read from the start, even when the new one has grown past the
+	// old offset by the next tick.
+	cur := fi
+
 	var partial string
+	// skipLine: the end of a line dropped as too long is still to come.
+	// catchingUp: the tail is reading lines of the past (a replay, a tail
+	// held up), over as many reads as that takes.
+	skipLine, catchingUp := false, replay
 
 	for {
 		select {
@@ -1629,12 +1977,23 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 		case <-ticker.C:
 		}
 
-		fi, err = os.Stat(logPath)
+		// A log found Untrusted since the tail started is read as one.
+		w.mu.Lock()
+		untrusted = untrusted || w.sources[logPath].Untrusted
+		w.mu.Unlock()
+		if untrusted {
+			fi, err = os.Lstat(logPath)
+		} else {
+			fi, err = os.Stat(logPath)
+		}
 		if err != nil {
 			return err
 		}
 
 		size := fi.Size()
+		if !os.SameFile(fi, cur) {
+			cur, offset, partial, skipLine = fi, 0, "", false // rotated: a new file
+		}
 		if size <= offset {
 			if size < offset {
 				offset = 0 // rotated
@@ -1642,13 +2001,17 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 			continue
 		}
 
-		readF, err := os.Open(logPath)
+		readF, err := openLogFile(logPath, untrusted)
 		if err != nil {
 			return err
 		}
 
 		readF.Seek(offset, io.SeekStart)
-		buf := make([]byte, size-offset)
+		if size-offset > floodBacklogBytes {
+			catchingUp = true
+		}
+		// The rest, if more, on the next ticks.
+		buf := make([]byte, min(size-offset, maxTailRead))
 		n, err := io.ReadFull(readF, buf)
 		readF.Close()
 
@@ -1658,10 +2021,19 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 
 			// Lines of the past read at once (a replay, a tail that was held
 			// up) would all count as this second's requests for http_flood.
-			backlog := replay || n > floodBacklogBytes
-			replay = false
+			backlog := catchingUp
+			if offset >= size {
+				catchingUp = false
+			}
 			if backlog {
 				w.setFloodBacklog(logPath, true)
+			}
+			if skipLine {
+				if idx := strings.IndexByte(partial, '\n'); idx < 0 {
+					partial = ""
+				} else {
+					partial, skipLine = partial[idx+1:], false
+				}
 			}
 			for {
 				idx := strings.IndexByte(partial, '\n')
@@ -1671,8 +2043,15 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 				w.processLine(logPath, partial[:idx])
 				partial = partial[idx+1:]
 			}
+			if len(partial) > maxTailLine {
+				// No access log line is that long: dropped, up to its end.
+				partial, skipLine = "", true
+			}
 			if backlog {
 				w.setFloodBacklog(logPath, false)
+				if !catchingUp && testHookCaughtUp != nil {
+					testHookCaughtUp(logPath)
+				}
 			}
 		}
 
@@ -1717,7 +2096,7 @@ func parseAccessLog(line string) (accessLogEntry, bool) {
 
 	// Check if first field is a domain (vhost_combined format)
 	// A domain contains a dot but is NOT an IP address (IPs are digits+dots only, or contain ':' for IPv6)
-	if strings.ContainsRune(firstField, '.') && !isIPAddress(firstField) {
+	if isVhostField(firstField) {
 		// vhost_combined: strip optional :port from domain
 		e.domain = firstField
 		if colonIdx := strings.LastIndexByte(e.domain, ':'); colonIdx > 0 {
@@ -1775,25 +2154,21 @@ func parseAccessLog(line string) (accessLogEntry, bool) {
 	e.method = parts[0]
 	e.uri = parts[1]
 
-	// Parse status code: first number after closing quote
-	afterReq := line[q1+1+q2+2:] // skip past `" `
-	statusStr := ""
-	for i, c := range afterReq {
-		if c >= '0' && c <= '9' {
-			statusStr += string(c)
-		} else if i > 0 {
-			break
-		}
+	// Parse status code: first number after closing quote (skip past `" `;
+	// the closing quote may be the line's last byte)
+	afterReq := line[min(q1+1+q2+2, len(line)):]
+	start := 0
+	if afterReq != "" && !isDigit(afterReq[0]) {
+		start = 1
 	}
-	if statusStr != "" {
-		e.status, _ = strconv.Atoi(statusStr)
+	end := digitsEnd(afterReq, start)
+	if end > start {
+		e.status, _ = strconv.Atoi(afterReq[start:end])
 	}
-	if idx := len(statusStr); idx < len(afterReq) && afterReq[idx] == ' ' {
-		sz := ""
-		for _, c := range afterReq[idx+1:] {
-			if c >= '0' && c <= '9' { sz += string(c) } else { break }
+	if end < len(afterReq) && afterReq[end] == ' ' {
+		if szEnd := digitsEnd(afterReq, end+1); szEnd > end+1 {
+			e.bodySize, _ = strconv.Atoi(afterReq[end+1 : szEnd])
 		}
-		if sz != "" { e.bodySize, _ = strconv.Atoi(sz) }
 	}
 
 	// Extract user-agent (last quoted string) and referer (second-to-last)
@@ -1816,6 +2191,26 @@ func parseAccessLog(line string) (accessLogEntry, bool) {
 	}
 
 	return e, e.ip != "" && e.uri != ""
+}
+
+// isVhostField: the first field of a vhost_combined line, a domain with an
+// optional port ("example.com:443"), not an address.
+func isVhostField(f string) bool {
+	if i := strings.LastIndexByte(f, ':'); i > 0 && i < len(f)-1 && digitsEnd(f, i+1) == len(f) {
+		f = f[:i]
+	}
+	return strings.ContainsRune(f, '.') && !isIPAddress(f)
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// digitsEnd is the index of the first byte at or after i in s that is not a
+// digit.
+func digitsEnd(s string, i int) int {
+	for i < len(s) && isDigit(s[i]) {
+		i++
+	}
+	return i
 }
 
 // extractDomainFromLogPath tries to extract a domain name from a per-domain log file path.
@@ -2027,9 +2422,30 @@ func (w *WebWatcher) enrichDetails(logPath, rawLine, lineDomain string, details 
 	return details
 }
 
+// lineRecovered: when a panic on a log line was last logged (unix seconds).
+var lineRecovered atomic.Int64
+
+// recoverLine ends a panic while processing one access log line: the line
+// is skipped and the tail goes on. A line comes from whoever sends a
+// request, and an agent that crashed on it would stay down (a restart
+// reads the same line again). Logged at most once a minute.
+func recoverLine(logPath string) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	now := time.Now().Unix()
+	if last := lineRecovered.Load(); now-last >= 60 && lineRecovered.CompareAndSwap(last, now) {
+		log.Printf("[webwatcher] %s: a line could not be processed and was skipped: %v\n%s", logPath, r, debug.Stack())
+	}
+}
+
 func (w *WebWatcher) processLine(logPath, line string) {
+	// Runs after every defer below (the mutex is unlocked first).
+	defer recoverLine(logPath)
+
 	w.mu.Lock()
-	server := w.sources[logPath].Server
+	server, untrusted := w.sources[logPath].Server, w.sources[logPath].Untrusted
 	w.mu.Unlock()
 	entry, res := parseLine(line, server)
 	if res == parseSkip {
@@ -2038,6 +2454,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.noBanLine = untrusted
+	defer func() { w.noBanLine = false }()
 
 	// Track parse stats
 	stats := w.parseStats[logPath]
@@ -2080,8 +2498,27 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	// Counted before the exemptions below (private addresses, whitelist),
 	// which the rule checks itself when an address crosses the threshold,
 	// so an exempt flood is logged rather than invisible.
-	if !w.banned[ip] && w.isTypeEnabled(httpFloodType) && !w.floodBacklog[logPath] && !floodStatic(uriRaw, entry.status) {
-		w.countFlood(ip, logPath, line, server, &entry)
+	// Not the lines of an Untrusted log: forged ones would add to a real
+	// address' count.
+	if !untrusted && !w.banned[ip] && w.isTypeEnabled(httpFloodType) && !floodStatic(uriRaw, entry.status) {
+		if !w.floodBacklog[logPath] {
+			w.countFlood(ip, logPath, line, server, &entry)
+		} else if at, ok := floodBacklogTime(line, floodNow()); ok {
+			w.countFloodAt(ip, logPath, line, server, &entry, at)
+		}
+	}
+
+	// A CDN edge relays the requests of many visitors (the log has the
+	// edge, not the visitor): no rule below may ban it.
+	if cdn := cdnProvider(ip); cdn != "" {
+		if !w.cdnWarned[logPath] {
+			if w.cdnWarned == nil {
+				w.cdnWarned = make(map[string]bool)
+			}
+			w.cdnWarned[logPath] = true
+			log.Printf("[webwatcher] %s: requests come from %s edge addresses, not from the visitors; they are not checked (an edge is never banned). Log the visitor's address: Apache mod_remoteip, nginx real_ip, LiteSpeed \"Use Client IP in Header\"", logPath, cdn)
+		}
+		return
 	}
 
 	// Skip private/reserved IPs (Docker bridge, localhost, etc.)
@@ -2090,13 +2527,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	}
 
 	// Double-decode URI to catch double URL-encoded attacks (%252fetc → %2fetc → /etc)
-	uriLower := uriRaw
-	if decoded, err := url.QueryUnescape(uriLower); err == nil {
-		uriLower = decoded
-	}
-	if decoded, err := url.QueryUnescape(uriLower); err == nil {
-		uriLower = decoded
-	}
+	uriLower := strings.ToLower(lenientUnescape(lenientUnescape(uriRaw)))
 	uaLower := strings.ToLower(entry.userAgent)
 	refLower := strings.ToLower(entry.referer)
 
@@ -2108,7 +2539,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	}
 
 	// Geoblocking callback
-	if w.checkIP != nil {
+	if w.checkIP != nil && !untrusted {
 		if reason := w.checkIP(ip); reason != "" {
 			w.banned[ip] = true
 			go w.onBan(ip, reason, 1)
@@ -2213,6 +2644,10 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	}
 
 	// ── Bot fingerprint matching (outside scoring — has its own allow/log/block) ──
+	// A bot that is not blocked still goes through the Shellshock, header
+	// injection and login brute force rules below: its User-Agent is the
+	// client's own claim.
+	botMatched := false
 	for i := range w.botFingerprints {
 		bot := &w.botFingerprints[i]
 		if bot.lit != "" && !strings.Contains(uaLower, bot.lit) {
@@ -2235,12 +2670,12 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			})
 			_, verifiable := knownBotDomains[bot.Slug]
 			allow := bot.Action != "block" && bot.Action != "log" && bot.Action != "monitor"
-			if bot.Action == "block" && !w.monitorMode && searchEngineSlugs[bot.Slug] {
+			if bot.Action == "block" && w.mayBan() && searchEngineSlugs[bot.Slug] {
 				// Banned only once FCrDNS shows it is not the real crawler.
 				w.withBotVerdict(ip, bot.Slug, func(v fcrdnsVerdict, hostname string) {
 					w.blockSearchEngineBot(ip, bot.Slug, v, hostname, details)
 				})
-			} else if bot.Action == "block" && !w.monitorMode {
+			} else if bot.Action == "block" && w.mayBan() {
 				w.banned[ip] = true
 				go w.onBan(ip, "bot_blocked", 1)
 				go w.onEvent(ip, "bot_detected", "warning", details)
@@ -2252,7 +2687,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				})
 			} else if !w.botEventDue(ip, bot.Slug) {
 				// already reported this bot from this IP within the hour
-			} else if bot.Action == "log" || (bot.Action == "block" && w.monitorMode) {
+			} else if bot.Action == "log" || bot.Action == "block" {
 				go w.onEvent(ip, "bot_detected", "info", details)
 			} else if bot.Action == "monitor" {
 				// monitor — detected and logged but excluded from stats
@@ -2261,34 +2696,46 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				// allow, and no rDNS domains to verify it with
 				go w.onEvent(ip, "bot_crawl", "info", details)
 			}
-			return
+			if bot.Action == "block" {
+				return
+			}
+			botMatched = true
+			break
 		}
 	}
 
 	// ── Unknown bot detection ──────────────────────────────────
 	// If UA looks like a bot but matched no fingerprint, emit bot_unknown
-	if w.isTypeEnabled("bot_unknown") {
+	// (once an hour per address).
+	if !botMatched && w.isTypeEnabled("bot_unknown") {
 		uaPatterns := []string{"bot", "crawler", "spider", "scraper", "fetch", "python-requests", "python-urllib", "go-http-client", "java/", "curl/", "wget/", "libwww", "httpx", "axios/", "ruby", "perl/", "php/"}
 		for _, pat := range uaPatterns {
 			if strings.Contains(uaLower, pat) {
-				details := map[string]string{
+				if !w.botEventDue(ip, "bot_unknown") {
+					break
+				}
+				// Enriched here, with w.mu held (domainMap).
+				details := w.enrichDetails(logPath, line, entry.domain, map[string]string{
 					"uri":        entry.uri,
 					"user_agent": entry.userAgent,
-				}
-				// Reverse port scan: if enabled, check if client has open server ports
-				if w.portScanEnabled {
-					go func(ipAddr string, d map[string]string, lp, ln string) {
+				})
+				// Reverse port scan: if enabled, check if client has open server
+				// ports. Not for a line that may be forged (it would scan any
+				// address), nor for a reserved address; a few at a time.
+				if w.portScanEnabled && !untrusted && !floodReserved(ip) && reverseScanSlots.TryAcquire() {
+					go func(ipAddr string, d map[string]string) {
+						defer reverseScanSlots.Release()
 						openPorts := w.reversePortScan(ipAddr)
 						if len(openPorts) >= 2 {
 							d["open_ports"] = formatPorts(openPorts)
 							d["is_infra"] = "true"
-							w.onEvent(ipAddr, "bot_unknown", "warning", w.enrichDetails(lp, ln, entry.domain, d))
+							w.onEvent(ipAddr, "bot_unknown", "warning", d)
 						} else {
-							w.onEvent(ipAddr, "bot_unknown", "info", w.enrichDetails(lp, ln, entry.domain, d))
+							w.onEvent(ipAddr, "bot_unknown", "info", d)
 						}
-					}(ip, details, logPath, line)
+					}(ip, details)
 				} else {
-					go w.onEvent(ip, "bot_unknown", "info", w.enrichDetails(logPath, line, entry.domain, details))
+					go w.onEvent(ip, "bot_unknown", "info", details)
 				}
 				break
 			}
@@ -2345,14 +2792,21 @@ func (w *WebWatcher) processLine(logPath, line string) {
 		return
 	}
 
+	if botMatched && entry.method != "POST" {
+		return // a crawler's requests (404s among them) are not counted
+	}
+
 	now := time.Now()
+	// The per-site counters are keyed by the site, from the request's Host
+	// in some formats: normalized, and only a site this server has.
+	keyDomain := w.ruleDomain(logPath, entry.domain)
 
 	// ── Threshold → score: WP Login brute force ──
 	if entry.method == "POST" && strings.Contains(uriLower, "wp-login.php") && entry.status != 302 {
 		if w.isTypeEnabled("wp_bruteforce") {
 			ruleKey := ruleWPLogin.key
-			if entry.domain != "" {
-				ruleKey = ruleWPLogin.key + ":" + entry.domain
+			if keyDomain != "" {
+				ruleKey = ruleWPLogin.key + ":" + keyDomain
 			}
 			rule := thresholdRule{ruleKey, ruleWPLogin.eventType, w.wafThreshold("wp_bruteforce", ruleWPLogin.threshold), ruleWPLogin.window}
 			if w.checkThresholdOnly(ip, rule, now) {
@@ -2369,8 +2823,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	if entry.method == "POST" && strings.Contains(uriLower, "xmlrpc.php") {
 		if w.isTypeEnabled("xmlrpc_abuse") {
 			ruleKey := ruleXMLRPC.key
-			if entry.domain != "" {
-				ruleKey = ruleXMLRPC.key + ":" + entry.domain
+			if keyDomain != "" {
+				ruleKey = ruleXMLRPC.key + ":" + keyDomain
 			}
 			rule := thresholdRule{ruleKey, ruleXMLRPC.eventType, w.wafThreshold("xmlrpc_abuse", ruleXMLRPC.threshold), ruleXMLRPC.window}
 			if w.checkThresholdOnly(ip, rule, now) {
@@ -2387,8 +2841,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	if entry.method == "POST" && strings.Contains(uriLower, "wp-admin/admin-ajax.php") {
 		if w.isTypeEnabled("wp_bruteforce") {
 			ruleKey := ruleWPAjax.key
-			if entry.domain != "" {
-				ruleKey = ruleWPAjax.key + ":" + entry.domain
+			if keyDomain != "" {
+				ruleKey = ruleWPAjax.key + ":" + keyDomain
 			}
 			rule := thresholdRule{ruleKey, ruleWPAjax.eventType, w.wafThreshold("wp_bruteforce", ruleWPAjax.threshold), ruleWPAjax.window}
 			if w.checkThresholdOnly(ip, rule, now) {
@@ -2406,8 +2860,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	if entry.method == "POST" && (uriLower == "/user/login" || strings.HasPrefix(uriLower, "/user/login?")) && entry.status != 303 {
 		if w.isTypeEnabled("cms_bruteforce") {
 			ruleKey := ruleDrupalAuth.key
-			if entry.domain != "" {
-				ruleKey = ruleDrupalAuth.key + ":" + entry.domain
+			if keyDomain != "" {
+				ruleKey = ruleDrupalAuth.key + ":" + keyDomain
 			}
 			rule := thresholdRule{ruleKey, ruleDrupalAuth.eventType, w.wafThreshold("cms_bruteforce", ruleDrupalAuth.threshold), ruleDrupalAuth.window}
 			if w.checkThresholdOnly(ip, rule, now) {
@@ -2425,8 +2879,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	if entry.method == "POST" && strings.Contains(uriLower, "/administrator/index.php") {
 		if w.isTypeEnabled("cms_bruteforce") {
 			ruleKey := ruleJoomlaAuth.key
-			if entry.domain != "" {
-				ruleKey = ruleJoomlaAuth.key + ":" + entry.domain
+			if keyDomain != "" {
+				ruleKey = ruleJoomlaAuth.key + ":" + keyDomain
 			}
 			rule := thresholdRule{ruleKey, ruleJoomlaAuth.eventType, w.wafThreshold("cms_bruteforce", ruleJoomlaAuth.threshold), ruleJoomlaAuth.window}
 			if w.checkThresholdOnly(ip, rule, now) {
@@ -2444,8 +2898,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	if entry.method == "POST" && entry.status == 401 && isMedusaLogin(uriLower) {
 		if w.isTypeEnabled("cms_bruteforce") {
 			ruleKey := ruleMedusaAuth.key
-			if entry.domain != "" {
-				ruleKey = ruleMedusaAuth.key + ":" + entry.domain
+			if keyDomain != "" {
+				ruleKey = ruleMedusaAuth.key + ":" + keyDomain
 			}
 			rule := thresholdRule{ruleKey, ruleMedusaAuth.eventType, w.wafThreshold("cms_bruteforce", ruleMedusaAuth.threshold), ruleMedusaAuth.window}
 			if w.checkThresholdOnly(ip, rule, now) {
@@ -2463,8 +2917,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	if strings.Contains(uriLower, "wp-content/plugins/") && entry.status == 404 {
 		if w.isTypeEnabled("scanner_detected") {
 			ruleKey := rulePluginScan.key
-			if entry.domain != "" {
-				ruleKey = rulePluginScan.key + ":" + entry.domain
+			if keyDomain != "" {
+				ruleKey = rulePluginScan.key + ":" + keyDomain
 			}
 			rule := thresholdRule{ruleKey, rulePluginScan.eventType, w.wafThreshold("scanner_detected", rulePluginScan.threshold), rulePluginScan.window}
 			if w.checkThresholdOnly(ip, rule, now) {
@@ -2488,8 +2942,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			// Use per-domain threshold when domain is available (shared hosting).
 			// This prevents a user browsing 10 sites from being flagged as a 404 flooder.
 			ruleKey := rule404Flood.key
-			if entry.domain != "" {
-				ruleKey = rule404Flood.key + ":" + entry.domain
+			if keyDomain != "" {
+				ruleKey = rule404Flood.key + ":" + keyDomain
 			}
 			rule := thresholdRule{ruleKey, rule404Flood.eventType, w.wafThreshold("404_flood", rule404Flood.threshold), rule404Flood.window}
 			if w.checkThresholdOnly(ip, rule, now) {
@@ -2501,6 +2955,49 @@ func (w *WebWatcher) processLine(logPath, line string) {
 		}
 		return
 	}
+}
+
+// ruleDomain is the site a per-site threshold counts a request for: the
+// domain logged with it, lower case, without a port or a trailing dot. On
+// a log whose sites are known (domainMap), a name this server does not
+// serve counts with the requests of no site: a client that sends a
+// different Host each time cannot spread its attempts over as many
+// counters. Must be called with w.mu held.
+func (w *WebWatcher) ruleDomain(logPath, d string) string {
+	if d == "" {
+		return ""
+	}
+	d = strings.TrimSuffix(strings.ToLower(hostOnly(d)), ".")
+	if w.knownDomains == nil {
+		w.knownDomains = make(map[string]bool)
+		for _, names := range w.domainMap {
+			for _, n := range names {
+				for _, n := range strings.Split(n, ",") {
+					if n = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(n)), "."); n != "" {
+						w.knownDomains[n] = true
+					}
+				}
+			}
+		}
+	}
+	if len(w.domainMap[logPath]) == 0 || len(w.knownDomains) == 0 || w.knownDomains[d] {
+		return d
+	}
+	// A wildcard name (*.example.com) covers its subdomains.
+	for rest := d; ; {
+		i := strings.IndexByte(rest, '.')
+		if i < 0 {
+			break
+		}
+		rest = rest[i+1:]
+		if w.knownDomains["*."+rest] {
+			return d
+		}
+	}
+	if w.knownDomains["www."+d] || (strings.HasPrefix(d, "www.") && w.knownDomains[d[4:]]) {
+		return d
+	}
+	return ""
 }
 
 // isMedusaLogin: Medusa's password login routes (admin users and store
@@ -2516,6 +3013,13 @@ func isMedusaLogin(uriLower string) bool {
 // 404s for these are normal (missing favicon, broken image links) and should
 // not count toward 404_flood scoring, especially on shared hosting.
 func isStaticAsset404(uriLower string) bool {
+	// By the path: "/x.php?f=a.js" is a script.
+	if i := strings.IndexAny(uriLower, "?#"); i >= 0 {
+		uriLower = uriLower[:i]
+	}
+	if hasScript(uriLower) {
+		return false
+	}
 	// Common static asset extensions
 	staticExts := []string{
 		".ico", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif",
@@ -2544,23 +3048,72 @@ func isStaticAsset404(uriLower string) bool {
 // Resets the counter after triggering so it can fire again. Caller must hold w.mu.
 func (w *WebWatcher) checkThresholdOnly(ip string, rule thresholdRule, now time.Time) bool {
 	key := rule.key + ":" + ip
+	attempts := w.attempts
+	if w.noBanLine {
+		// Counted apart, in a map of their own: forged lines must not bring
+		// a real address to the threshold, nor fill (and so reset) the
+		// real counters.
+		if w.untrustedAttempts == nil || len(w.untrustedAttempts) >= maxUntrustedAttempts {
+			w.untrustedAttempts = make(map[string][]time.Time)
+		}
+		attempts = w.untrustedAttempts
+	}
 
 	// Clean old entries
 	var recent []time.Time
-	for _, t := range w.attempts[key] {
+	for _, t := range attempts[key] {
 		if now.Sub(t) <= rule.window {
 			recent = append(recent, t)
 		}
 	}
 	recent = append(recent, now)
-	w.attempts[key] = recent
+	attempts[key] = recent
 
 	if len(recent) >= rule.threshold {
 		// Reset counter so it can fire again for sustained attacks
-		w.attempts[key] = nil
+		attempts[key] = nil
 		return true
 	}
 	return false
+}
+
+const (
+	// maxUntrustedAttempts bounds the threshold counters of Untrusted
+	// logs' lines (cleared when full).
+	maxUntrustedAttempts = 10000
+	// untrustedEventsPerMinute bounds the events one Untrusted log raises:
+	// its lines can carry any number of made-up addresses.
+	untrustedEventsPerMinute = 30
+	// maxBotEventSeen: botEventSeen is cleared beyond this, even when its
+	// entries are recent.
+	maxBotEventSeen = 100000
+)
+
+// untrustedEventDue reports whether the Untrusted log logPath may raise one
+// more event this minute, and counts it. Must be called with w.mu held.
+func (w *WebWatcher) untrustedEventDue(logPath string) bool {
+	now := time.Now()
+	if w.untrustedBudget == nil {
+		w.untrustedBudget = make(map[string]*eventBudget)
+	}
+	b := w.untrustedBudget[logPath]
+	if b == nil || now.Sub(b.start) >= time.Minute {
+		if len(w.untrustedBudget) > maxUserLogs {
+			w.untrustedBudget = make(map[string]*eventBudget)
+		}
+		b = &eventBudget{start: now}
+		w.untrustedBudget[logPath] = b
+	}
+	if b.n >= untrustedEventsPerMinute {
+		return false
+	}
+	b.n++
+	return true
+}
+
+type eventBudget struct {
+	start time.Time
+	n     int
 }
 
 // ── WAF Configuration ───────────────────────────────────────────────
@@ -2707,11 +3260,24 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 		return false
 	}
 
-	// ModSecurity dedup: if ModSecurity already reported this IP, skip log-based detection
-	// to avoid duplicate events. ModSecurity's detection is more precise (full CRS rules).
-	if w.modsecDedup != nil && w.modsecDedup.ShouldSkip(ip) {
-		return false
+	// A line of an Untrusted log: reported (once an hour per address and
+	// type, at most untrustedEventsPerMinute per log), never scored, as it
+	// may be forged.
+	if w.noBanLine {
+		if !w.untrustedEventDue(logPath) || !w.botEventDue(ip, "untrusted:"+eventType) {
+			return false
+		}
+		details["not_banned"] = "untrusted_log"
+		details = w.enrichDetails(logPath, line, "", details)
+		go w.onEvent(ip, eventType, "warning", details)
+		return true
 	}
+
+	// ModSecurity dedup: if ModSecurity already reported this IP, the event
+	// is not reported again (ModSecurity's is more precise), but the score
+	// still counts: one ModSecurity report must not switch the log rules
+	// off for the address.
+	modsecReported := w.modsecDedup != nil && w.modsecDedup.ShouldSkip(ip)
 
 	// Dedup: skip if we scored this IP+type within the last 2 seconds
 	// (same request logged in multiple access log files)
@@ -2722,7 +3288,9 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 	}
 	w.recentScores[dedupKey] = now
 
-	// Release w.mu before calling scorer (which has its own lock)
+	// Release w.mu before calling scorer (which has its own lock). The
+	// scorer must not panic here: processLine's deferred Unlock would then
+	// unlock an unlocked mutex, which recover cannot catch.
 	w.mu.Unlock()
 	score, category := w.scorer.AddScore(ip, eventType, points)
 	w.mu.Lock()
@@ -2736,14 +3304,16 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 	details = w.enrichDetails(logPath, line, "", details)
 
 	// Always report the event when score reaches observe level (30+)
-	if score >= thresholdObserve {
+	if modsecReported {
+		log.Printf("[webwatcher] %s matched %s (score=%d, action=%s) — already reported by ModSecurity", ip, eventType, score, action)
+	} else if score >= thresholdObserve {
 		log.Printf("[webwatcher] %s matched %s (score=%d, action=%s) — reporting event", ip, eventType, score, action)
 		go w.onEvent(ip, eventType, severity, details)
 	} else {
 		log.Printf("[webwatcher] %s matched %s (score=%d) — below observe threshold, not reported", ip, eventType, score)
 	}
 
-	reported := score >= thresholdObserve
+	reported := score >= thresholdObserve && !modsecReported
 
 	// Monitor mode: never ban, just observe everything
 	if w.monitorMode {
@@ -2805,7 +3375,20 @@ type BotFingerprintInput struct {
 
 // UpdateBotFingerprints compiles and stores bot fingerprint rules from the panel.
 // Also persists the raw inputs to /etc/infrafence/bot_fingerprints.json for cache reload on restart.
+// A pattern that would match ordinary browsers, or too short to name one
+// bot (uapattern.Check), is left out: whatever its action, it would act on
+// every visitor.
 func (w *WebWatcher) UpdateBotFingerprints(fps []BotFingerprintInput) {
+	kept := make([]BotFingerprintInput, 0, len(fps))
+	for _, fp := range fps {
+		if err := uapattern.Check(fp.Pattern, fp.IsRegex); err != nil {
+			uapattern.LogRefused("webwatcher", fp.Pattern, err)
+			continue
+		}
+		kept = append(kept, fp)
+	}
+	fps = kept
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -2871,6 +3454,9 @@ func (w *WebWatcher) botEventDue(ip, slug string) bool {
 			if now.Sub(t) >= time.Hour {
 				delete(w.botEventSeen, k)
 			}
+		}
+		if len(w.botEventSeen) > maxBotEventSeen {
+			w.botEventSeen = make(map[string]time.Time)
 		}
 	}
 	w.botEventSeen[key] = now

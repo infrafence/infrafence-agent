@@ -2,11 +2,19 @@
 # the first minute after install. Before the agent is installed, the
 # administrator (namespace "adm", 198.18.7.7) logs in with a key, as on a
 # server in production for years; on hosts with an auth log file a rotated,
-# gzipped log also holds a login of 198.18.7.8 from 10 days ago. After the
+# gzipped log also holds a login of 198.18.7.8 from 10 days ago, with its
+# record in a rotated wtmp (a login found only in a log file protects its
+# address only if the journal or wtmp has a login from it too). After the
 # install the agent must have read both (reported as imported), and a brute
 # force from 198.18.7.7 must not be banned: the guard line is in the agent's
 # log and the attack is reported as not banned. inside.sh's own attacker
 # (203.0.113.2, no login) is banned as before.
+#
+# A forged login: before the install a local program writes an sshd
+# "Accepted" line for 198.18.7.9 through syslog (logger), as any local
+# account or webshell can. No journal entry of sshd and no wtmp record
+# confirm it: it must not be imported, and a brute force from 198.18.7.9
+# must be banned.
 #
 # SSH service users: before the install a deploy account (ci-deploy,
 # namespace "ci") also logs in 11 times, each from another /24 (198.19.N.9),
@@ -25,6 +33,8 @@ LH_CI_NETS=11
 LH_CI_ATTACKER=198.19.5.9
 LH_OLD=198.18.7.8
 LH_OLD_EXPECTED=no
+LH_FORGED=198.18.7.9
+R_LHFORGED=fail
 
 loginhist_before() {
   ip netns add adm
@@ -32,6 +42,7 @@ loginhist_before() {
   ip link set veth21 netns adm
   ip addr add 198.18.7.1/24 dev veth20 && ip link set veth20 up
   ip netns exec adm ip addr add $LH_ADMIN/24 dev veth21
+  ip netns exec adm ip addr add $LH_FORGED/24 dev veth21
   ip netns exec adm ip link set veth21 up
   ip netns exec adm ip link set lo up
 
@@ -78,9 +89,16 @@ loginhist_before() {
     printf '%s %s sshd[4242]: Accepted publickey for deploy from %s port 50022 ssh2: ED25519 SHA256:lhtest\n' \
       "$(date -d '10 days ago' '+%b %e %H:%M:%S')" "$(cat /proc/sys/kernel/hostname)" "$LH_OLD" | gzip >"$f.9.gz"
     touch -d '9 days ago' "$f.9.gz"
+    # sshd's login record of that session, in the rotated wtmp.
+    /distro/mkwtmp -out /var/log/wtmp.1 -user deploy -ip "$LH_OLD" -line pts/1 -ago 240h &&
+      touch -d '9 days ago' /var/log/wtmp.1
     LH_OLD_EXPECTED=yes
     break
   done
+
+  # The forged login: an sshd line written by a local program, confirmed by
+  # nothing.
+  logger -p auth.info -t 'sshd[4343]' "Accepted password for forged from $LH_FORGED port 50023 ssh2"
 }
 
 # lh_ci_logins: the deploy account logs in from LH_CI_NETS networks
@@ -162,8 +180,9 @@ loginhist_check() {
   ip netns exec adm timeout 3 bash -c '</dev/tcp/198.18.7.1/22' 2>/dev/null || { ok=no; log "loginhist: SSH unreachable from $LH_ADMIN"; }
   [ $ok = yes ] && R_LOGINHIST=ok
   lh_service_check
-  EXTRA_RESULT="${EXTRA_RESULT:-} loginhist=${R_LOGINHIST} loginhist_rotated=${old} loginhist_service=${R_LHSERVICE}"
-  [ "$R_LOGINHIST" = ok ] && [ "$R_LHSERVICE" = ok ] || EXTRA_FAIL=1
+  lh_forged_check
+  EXTRA_RESULT="${EXTRA_RESULT:-} loginhist=${R_LOGINHIST} loginhist_rotated=${old} loginhist_service=${R_LHSERVICE} loginhist_forged=${R_LHFORGED}"
+  [ "$R_LOGINHIST" = ok ] && [ "$R_LHSERVICE" = ok ] && [ "$R_LHFORGED" = ok ] || EXTRA_FAIL=1
   ip netns pids adm 2>/dev/null | xargs -r kill 2>/dev/null
   ip netns pids ci 2>/dev/null | xargs -r kill 2>/dev/null
 }
@@ -197,4 +216,32 @@ lh_service_check() {
     sok=no; log "loginhist: $LH_ADMIN banned after the service user's attack"
   fi
   [ $sok = yes ] && R_LHSERVICE=ok
+}
+
+# lh_forged_check: the forged login is not imported, and a brute force from
+# its address is banned.
+lh_forged_check() {
+  local fok=yes rep banned=no
+  rep=$(lh_report_has $LH_FORGED)
+  if [ -n "$rep" ]; then fok=no; log "loginhist: forged login of $LH_FORGED imported: $rep"; fi
+  for i in $(seq 1 8); do
+    ip netns exec adm timeout 5 ssh -b $LH_FORGED -o BatchMode=yes -o StrictHostKeyChecking=no -o GSSAPIAuthentication=no \
+      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=3 -o PreferredAuthentications=password,publickey \
+      "nosuchuser$i@198.18.7.1" true >/dev/null 2>&1
+  done
+  for _ in $(seq 1 30); do
+    if ipset list infrafence-bans 2>/dev/null | grep -q "^$LH_FORGED" || iptables -S INFRAFENCE 2>/dev/null | grep -q "$LH_FORGED"; then
+      banned=yes; break
+    fi
+    sleep 1
+  done
+  if [ $banned = no ]; then
+    fok=no; log "loginhist: $LH_FORGED (forged login only) not banned"
+    journalctl -u infrafence-agent --no-pager | grep -F "$LH_FORGED" | tail -5
+  fi
+  # The administrator's address is still protected.
+  if ipset list infrafence-bans 2>/dev/null | grep -q "^$LH_ADMIN" || iptables -S INFRAFENCE 2>/dev/null | grep -q "$LH_ADMIN"; then
+    fok=no; log "loginhist: $LH_ADMIN banned after the forged login's attack"
+  fi
+  [ $fok = yes ] && R_LHFORGED=ok
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,9 +28,15 @@ func withLoginStore(t *testing.T) *bytes.Buffer {
 	guardLogMu.Lock()
 	guardLogLast = map[string]time.Time{}
 	guardLogMu.Unlock()
+	oldTrusted := liveLoginTrusted
+	liveLoginTrusted = func() bool { return true }
+	liveLoginMu.Lock()
+	liveLoginWindow, liveLoginNew = time.Now(), 0
+	liveLoginMu.Unlock()
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	t.Cleanup(func() {
+		liveLoginTrusted = oldTrusted
 		sshLoginStore, fwStatePath = old, oldState
 		memoMu.Lock()
 		sshLogins = oldMemo
@@ -236,4 +243,60 @@ func TestScanLogsServiceUsers(t *testing.T) {
 		!strings.Contains(out, "[ssh-logins] service users (their logins protect no address): metrics-deploy (11 networks); 11 address(es) only they logged in from can be banned") {
 		t.Errorf("log: %s", out)
 	}
+}
+
+// Read from a log file (no journal), a login line is believed only for an
+// address that holds a logged-in SSH session: any local program can write
+// "sshd[1]: Accepted ..." to the file.
+func TestLiveLoginFromFileNeedsSession(t *testing.T) {
+	logs := withLoginStore(t)
+	oldLogged, oldChecks := sshLoggedIn, liveLoginChecks
+	t.Cleanup(func() { sshLoggedIn, liveLoginChecks = oldLogged, oldChecks })
+	liveLoginTrusted = func() bool { return false }
+	liveLoginChecks = []time.Duration{time.Millisecond, time.Millisecond}
+	seen := true
+	var mu sync.Mutex
+	sshLoggedIn = func() ([]string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return []string{"198.51.100.7"}, seen
+	}
+	wait := func(ip string, want bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, ok := sshLoginStore.LastLogin(ip); ok == want && want {
+				return
+			}
+			if _, running := liveLoginPending.Load(ip); !running && !want {
+				if _, ok := sshLoginStore.LastLogin(ip); !ok {
+					return
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("%s: want added=%v\n%s", ip, want, logs.String())
+	}
+	noteLoginLine("Nov  3 10:00:00 web1 sshd[1]: Accepted password for root from 203.0.113.9 port 1 ssh2")
+	wait("203.0.113.9", false)
+	noteEgressEvent(api.EventRequest{Type: "system_audit", Details: map[string]string{"operation": "ssh_login", "ip": "203.0.113.10", "user": "x"}})
+	wait("203.0.113.10", false)
+	if fwSSHLoginSeen("203.0.113.10") {
+		t.Error("a session event without a session was remembered")
+	}
+	noteLoginLine("Nov  3 10:00:00 web1 sshd[1]: Accepted password for root from 198.51.100.7 port 1 ssh2")
+	wait("198.51.100.7", true)
+	if !strings.Contains(logs.String(), "203.0.113.9: an SSH login line without an SSH session") {
+		t.Errorf("log: %s", logs.String())
+	}
+	// No SSH server process visible: believed (never lock out an admin).
+	mu.Lock()
+	seen = false
+	mu.Unlock()
+	noteLoginLine("Nov  3 10:00:00 web1 sshd[1]: Accepted password for root from 198.51.100.8 port 1 ssh2")
+	wait("198.51.100.8", true)
+	for i := 0; i < 200 && liveLoginWaiting.Load() > 0; i++ {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // the last save
 }

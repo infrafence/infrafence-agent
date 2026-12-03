@@ -1,7 +1,7 @@
 package watcher
 
 import (
-	"io"
+	"context"
 	"log"
 	"maps"
 	"net"
@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/infrafence/infrafence-agent/internal/authlog"
+	"github.com/infrafence/infrafence-agent/internal/logtail"
 )
 
 // MailPattern pairs a compiled regex with the event type it represents.
@@ -68,7 +69,7 @@ var (
 var mailPatterns = []MailPattern{
 	// ── Postfix SASL ──────────────────────────────────────────────────
 	{Re: regexp.MustCompile(`\S+\[(?P<ip>[\d.]+)\]: SASL (?P<method>[A-Z0-9-]+) authentication failed(?:.*sasl_username=(?P<user>[^\s,]+))?`), Reason: "mail_brute_force", MTA: "postfix"},
-	{Re: regexp.MustCompile(`NOQUEUE: reject:.*from \S+\[(?P<ip>[\d.]+)\].*(?:Relay access denied|Client host rejected)(?:.* to=<(?P<rcpt>[^>]*)>)?`), Reason: "mail_relay_scan", MTA: "postfix"},
+	{Re: regexp.MustCompile(`NOQUEUE: reject: [A-Z]+ from \S+\[(?P<ip>[\d.]+)\](?::\d+)?: .*(?:Relay access denied|Client host rejected)(?:.* to=<(?P<rcpt>[^>]*)>)?`), Reason: "mail_relay_scan", MTA: "postfix"},
 	{Re: regexp.MustCompile(`too many errors after AUTH from \S+\[(?P<ip>[\d.]+)\]`), Reason: "mail_brute_force", MTA: "postfix"},
 	{Re: regexp.MustCompile(`warning: (?P<ip>[\d.]+): hostname \S+ does not resolve`), Reason: "mail_suspicious", MTA: "postfix"},
 	{Re: regexp.MustCompile(`improper command pipelining after \S+ from \S+\[(?P<ip>[\d.]+)\]`), Reason: "mail_suspicious", MTA: "postfix"},
@@ -465,75 +466,13 @@ func (w *MailWatcher) cleanupLoop() {
 	}
 }
 
+// tail follows a mail log within logtail's bounds: a regular file only,
+// at most maxMailRead bytes a poll, a line over maxMailLine dropped up to
+// its end.
 func (w *MailWatcher) tail(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := fi.Size()
-
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	var partial string
-
-	for range ticker.C {
-		fi, err = os.Stat(path)
-		if err != nil {
-			return err
-		}
-
-		size := fi.Size()
-		if size <= offset {
-			if size < offset {
-				offset = 0 // file rotated
-			}
-			continue
-		}
-
-		readF, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-
-		readF.Seek(offset, io.SeekStart)
-		// At most 1 MiB per tick: a large backlog (a log replaced by a
-		// bigger one) is read over several ticks, not into memory at once.
-		buf := make([]byte, min(size-offset, maxMailRead))
-		n, err := io.ReadFull(readF, buf)
-		readF.Close()
-
-		if n > 0 {
-			partial += string(buf[:n])
-			offset += int64(n)
-
-			for {
-				idx := strings.IndexByte(partial, '\n')
-				if idx < 0 {
-					break
-				}
-				if idx <= maxMailLine {
-					w.processLine(partial[:idx])
-				}
-				partial = partial[idx+1:]
-			}
-			if len(partial) > maxMailLine {
-				partial = "" // no mail log line is this long: dropped
-			}
-		}
-
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return err
-		}
-	}
-
-	return nil
+	t := logtail.New(path)
+	t.MaxRead, t.MaxLine = maxMailRead, maxMailLine
+	return t.Follow(context.Background(), 0, w.processLine)
 }
 
 func (w *MailWatcher) processLine(line string) {

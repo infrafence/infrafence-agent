@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
+	"github.com/infrafence/infrafence-agent/internal/loginhistory"
 	"github.com/infrafence/infrafence-agent/internal/netstate"
 	"github.com/infrafence/infrafence-agent/internal/verify"
 )
@@ -44,6 +45,10 @@ func withFakeFirewall(t *testing.T) *fakeFirewall {
 	saved := []any{fwSSHPorts, fwWebPorts, fwPublicInbound, fwSockets, fwEgressRefusal, fwResolvers, fwApply, fwSnapshot, fwCheck, fwInForce, fwReport,
 		fwFlagged, fwSSHLoginSeen, fwDashboardIPs, fwPorts6, fwListens6, fwDropConntrack, fwReportRefusal, fwStatePath, fwSSHSessions}
 	fwStatePath = filepath.Join(t.TempDir(), "firewall-state.json")
+	oldTrusted, oldStore := liveLoginTrusted, sshLoginStore
+	liveLoginTrusted = func() bool { return true } // a journal: session events believed as they come
+	sshLoginStore = loginhistory.NewStore(filepath.Join(t.TempDir(), "ssh-logins.json"))
+	t.Cleanup(func() { liveLoginTrusted, sshLoginStore = oldTrusted, oldStore })
 	fwFlagged = func(ip string) bool { return f.flagged[ip] }
 	fwSSHLoginSeen = func(ip string) bool { return f.logins[ip] }
 	fwDashboardIPs = func() map[string]bool { return map[string]bool{"203.0.113.80": true} }

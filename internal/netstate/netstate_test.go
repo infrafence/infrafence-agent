@@ -1,10 +1,12 @@
 package netstate
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,10 +37,17 @@ func fakeProc(t *testing.T) {
 	}
 	_ = os.WriteFile(filepath.Join(dir, "net/tcp"), []byte(procTCP), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "net/tcp6"), []byte(procTCP6), 0o644)
-	old, oldCT := procRoot, conntrackTable
+	old, oldCT, oldCreds := procRoot, conntrackTable, procCreds
 	procRoot = dir
 	conntrackTable = func() string { return "" }
-	t.Cleanup(func() { procRoot, conntrackTable = old, oldCT })
+	// Processes run as root unless the test writes a status file.
+	procCreds = func(d string) (int, int, bool) {
+		if _, err := os.Stat(d + "/status"); err != nil {
+			return 0, 1, true
+		}
+		return oldCreds(d)
+	}
+	t.Cleanup(func() { procRoot, conntrackTable, procCreds = old, oldCT, oldCreds })
 }
 
 func TestParseAddr(t *testing.T) {
@@ -87,7 +96,7 @@ func TestIsPublic(t *testing.T) {
 func TestSSHPorts(t *testing.T) {
 	oldT, oldL, oldS, oldP := sshdT, listeners, sshSocketListen, sshSessionPorts
 	sshSocketListen = func() string { return "" }
-	sshSessionPorts = func() []int { return nil }
+	sshSessionPorts = func(map[int]bool) []int { return nil }
 	t.Cleanup(func() {
 		sshdT, listeners, sshSocketListen, sshSessionPorts = oldT, oldL, oldS, oldP
 		sshMu.Lock()
@@ -136,7 +145,7 @@ func TestSSHPortsFromSocketUnitsAndSessions(t *testing.T) {
 	listeners = func() []monitor.ListeningService { return nil }
 	// Socket activation: systemd listens on 2222, sshd -T still says 22.
 	sshSocketListen = func() string { return "Listen=[::]:2222 (Stream)\n\nListen=\n" }
-	sshSessionPorts = func() []int { return []int{2022} }
+	sshSessionPorts = func(map[int]bool) []int { return []int{2022} }
 	sshMu.Lock()
 	sshPorts = nil
 	sshMu.Unlock()
@@ -152,54 +161,66 @@ func TestParseSocketListen(t *testing.T) {
 	}
 }
 
-// An sshd process holding the established socket of inode 2 (local port
-// 6379 in procTCP), and a shell whose SSH_CONNECTION names server port 2022.
+// mkProc makes /proc/<pid> with its comm, environ and executable, and
+// the sockets it holds.
+func mkProc(t *testing.T, exes map[string]string, pid, comm, exe, environ string, inodes ...int) {
+	t.Helper()
+	dir := filepath.Join(procRoot, pid)
+	_ = os.MkdirAll(filepath.Join(dir, "fd"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "comm"), []byte(comm+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "environ"), []byte(environ), 0o644)
+	exes[pid] = exe
+	for i, ino := range inodes {
+		if err := os.Symlink(fmt.Sprintf("socket:[%d]", ino), filepath.Join(dir, "fd", strconv.Itoa(3+i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func fakeExes(t *testing.T) map[string]string {
+	exes := map[string]string{}
+	old := readExe
+	readExe = func(dir string) string { return exes[filepath.Base(dir)] }
+	t.Cleanup(func() { readExe = old })
+	return exes
+}
+
+// An OpenSSH process holding the established socket of inode 2 (local port
+// 6379 in procTCP); a process named sshd that is not OpenSSH's binary
+// holding inode 5 (8443); a shell whose SSH_CONNECTION names server port
+// 2022, one sshd is declared to listen on, and one naming 6380, which it
+// is not: any process can set the variable.
 func TestSessionPorts(t *testing.T) {
 	fakeProc(t)
-	root := procRoot
-	mk := func(pid, comm, environ string) string {
-		dir := filepath.Join(root, pid)
-		_ = os.MkdirAll(filepath.Join(dir, "fd"), 0o755)
-		_ = os.WriteFile(filepath.Join(dir, "comm"), []byte(comm+"\n"), 0o644)
-		_ = os.WriteFile(filepath.Join(dir, "environ"), []byte(environ), 0o644)
-		return dir
-	}
-	d := mk("100", "sshd-session", "")
-	if err := os.Symlink("socket:[2]", filepath.Join(d, "fd", "3")); err != nil {
-		t.Fatal(err)
-	}
-	mk("200", "bash", "HOME=/root\x00SSH_CONNECTION=198.51.100.7 51000 192.0.2.1 2022\x00TERM=xterm\x00")
-	mk("300", "nginx", "PATH=/usr/bin\x00")
-	if got := sessionPorts(root, Sockets()); !reflect.DeepEqual(got, []int{2022, 6379}) {
+	exes := fakeExes(t)
+	mkProc(t, exes, "100", "sshd-session", "/usr/sbin/sshd-session", "", 2)
+	mkProc(t, exes, "101", "sshd", "/tmp/sshd", "", 5)
+	mkProc(t, exes, "200", "bash", "/usr/bin/bash", "HOME=/root\x00SSH_CONNECTION=198.51.100.7 51000 192.0.2.1 2022\x00TERM=xterm\x00")
+	mkProc(t, exes, "201", "sleep", "/usr/bin/sleep", "SSH_CONNECTION=198.51.100.1 1 192.0.2.1 6380\x00")
+	mkProc(t, exes, "300", "nginx", "/usr/sbin/nginx", "PATH=/usr/bin\x00")
+	if got := sessionPorts(procRoot, Sockets(), map[int]bool{22: true, 2022: true}); !reflect.DeepEqual(got, []int{2022, 6379}) {
 		t.Fatalf("got %v", got)
 	}
 }
 
-// Logged-in sessions: SSH_CONNECTION of a shell, whose client still has an
-// established connection to that port. A pre-authentication connection
-// (no process with SSH_CONNECTION) and a stale environment are left out.
+// Logged-in sessions: SSH_CONNECTION of a process names a connection an
+// OpenSSH process holds. A forged variable (another client, or a
+// connection held by something else) names none.
 func TestSessionAddrs(t *testing.T) {
-	root := t.TempDir()
-	mk := func(pid, environ string) {
-		dir := filepath.Join(root, pid)
-		_ = os.MkdirAll(dir, 0o755)
-		_ = os.WriteFile(filepath.Join(dir, "environ"), []byte(environ), 0o644)
-	}
-	mk("200", "HOME=/root\x00SSH_CONNECTION=203.0.113.7 51000 192.0.2.1 22\x00")
-	mk("201", "SSH_CONNECTION=203.0.113.8 51001 192.0.2.1 22\x00")   // session ended
-	mk("202", "SSH_CONNECTION=10.0.0.5 51002 192.0.2.1 22\x00")      // private
-	mk("203", "SSH_CONNECTION=203.0.113.9 51003 192.0.2.1 2222\x00") // other port
-	mk("300", "PATH=/usr/bin\x00")
-	inbound := func(port int) []string {
-		switch port {
-		case 22:
-			return []string{"203.0.113.7", "198.51.100.66", "10.0.0.5"} // 198.51.100.66: pre-auth
-		case 2222:
-			return []string{"203.0.113.9"}
-		}
-		return nil
-	}
-	if got := sessionAddrs(root, inbound); !reflect.DeepEqual(got, []string{"203.0.113.7", "203.0.113.9"}) {
+	fakeProc(t)
+	exes := fakeExes(t)
+	mkProc(t, exes, "100", "sshd-session", "/usr/sbin/sshd-session", "", 2)
+	mkProc(t, exes, "101", "sshd", "/home/u/sshd", "", 5)
+	mkProc(t, exes, "200", "bash", "/usr/bin/bash", "HOME=/root\x00SSH_CONNECTION=198.51.100.7 54321 10.0.0.1 6379\x00")
+	mkProc(t, exes, "201", "sleep", "/usr/bin/sleep", "SSH_CONNECTION=203.0.113.9 1 10.0.0.1 6379\x00")
+	mkProc(t, exes, "202", "sleep", "/usr/bin/sleep", "SSH_CONNECTION=198.51.100.9 50000 10.0.0.1 8443\x00")
+	// The system's sshd binary run by a user (uid 1000, parent a shell):
+	// not the server's, even holding a connection.
+	mkProc(t, exes, "400", "sshd", "/usr/sbin/sshd", "", 5)
+	_ = os.WriteFile(filepath.Join(procRoot, "400", "status"), []byte("Name:\tsshd\nPPid:\t300\nUid:\t1000\t1000\t1000\t1000\n"), 0o644)
+	mkProc(t, exes, "203", "sleep", "/usr/bin/sleep", "SSH_CONNECTION=198.51.100.9 50000 10.0.0.1 8443\x00")
+	mkProc(t, exes, "300", "nginx", "/usr/sbin/nginx", "PATH=/usr/bin\x00")
+	if got := sessionAddrs(procRoot, Sockets()); !reflect.DeepEqual(got, []string{"198.51.100.7"}) {
 		t.Fatalf("got %v", got)
 	}
 }
@@ -284,6 +305,7 @@ func TestSSHDBinary(t *testing.T) {
 		"/usr/sbin/sshd":                    true,
 		"/usr/lib/openssh/sshd-session":     true,
 		"/usr/libexec/openssh/sshd-session": true,
+		"/usr/lib/ssh/sshd-session":         true,
 		"/usr/sbin/sshd (deleted)":          true,
 		"/tmp/sshd":                         false,
 		"/usr/sbin/x/sshd":                  false,

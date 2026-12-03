@@ -24,6 +24,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -31,8 +32,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -222,6 +225,9 @@ type Result struct {
 	Files     int
 	Bytes     int64
 	Truncated bool // a bound cut the reading short
+	// Unconfirmed: logins of the log files left out, their address having
+	// no login in the journal or the login records (confirmAuthLogins).
+	Unconfirmed int
 }
 
 type scanner struct {
@@ -265,7 +271,42 @@ func Scan(ctx context.Context, now time.Time, o Options) Result {
 	if wtmp == 0 && o.Last != nil && ctx.Err() == nil {
 		s.scanLast(o.Last(ctx))
 	}
+	s.confirmAuthLogins()
 	return s.res
+}
+
+// confirmAuthLogins keeps the logins read from the authentication log files
+// only for an address the journal or the login records also have a login
+// from. Any local account can write a line that reads as sshd's to those
+// files (logger -t sshd, syslog() from a PHP script), and a login keeps its
+// address from being banned for 30 days; the journal (messages of sshd
+// running as root, see journalArgs) and the login records (written by sshd
+// as root, with the client's address) can't be written that way.
+func (s *scanner) confirmAuthLogins() {
+	confirmed := map[string]bool{}
+	for _, l := range s.res.Logins {
+		if l.Source != "auth_log" {
+			confirmed[l.IP] = true
+		}
+	}
+	kept := s.res.Logins[:0]
+	for _, l := range s.res.Logins {
+		if l.Source == "auth_log" && !confirmed[l.IP] {
+			s.res.Unconfirmed++
+			continue
+		}
+		kept = append(kept, l)
+	}
+	s.res.Logins = kept
+	if s.res.Unconfirmed > 0 {
+		sources := s.res.Sources[:0]
+		for _, src := range s.res.Sources {
+			if src != "auth_log" || slices.ContainsFunc(kept, func(l Login) bool { return l.Source == "auth_log" }) {
+				sources = append(sources, src)
+			}
+		}
+		s.res.Sources = sources
+	}
 }
 
 // files expands the patterns: regular files only, newest first, modified in
@@ -319,17 +360,34 @@ func (s *scanner) scanAuthFiles(ctx context.Context, globs []string) {
 	}
 }
 
+// openRegular opens path for reading if, as opened, it is a regular file:
+// never through a symlink nor waiting on a FIFO swapped in after files()
+// listed it.
+func openRegular(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		if err == nil {
+			err = fmt.Errorf("%s is not a regular file", path)
+		}
+		return nil, nil, err
+	}
+	if rc, err := f.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) { _ = syscall.SetNonblock(int(fd), false) })
+	}
+	return f, fi, nil
+}
+
 // openLimited opens a log file for reading: the newest max bytes of a plain
 // file (from the first full line), the first max decompressed bytes of a
 // gzipped one.
 func (s *scanner) openLimited(path string, max int64) (io.Reader, func(), time.Time, error) {
-	f, err := os.Open(path)
+	f, fi, err := openRegular(path)
 	if err != nil {
-		return nil, nil, time.Time{}, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
 		return nil, nil, time.Time{}, err
 	}
 	s.res.Files++
@@ -425,10 +483,14 @@ func (s *scanner) scanLines(r io.Reader, ref time.Time, source string) {
 }
 
 // journalArgs: the SSH service units' messages of the last 30 days, with
-// the year in every timestamp. _SYSTEMD_UNIT is set by journald itself, so
-// a message another program logs under the name "sshd" does not count.
+// the year in every timestamp, logged by sshd itself running as root.
+// _SYSTEMD_UNIT, _COMM and _UID are set by journald itself, so a message
+// another program logs under the name "sshd" does not count, nor one from
+// a user's process left in the service's cgroup (a host without
+// pam_systemd).
 var journalArgs = []string{"--since=-30d", "--output=short-iso", "--no-pager", "--quiet",
-	"-u", "ssh.service", "-u", "sshd.service", "-u", "ssh@*.service", "-u", "sshd@*.service"}
+	"-u", "ssh.service", "-u", "sshd.service", "-u", "ssh@*.service", "-u", "sshd@*.service",
+	"_UID=0", "_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"}
 
 func journal(ctx context.Context) (io.ReadCloser, func(), error) {
 	if _, err := exec.LookPath("journalctl"); err != nil {
@@ -496,15 +558,11 @@ func (s *scanner) scanWtmp(ctx context.Context, globs []string) int {
 }
 
 func (s *scanner) scanWtmpFile(path string) error {
-	f, err := os.Open(path)
+	f, fi, err := openRegular(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
 	s.res.Files++
 	var r io.Reader = f
 	if strings.HasSuffix(path, ".gz") {
@@ -546,7 +604,10 @@ func parseUtmp(rec []byte) (Login, bool) {
 	var ip string
 	switch {
 	case allZero(addr):
-		ip = normIP(cstr(rec[utOffHost : utOffHost+utHostLen]))
+		// sshd always writes the client's address; a record with a host
+		// name only is another program's (libutempter lets any user add
+		// one for their own terminal, host name included).
+		return Login{}, false
 	case allZero(addr[4:]):
 		ip = normIP(net.IP(addr[:4]).String())
 	default:
