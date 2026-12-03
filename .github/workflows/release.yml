@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version: "1.27"
           cache-dependency-path: go.sum
@@ -336,7 +336,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27"
           cache-dependency-path: go.sum
@@ -398,7 +398,7 @@ jobs:
           for f in packaging/opnsense/build-pkgs.sh packaging/opnsense/make-repo.sh packaging/opnsense/infrafence-repo.pub; do
             [ -s "$f" ] || { echo "::error::$f is not on this commit (OPNsense packaging, deploy/pkg-keygen.sh)"; exit 1; }
           done
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27"
           cache-dependency-path: go.sum
@@ -421,7 +421,7 @@ jobs:
           openssl rsa -in .repo-key/key.pem -pubout 2>/dev/null | cmp -s - packaging/opnsense/infrafence-repo.pub \
             || { echo "::error::OPNSENSE_REPO_KEY does not match packaging/opnsense/infrafence-repo.pub"; exit 1; }
       - name: Packages and signed repository (FreeBSD VM)
-        uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: "14.3"
           usesh: true
