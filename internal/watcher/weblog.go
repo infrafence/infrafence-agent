@@ -2378,6 +2378,17 @@ var scannerAgents = []string{
 	"jorgee", "zmeu", "webdav", "python-requests/",
 }
 
+// ajaxProbe reports whether a POST to admin-ajax.php looks like a script trying
+// actions: WordPress answers 400 to an unknown action and 403 to a wrong nonce,
+// and a browser sends the page it is on as the Referer.
+func ajaxProbe(status int, referer string) bool {
+	switch status {
+	case 400, 401, 403:
+		return referer == "" || referer == "-"
+	}
+	return false
+}
+
 // Threshold-based rules
 type thresholdRule struct {
 	key       string // map key prefix
@@ -2837,9 +2848,11 @@ func (w *WebWatcher) processLine(logPath, line string) {
 		return
 	}
 
-	// ── Threshold → score: WP admin-ajax abuse (unauthenticated POST flood) ──
+	// ── Threshold → score: WP admin-ajax probing ──
+	// Checkout pages, the editor and the site's own background jobs post here
+	// many times a minute: only refused requests that no page sent count.
 	if entry.method == "POST" && strings.Contains(uriLower, "wp-admin/admin-ajax.php") {
-		if w.isTypeEnabled("wp_bruteforce") {
+		if ajaxProbe(entry.status, entry.referer) && w.isTypeEnabled("wp_bruteforce") {
 			ruleKey := ruleWPAjax.key
 			if keyDomain != "" {
 				ruleKey = ruleWPAjax.key + ":" + keyDomain
