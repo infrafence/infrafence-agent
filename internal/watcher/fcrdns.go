@@ -271,11 +271,16 @@ func (w *WebWatcher) botVerdict(ip, slug string) (fcrdnsVerdict, string) {
 	}
 
 	verified, hostname, decided := verifyFcrdns(ip, suffixes)
+	if hostname == "" && len(knownBotNetworks[slug]) > 0 {
+		// No name proves nothing for a company that does not name all its
+		// addresses: it may be a network added after this list.
+		decided = false
+	}
 	w.fcrdns.storeResult(fcrdnsKey(ip, slug), verified, hostname, !decided)
 
 	switch {
 	case !decided:
-		log.Printf("[fcrdns] %s claims %s: DNS lookup failed, not verified either way", ip, slug)
+		log.Printf("[fcrdns] %s claims %s: no answer from DNS, not verified either way", ip, slug)
 		return fcrdnsUndecided, hostname
 	case verified:
 		log.Printf("[fcrdns] %s verified as %s (%s)", ip, hostname, slug)
@@ -297,6 +302,9 @@ func fcrdnsKey(ip, slug string) string { return ip + " " + slug }
 func (w *WebWatcher) cachedBotVerdict(ip, slug string) (fcrdnsVerdict, string, bool) {
 	if _, known := knownBotDomains[slug]; !known {
 		return fcrdnsNotVerifiable, "", true
+	}
+	if inBotNetwork(ip, slug) {
+		return fcrdnsVerified, "", true
 	}
 	r, ok := w.fcrdns.lookup(fcrdnsKey(ip, slug))
 	if !ok {
