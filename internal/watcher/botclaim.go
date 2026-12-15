@@ -1,13 +1,18 @@
 package watcher
 
 import (
+	_ "embed"
 	"net/netip"
 	"regexp"
+	"strings"
 )
 
 // What reverse DNS alone gets wrong about a crawler: a company that
 // publishes no names for part of its networks, and other programs whose
 // User-Agent includes the crawler's name.
+
+//go:embed duckduckbot.txt
+var duckduckbotList string
 
 // knownBotNetworks are the networks of crawlers whose company publishes no
 // reverse DNS for some of them: an address in one is the real crawler.
@@ -24,6 +29,22 @@ var knownBotNetworks = map[string][]netip.Prefix{
 		"185.60.216.0/22", "185.89.216.0/22", "204.15.20.0/22",
 		"2620:0:1c00::/40", "2a03:2880::/32",
 	),
+	// DuckDuckGo publishes its crawler's addresses; most have no PTR.
+	"duckduckbot": addresses(duckduckbotList),
+}
+
+// addresses reads one address per line; # starts a comment line.
+func addresses(list string) []netip.Prefix {
+	var out []netip.Prefix
+	for line := range strings.Lines(list) {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		a := netip.MustParseAddr(line)
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out
 }
 
 func prefixes(s ...string) []netip.Prefix {
