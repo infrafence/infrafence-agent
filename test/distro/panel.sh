@@ -98,7 +98,7 @@ for c in bans allowlist findings events coexistence sites map score; do
 done
 out=$(pcmd allow 192.0.2.78 --actor root); rc=$?
 { [ $rc = 1 ] && grep -q '"error":"plan_required"' <<<"$out"; } || pf starter_allow "rc=$rc $out"
-curl -s "$API/state" | grep -q '"ip":"192.0.2.78"' && pf starter_allow_event "reported"
+grep -q '"ip":"192.0.2.78"' <<<"$(curl -s "$API/state")" && pf starter_allow_event "reported"
 set_plan "" || pf plan_sync "no sync"
 grep -q '"entitlement":"unknown"' <<<"$(pcmd status)" || pf unknown_status "$(pcmd status)"
 grep -q '"error":"unknown"' <<<"$(pcmd bans)" || pf unknown_bans "$(pcmd bans)"
@@ -136,7 +136,7 @@ out=$(pcmd unban 203.0.113.2 --actor root); rc=$?
 { [ $rc = 0 ] && grep -q '"reported":true' <<<"$out"; } || pf unban "rc=$rc $out"
 sleep 2
 banned 203.0.113.2 && pf unban_fw "still in the firewall"
-curl -s "$API/state" | grep -o '"type":"panel_unban"[^}]*}' | grep -q '"actor":"root"' || pf unban_event "no panel_unban event with the actor"
+grep -q '"actor":"root"' <<<"$(curl -s "$API/state" | grep -o '"type":"panel_unban"[^}]*}')" || pf unban_event "no panel_unban event with the actor"
 wait_sync "{$CONFIG, $BANS, \"whitelists\": []}" || pf sync "no sync after unban"
 banned 203.0.113.2 && pf reapplied "lifted ban reapplied by the sync"
 grep -q '"ip":"203.0.113.2"' <<<"$(pcmd bans)" && pf bans_lifted "lifted ban still listed"
@@ -149,7 +149,7 @@ grep -q '"ok":true' <<<"$out" || pf allow "$out"
 # One entry, whatever the key order.
 entry=$(pcmd allowlist | grep -o '{[^{}]*"address":"192.0.2.77"[^{}]*}')
 { grep -q '"source":"panel"' <<<"$entry" && grep -q '"note":"office VPN"' <<<"$entry" && grep -q '"actor":"root"' <<<"$entry"; } || pf allowlist "$(pcmd allowlist)"
-curl -s "$API/state" | grep -o '"type":"panel_allow"[^}]*}' | grep -q '"ip":"192.0.2.77"' || pf allow_event
+grep -q '"ip":"192.0.2.77"' <<<"$(curl -s "$API/state" | grep -o '"type":"panel_allow"[^}]*}')" || pf allow_event
 grep -q '"ok":true' <<<"$(pcmd disallow 192.0.2.77 --actor root)" || pf disallow
 grep -q '"error":"not_in_allowlist"' <<<"$(pcmd disallow 192.0.2.77 --actor root)" || pf disallow_twice
 
@@ -185,7 +185,7 @@ for _ in $(seq 1 30); do [ -n "$(dbx)" ] && break; sleep 1; done
 e=$(dbx)
 { grep -q '"subject":"port:tcp/6379"' <<<"$e" && grep -q '"state":"open"' <<<"$e" &&
   grep -q '"resolved_how":null' <<<"$e"; } || pf db_exposed_open "${e:-no db_exposed event}"
-curl -s "$API/state" | grep -o '"type":"db_exposed"[^}]*}' | grep -q '"subject":"port:tcp/6379"' || pf db_exposed_subject "not sent to the dashboard"
+grep -q '"subject":"port:tcp/6379"' <<<"$(curl -s "$API/state" | grep -o '"type":"db_exposed"[^}]*}')" || pf db_exposed_subject "not sent to the dashboard"
 # Marked as resolved in the dashboard (top-level "resolutions" of the sync), then reopened.
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 wait_sync "{\"resolutions\": [{\"subject\": \"port:tcp/6379\", \"resolved_at\": \"$now\", \"how\": \"marked_resolved\", \"by\": \"user\"}]}" || pf sync "no sync with resolutions"
@@ -220,7 +220,7 @@ if ! { command -v ip6tables >/dev/null && ip6tables -S INPUT >/dev/null 2>&1; };
   for _ in $(seq 1 30); do [ -n "$(dbx 27017)" ] && break; sleep 1; done
   grep -q '"state":"open"' <<<"$(dbx 27017)" || pf v6_db_exposed "$(dbx 27017) (no open db_exposed for 27017)"
   wait_sync '{"firewall_actions": [{"id": 152, "kind": "close_port", "port": 27017, "proto": "tcp"}]}' || pf sync "no sync for close_port 27017"
-  for _ in $(seq 1 60); do curl -s "$API/state" | grep -q '"action_id":"152"' && break; sleep 1; done
+  for _ in $(seq 1 60); do grep -q '"action_id":"152"' <<<"$(curl -s "$API/state")" && break; sleep 1; done
   ev=$(curl -s "$API/state" | grep -o '"type":"firewall_action_[a-z_]*"[^}]*"action_id":"152"[^}]*')
   grep -q 'IPv4 only: still reachable over IPv6' <<<"$ev" || pf v6_close_message "$ev"
   e=$(dbx 27017)

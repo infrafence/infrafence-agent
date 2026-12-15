@@ -16,7 +16,7 @@ tlog() { log "trust: $*"; }
 # twait TYPE KEY VALUE SECONDS: an event of TYPE whose details.KEY = VALUE.
 twait() {
   for _ in $(seq 1 "$4"); do
-    curl -s "$tapi/state" | grep -o "{\"type\":\"$1\"[^}]*" | grep -qF "\"$2\":\"$3\"" && return 0
+    grep -qF "\"$2\":\"$3\"" <<<"$(curl -s "$tapi/state" | grep -o "{\"type\":\"$1\"[^}]*")" && return 0
     sleep 1
   done
   return 1
@@ -45,7 +45,7 @@ server {
 }
 EOF
   systemctl restart nginx >/dev/null 2>&1 || systemctl enable --now nginx >/dev/null 2>&1
-  curl -s -H 'Host: trust.example.test' http://127.0.0.1/ | grep -qx ok || tlog "nginx does not serve the test site"
+  grep -qx ok <<<"$(curl -s -H 'Host: trust.example.test' http://127.0.0.1/)" || tlog "nginx does not serve the test site"
 
   curl -s -X POST "$tapi/set-sync" -d "{\"trust_tokens\":[{\"domain\":\"trust.example.test\",\"token\":\"$ttoken\"},{\"domain\":\"x.wild.example.test\",\"token\":\"$ttoken\"}]}" >/dev/null
   placed=no served=no owner=none wild=no removed=no

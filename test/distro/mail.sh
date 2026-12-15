@@ -34,7 +34,7 @@ systemctl restart infrafence-agent
 watching=no
 # 60 s: on a loaded CI runner the agent took more than 30 s to get there.
 for _ in $(seq 1 60); do
-  journalctl -u infrafence-agent --no-pager --since "$since" | grep -q "\[mailwatcher\] watching /var/log/exim4/mainlog" && { watching=yes; break; }
+  grep -q "\[mailwatcher\] watching /var/log/exim4/mainlog" <<<"$(journalctl -u infrafence-agent --no-pager --since "$since")" && { watching=yes; break; }
   sleep 1
 done
 journalctl -u infrafence-agent --no-pager --since "$since" | grep -E '\[mailwatcher\]|\[dbwatcher\]' | tail -6 | sed 's/^/[mail] agent: /'
@@ -99,7 +99,7 @@ if command -v journalctl >/dev/null && [ -d /run/systemd/journal ]; then
   systemctl restart infrafence-agent
   jwatching=no
   for _ in $(seq 1 60); do
-    journalctl -u infrafence-agent --no-pager --since "$since" | grep -q "\[mailwatcher\] watching the systemd journal (mail)" && { jwatching=yes; break; }
+    grep -q "\[mailwatcher\] watching the systemd journal (mail)" <<<"$(journalctl -u infrafence-agent --no-pager --since "$since")" && { jwatching=yes; break; }
     sleep 1
   done
   journalctl -u infrafence-agent --no-pager --since "$since" | grep '\[mailwatcher\]' | tail -4 | sed 's/^/[mail_journal] agent: /'

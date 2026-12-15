@@ -24,7 +24,7 @@ if curl -s -o /dev/null http://127.0.0.1/; then
   since=$(date '+%Y-%m-%d %H:%M:%S')
   systemctl restart infrafence-agent
   for _ in $(seq 1 30); do
-    journalctl -u infrafence-agent --no-pager --since "$since" | grep -qE '\[webwatcher\] watching .*access' && break
+    grep -qE '\[webwatcher\] watching .*access' <<<"$(journalctl -u infrafence-agent --no-pager --since "$since")" && break
     sleep 1
   done
   sleep 2
@@ -47,11 +47,11 @@ if curl -s -o /dev/null http://127.0.0.1/; then
   banned=no
   { ipset list infrafence-bans 2>/dev/null | grep -q "^$flooder" || iptables -S INFRAFENCE 2>/dev/null | grep -q "$flooder"; } && banned=yes
   reported=no
-  curl -s "$api/state" | grep -o '"bans":\[[^]]*' | grep -q "\"ip_address\":\"$flooder\"[^}]*\"expires_at\":\"" && reported=yes
+  grep -q "\"ip_address\":\"$flooder\"[^}]*\"expires_at\":\"" <<<"$(curl -s "$api/state" | grep -o '"bans":\[[^]]*')" && reported=yes
   log "http flood: event=${ev:+yes} banned=$banned reported_with_expiry=$reported"
   if [ -n "$ev" ] && [ "$banned" = yes ] && [ "$reported" = yes ] &&
      grep -qF '"ban_seconds":"1800"' <<<"$ev" &&
-     curl -s "$api/state" | grep -qF '"top_paths":"{\"/flood.html\":'; then
+     grep -qF '"top_paths":"{\"/flood.html\":' <<<"$(curl -s "$api/state")"; then
     R_HTTPFLOOD=ok
   else
     echo "$ev"

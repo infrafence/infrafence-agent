@@ -39,11 +39,11 @@ grep -q 'preview' <<<"$hb" && { reported=no; clog "HostRegexp domain reported"; 
 curl -s -X POST "$capi/set-sync" -d '{"trust_tokens":[{"domain":"shop.coolify-e2e.example.com","token":"ifv_0123456789abcdef0123456789abcdef"}]}' >/dev/null
 dnsonly=no
 for _ in $(seq 1 120); do
-  curl -s "$capi/state" | grep -o '{"type":"trust_token_failed"[^}]*' | grep -F '"domain":"shop.coolify-e2e.example.com"' | grep -qF '"reason":"dns_only"' && { dnsonly=yes; break; }
+  grep -qF '"reason":"dns_only"' <<<"$(curl -s "$capi/state" | grep -o '{"type":"trust_token_failed"[^}]*' | grep -F '"domain":"shop.coolify-e2e.example.com"')" && { dnsonly=yes; break; }
   sleep 1
 done
 nofile=yes
-find / -xdev -name infrafence-verification.txt 2>/dev/null | grep -q . && { nofile=no; clog "a verification file was written"; }
+grep -q . <<<"$(find / -xdev -name infrafence-verification.txt 2>/dev/null)" && { nofile=no; clog "a verification file was written"; }
 clog "reported=$reported dns_only=$dnsonly no_file=$nofile"
 if [ "$reported$dnsonly$nofile" = yesyesyes ]; then
   R_COOLIFY=ok
