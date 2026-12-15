@@ -25,6 +25,7 @@ func TestAdminAjaxVisitorsNotCounted(t *testing.T) {
 		"checkout, old nonce": {ajax, "https://shop.example.com/checkout/", chromeUA, 403, false},
 		"unknown actions":     {ajax, "-", chromeUA, 400, true},
 		"wrong nonces":        {ajax, "-", chromeUA, 403, true},
+		"not logged in":       {ajax, "-", chromeUA, 401, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := &recorder{}
@@ -43,5 +44,20 @@ func TestAdminAjaxVisitorsNotCounted(t *testing.T) {
 				t.Errorf("banned: %v", bans)
 			}
 		})
+	}
+}
+
+// A log without the Referer cannot tell a visitor from a script.
+func TestAdminAjaxFormatWithoutReferer(t *testing.T) {
+	r := &recorder{}
+	src := LogPathInfo{Path: "/var/log/nginx/access.log", Server: "nginx"}
+	w := r.watcher(src)
+	const ip = "198.51.100.61"
+	for range 3 * ruleWPAjax.threshold {
+		w.processLine(src.Path, ip+` - - [15/Dec/2026:10:00:00 +0100] "POST /wp-admin/admin-ajax.php HTTP/1.1" 403 20`)
+	}
+	_, bans := r.settle()
+	if s, _ := w.scorer.GetScore(ip); s != 0 || len(bans) != 0 {
+		t.Errorf("score %d, bans %v", s, bans)
 	}
 }

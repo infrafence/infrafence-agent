@@ -2380,11 +2380,13 @@ var scannerAgents = []string{
 
 // ajaxProbe reports whether a POST to admin-ajax.php looks like a script trying
 // actions: WordPress answers 400 to an unknown action and 403 to a wrong nonce,
-// and a browser sends the page it is on as the Referer.
+// and a browser sends the page it is on as the Referer. Only "-" means the
+// request had none: the Referer is empty in the formats that do not log it
+// (HAProxy, common, Traefik by default), where a visitor looks the same.
 func ajaxProbe(status int, referer string) bool {
 	switch status {
 	case 400, 401, 403:
-		return referer == "" || referer == "-"
+		return referer == "-"
 	}
 	return false
 }
