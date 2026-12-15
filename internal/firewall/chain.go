@@ -263,10 +263,7 @@ func (s *fwState) ensureSets() (repaired []string) {
 	}
 	if !existing[banSetName] {
 		if err := createIpsetHashIP(banSetName); err == nil {
-			var ips []string
-			for ip := range s.bans {
-				ips = append(ips, ip)
-			}
+			ips, _ := s.v4Bans()
 			_ = ipsetBatchAdd(banSetName, ips)
 			repaired = append(repaired, "set:"+banSetName)
 		}
@@ -803,10 +800,7 @@ func Ensure() (res EnsureResult, err error) {
 		// restarted, the host did not) may lack some of them. Retried at
 		// the next Ensure until it works.
 		if fw.restored {
-			ips := make([]string, 0, len(fw.bans))
-			for ip := range fw.bans {
-				ips = append(ips, ip)
-			}
+			ips, _ := fw.v4Bans()
 			if err := ipsetBatchAdd(banSetName, ips); err != nil {
 				log.Printf("[firewall] restore bans: %v", err)
 			} else {
