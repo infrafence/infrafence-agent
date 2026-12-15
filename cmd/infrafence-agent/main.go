@@ -303,6 +303,7 @@ func runAgent() {
 	loadFirewallState()
 	egressDestinations.Store(monitor.NewDestinationLog(egressDestPath))
 	loadSSHLoginHistory()
+	loadCustomerLogins()
 	// Regular clients of the database/admin ports, before any close request
 	// is checked (dbclients.go).
 	startDBClients(currentAPIClient.Load, version)
@@ -404,6 +405,9 @@ func runAgent() {
 	// last 30 days is not banned (sshlogins.go).
 	w.SetLoginGuard(noteLoginLine, guardReason)
 	guessedLogin = w.GuessedLogin
+	// One with a recent customer login is not banned at the first suspicion
+	// (customerlogins.go).
+	w.SetSpare(customerSpare)
 	// The SSH logins of the last 30 days, before the first sync and the
 	// detectors start (on the first run; later runs read the saved list).
 	startSSHLoginHistory(apiClient)
@@ -532,6 +536,7 @@ func runAgent() {
 			_, sshLogin := sshLoginGuard(ip)
 			return sshLogin
 		})
+		webW.SetSpare(customerSpare)
 		// Periodically clean up expired IP scores (every 5 minutes)
 		go func() {
 			ticker := time.NewTicker(5 * time.Minute)
@@ -587,6 +592,7 @@ func runAgent() {
 				}
 				return ""
 			})
+			mailW.SetLoginHooks(customerLoginHooks())
 			log.Printf("[mailwatcher] mail service detected")
 		}
 	} else {
@@ -618,6 +624,7 @@ func runAgent() {
 			})
 			// Regular and declared clients are never banned (dbclients.go).
 			dbW.SetKnownClient(knownDBClient)
+			dbW.SetSpare(customerSpare)
 			log.Printf("[dbwatcher] database service detected")
 		}
 	} else {
@@ -647,6 +654,7 @@ func runAgent() {
 				}
 				return ""
 			})
+			ftpW.SetLoginHooks(customerLoginHooks())
 			log.Printf("[ftpwatcher] FTP service detected")
 		}
 	} else {
@@ -796,6 +804,7 @@ func runAgent() {
 	// Import existing iptables rules on first startup
 	go importExistingRules(apiClient)
 
+	startCustomerLogins(mailW != nil || ftpW != nil)
 	go w.Run()
 	if webW != nil {
 		go webW.Run()
@@ -817,7 +826,7 @@ func runAgent() {
 	reverbHandlers := ws.Handlers{
 		OnBanCreated: func(p ws.BanCreatedPayload) {
 			log.Printf("[reverb] ban.created: %s", p.IPAddress)
-			if guarded(p.IPAddress, "applying the dashboard's ban of") {
+			if guarded(p.IPAddress, "applying the dashboard's ban of") || customerSpareBan(p.ID, p.IPAddress, "", p.Reason) {
 				return
 			}
 			var expires time.Time
@@ -2857,6 +2866,9 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 	}
 	if guarded(ip, "banning") {
 		return // an SSH login in the last 30 days (sshlogins.go)
+	}
+	if customerSpare(ip, reason) != nil {
+		return // a recent customer login (customerlogins.go)
 	}
 	if cdn := watcher.CDNProvider(ip); cdn != "" && source == "webwatcher" {
 		// A CDN edge relays many visitors' requests (internal/watcher):

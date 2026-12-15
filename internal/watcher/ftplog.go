@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -61,12 +62,14 @@ type FTPWatcher struct {
 	onBan   BanFunc
 	onEvent EventFunc
 	checkIP CheckIPFunc
+	logins  LoginHooks
 
 	mu          sync.Mutex
 	threshold   int
 	window      time.Duration
 	attempts    map[string][]time.Time
 	banned      map[string]bool
+	spared      map[string]bool // in banned, but not banned (logins.Spare)
 	whitelist   map[string]bool
 	wlNets      []*net.IPNet
 	monitorMode bool
@@ -123,9 +126,13 @@ func NewFTPWatcher(onBan BanFunc) *FTPWatcher {
 		onBan:     onBan,
 		attempts:  make(map[string][]time.Time),
 		banned:    make(map[string]bool),
+		spared:    make(map[string]bool),
 		whitelist: make(map[string]bool),
 	}
 }
+
+// SetLoginHooks sets the customer logins' hooks; call it before Run.
+func (w *FTPWatcher) SetLoginHooks(h LoginHooks) { w.logins = h }
 
 // SetCheckIP sets a callback for geoblocking checks.
 func (w *FTPWatcher) SetCheckIP(fn CheckIPFunc) {
@@ -225,6 +232,7 @@ func (w *FTPWatcher) cleanupLoop() {
 			if len(recent) == 0 {
 				delete(w.attempts, ip)
 				delete(w.banned, ip)
+				delete(w.spared, ip)
 			} else {
 				w.attempts[ip] = recent
 			}
@@ -233,6 +241,7 @@ func (w *FTPWatcher) cleanupLoop() {
 		if len(w.attempts) > maxEntries {
 			w.attempts = make(map[string][]time.Time)
 			w.banned = make(map[string]bool)
+			w.spared = make(map[string]bool)
 			log.Printf("[ftpwatcher] attempts map exceeded %d entries — reset", maxEntries)
 		}
 		w.mu.Unlock()
@@ -241,7 +250,24 @@ func (w *FTPWatcher) cleanupLoop() {
 
 // tail follows the FTP log within logtail's bounds.
 func (w *FTPWatcher) tail() error {
-	return logtail.Follow(context.Background(), w.logPath, 0, w.processLine)
+	own := w.logins.OnOwnLine != nil && ownLog(w.logPath)
+	return logtail.Follow(context.Background(), w.logPath, 0, func(line string) {
+		if own {
+			w.logins.OnOwnLine(line)
+		}
+		w.processLine(line)
+	})
+}
+
+// ftpUser finds the account of a line matchFTPLine matched ("[user] FAIL
+// LOGIN", "USER user", "for user [user]").
+var ftpUser = regexp.MustCompile(`\[([^\]\s]+)\] FAIL LOGIN|USER ([^\s:]+)|for user \[([^\]]+)\]`)
+
+func ftpLineUser(line string) string {
+	if m := ftpUser.FindStringSubmatch(line); m != nil {
+		return cleanMailField(m[1]+m[2]+m[3], maxMailUser)
+	}
+	return ""
 }
 
 // matchFTPLine returns the client address and reason of an FTP log line.
@@ -275,6 +301,9 @@ func (w *FTPWatcher) processLine(line string) {
 		return
 	}
 
+	if w.logins.OnFailure != nil {
+		w.logins.OnFailure(ip, ftpLineUser(line))
+	}
 	w.recordAttempt(ip, reason)
 }
 
@@ -285,6 +314,11 @@ func (w *FTPWatcher) recordAttempt(ip, reason string) {
 	defer w.mu.Unlock()
 
 	if w.banned[ip] {
+		if w.spared[ip] && !w.monitorMode && !w.isWhitelisted(ip) && w.logins.spare(ip, reason) == nil {
+			// Not protected any more.
+			delete(w.spared, ip)
+			go w.onBan(ip, reason, w.threshold)
+		}
 		return
 	}
 
@@ -309,13 +343,6 @@ func (w *FTPWatcher) recordAttempt(ip, reason string) {
 		}
 	}
 
-	// Report event for monitor mode or event tracking
-	if w.onEvent != nil {
-		severity := "critical"
-		go w.onEvent(ip, reason, severity, map[string]string{})
-	}
-
-	// Threshold check
 	var recent []time.Time
 	for _, t := range w.attempts[ip] {
 		if now.Sub(t) <= w.window {
@@ -325,12 +352,26 @@ func (w *FTPWatcher) recordAttempt(ip, reason string) {
 
 	recent = append(recent, now)
 	w.attempts[ip] = recent
+	var spared map[string]string
+	if len(recent) >= w.threshold && !w.monitorMode {
+		spared = w.logins.spare(ip, reason)
+	}
 
+	// Report event for monitor mode or event tracking
+	if w.onEvent != nil {
+		d := map[string]string{}
+		maps.Copy(d, spared)
+		go w.onEvent(ip, reason, "critical", d)
+	}
+
+	// Threshold check
 	if len(recent) >= w.threshold {
 		w.banned[ip] = true
 		count := len(recent)
 		if w.monitorMode {
 			// Already reported event above
+		} else if spared != nil {
+			w.spared[ip] = true
 		} else {
 			go w.onBan(ip, reason, count)
 		}

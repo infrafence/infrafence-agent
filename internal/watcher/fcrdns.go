@@ -360,6 +360,13 @@ func (w *WebWatcher) blockSearchEngineBot(ip, slug string, v fcrdnsVerdict, host
 			return
 		}
 		d["fcrdns_verified"] = "false"
+		if spared := w.sparedBot("block", ip); spared != nil {
+			if w.botEventDue(ip, slug) {
+				maps.Copy(d, spared)
+				go w.onEvent(ip, "bot_detected", "warning", d)
+			}
+			return
+		}
 		w.banned[ip] = true
 		go w.onBan(ip, "bot_blocked", 1)
 		go w.onEvent(ip, "bot_detected", "warning", d)

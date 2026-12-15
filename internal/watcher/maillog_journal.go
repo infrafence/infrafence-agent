@@ -64,7 +64,7 @@ func (w *MailWatcher) followJournal() {
 	delay := journalRetryMin
 	for {
 		start := time.Now()
-		err := followMailJournal(context.Background(), onLine)
+		err := followMailJournal(context.Background(), mailJournalArgs(), onLine)
 		if time.Since(start) >= journalRunOK {
 			delay = journalRetryMin
 		}
@@ -74,10 +74,10 @@ func (w *MailWatcher) followJournal() {
 	}
 }
 
-// followMailJournal runs journalctl and passes every new mail message to
-// onLine until journalctl exits or ctx is done.
-func followMailJournal(ctx context.Context, onLine func(string)) error {
-	cmd := exec.CommandContext(ctx, "journalctl", mailJournalArgs()...)
+// followMailJournal runs journalctl with args and passes every new message
+// to onLine until journalctl exits or ctx is done.
+func followMailJournal(ctx context.Context, args []string, onLine func(string)) error {
+	cmd := exec.CommandContext(ctx, "journalctl", args...)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("journalctl pipe: %w", err)
