@@ -1148,6 +1148,7 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		if webW != nil {
 			webW.SetMonitorMode(true)
 		}
+		firewall.ClearWebBlocks()
 		noteSuspendedSync()
 		// Nothing new is dropped while suspended: no raw-table early drop.
 		firewall.SetEarlyDrop(false)
@@ -1420,7 +1421,10 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		}
 		// Virtual patches right after: they need the ModSecurity setup.
 		go func(vps []api.VirtualPatchRequest, monitorMode bool) {
-			applyWebserverChanges(client, wsType, uaFps)
+			refused := applyWebserverChanges(client, wsType, uaFps)
+			if webW != nil {
+				webW.SetBotsRefusedByWebServer(refused)
+			}
 			if len(vps) > 0 {
 				applyVirtualPatches(client, wsType, monitorMode, vps)
 			}

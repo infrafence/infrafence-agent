@@ -13,6 +13,10 @@ func TestWebBlockRules(t *testing.T) {
 	}
 	s.webBlocks = map[string]time.Time{"203.0.113.7": {}}
 	s.webBlockUsed = true
+	if p, _ := s.portsEgressRules(true); p != nil {
+		t.Errorf("rules on a set that is not there: %v", p)
+	}
+	s.webBlockSet = true
 	for ipset, match := range map[bool]string{true: "-m set --match-set infrafence-webblock src", false: "-s 203.0.113.7/32"} {
 		p, _ := s.portsEgressRules(ipset)
 		if p[0] != "-A INFRAFENCE-PORTS -i lo -j RETURN" {
@@ -22,7 +26,7 @@ func TestWebBlockRules(t *testing.T) {
 		for _, l := range p {
 			if strings.HasSuffix(l, "-j DROP") {
 				drops++
-				if !strings.Contains(l, match) || !strings.Contains(l, "--ctorigdstport 80 ") && !strings.Contains(l, "--ctorigdstport 443 ") {
+				if !strings.Contains(l, match) || !strings.Contains(l, "--ctdir ORIGINAL") || !strings.Contains(l, "--ctorigdstport 80 ") && !strings.Contains(l, "--ctorigdstport 443 ") {
 					t.Errorf("ipset=%v: a drop not limited to the address and the web ports: %s", ipset, l)
 				}
 			}

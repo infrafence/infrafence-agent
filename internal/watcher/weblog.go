@@ -119,8 +119,9 @@ type WebWatcher struct {
 	onBan     BanFunc
 	// Blocked bots (botrefuse.go): what keeps one off the web ports, and
 	// until when each address is.
-	onBotBlock func(ip string) bool
-	botBlocked map[string]time.Time
+	onBotBlock func(ip string) (whyNot string)
+	botBlocked map[string]botBlock
+	botsRefused bool
 	onEvent   EventFunc
 	onScoredBan ScoredBanFunc
 	checkIP   CheckIPFunc
@@ -3258,6 +3259,9 @@ func (w *WebWatcher) SetMonitorMode(enabled bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.monitorMode = enabled
+	if w.monitorMode {
+		w.botBlocked = nil // the firewall lets them in
+	}
 	log.Printf("[webwatcher] monitor mode: %v", enabled)
 }
 

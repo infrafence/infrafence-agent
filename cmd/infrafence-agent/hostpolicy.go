@@ -83,9 +83,9 @@ func webserverEditsAllowed() (bool, string) {
 }
 
 // applyWebserverChanges sets up ModSecurity rules and web-server level UA
-// blocking only when allowed. Bots with a "block" action are still banned at
-// the firewall when web server edits are off.
-func applyWebserverChanges(client *api.Client, wsType string, blockFps []webserver.UAFingerprint) {
+// blocking only when allowed. It reports whether the web server now refuses the bots with a
+// "block" action; where it does not, webblock.go keeps them off.
+func applyWebserverChanges(client *api.Client, wsType string, blockFps []webserver.UAFingerprint) (refusesBots bool) {
 	webserverMu.Lock()
 	defer webserverMu.Unlock()
 
@@ -99,7 +99,7 @@ func applyWebserverChanges(client *api.Client, wsType string, blockFps []webserv
 		log.Printf("[host] web server config changes %s", state)
 	}
 	if !ok {
-		return
+		return false
 	}
 
 	report := func(eventType, severity string, details map[string]string) {
@@ -131,24 +131,26 @@ func applyWebserverChanges(client *api.Client, wsType string, blockFps []webserv
 		if err := webserver.RepairUABlock(wsType, report); err != nil {
 			log.Printf("[ua-block] %s repair error: %v", wsType, err)
 		}
-		return
+		return false
 	}
+	var update, setup error
 	switch wsType {
 	case "nginx":
-		if err := webserver.UpdateNginxUABlocklist(blockFps, report); err != nil {
-			log.Printf("[ua-block] nginx update error: %v", err)
-		}
-		if err := webserver.SetupNginxUABlock(report); err != nil {
-			log.Printf("[ua-block] nginx setup error: %v", err)
-		}
+		update = webserver.UpdateNginxUABlocklist(blockFps, report)
+		setup = webserver.SetupNginxUABlock(report)
 	case "apache":
-		if err := webserver.UpdateApacheUABlock(blockFps, report); err != nil {
-			log.Printf("[ua-block] apache update error: %v", err)
-		}
-		if err := webserver.SetupApacheUABlock(report); err != nil {
-			log.Printf("[ua-block] apache setup error: %v", err)
-		}
+		update = webserver.UpdateApacheUABlock(blockFps, report)
+		setup = webserver.SetupApacheUABlock(report)
+	default:
+		return false
 	}
+	if update != nil {
+		log.Printf("[ua-block] %s update error: %v", wsType, update)
+	}
+	if setup != nil {
+		log.Printf("[ua-block] %s setup error: %v", wsType, setup)
+	}
+	return update == nil && setup == nil
 }
 
 // autoUpdateChosen is true only for an explicit "auto" in the dashboard;

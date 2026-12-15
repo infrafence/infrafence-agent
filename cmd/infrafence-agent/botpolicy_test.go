@@ -130,3 +130,19 @@ func TestLearningBans(t *testing.T) {
 		t.Errorf("got %v %v", m, ok)
 	}
 }
+
+// The web server refuses every name it is given: one inside a longer name
+// that is allowed is not given to it.
+func TestWebServerNamesSpareLongerAllowedOnes(t *testing.T) {
+	fp := func(name, action string) watcher.BotFingerprintInput {
+		return watcher.BotFingerprintInput{Name: name, Pattern: name, Action: action}
+	}
+	botState.Lock()
+	old := botState.effective
+	botState.effective = []watcher.BotFingerprintInput{fp("Claude-Code", "log"), fp("Code", "block"), fp("Codex", "log"), fp("Bytespider", "block")}
+	botState.Unlock()
+	t.Cleanup(func() { botState.Lock(); botState.effective = old; botState.Unlock() })
+	if b := blockedBotUAs(); len(b) != 1 || b[0].Pattern != "Bytespider" {
+		t.Errorf("given to the web server: %+v", b)
+	}
+}

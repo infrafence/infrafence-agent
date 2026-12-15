@@ -111,7 +111,7 @@ func TestRealGooglebotAllowed(t *testing.T) {
 func TestBlockedGooglebotOnlyImpostorRefused(t *testing.T) {
 	w, rec := newBotWatcher(t, "block")
 	refused := make(chan string, 10)
-	w.SetOnBotBlock(func(ip string) bool { refused <- ip; return true })
+	w.SetOnBotBlock(func(ip string) string { refused <- ip; return "" })
 	w.processLine("/var/log/nginx/access.log", googlebotLine("66.249.66.1"))
 	w.processLine("/var/log/nginx/access.log", googlebotLine("203.0.113.50"))
 	w.processLine("/var/log/nginx/access.log", googlebotLine("203.0.113.60"))

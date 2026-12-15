@@ -343,6 +343,23 @@ func TestFirewallIntegration(t *testing.T) {
 			}
 		}
 		block()
+		// The host's own request to the blocked address is answered.
+		srv := exec.Command("ip", "netns", "exec", "cl", "bash", "-c", "exec 3<>/dev/null; perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>80,Listen=>5,ReuseAddr=>1) or die; while($c=$s->accept){print $c \"ok\";close $c}'")
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		answered := false
+		for range 20 {
+			if answered = exec.Command("bash", "-c", "timeout 2 bash -c 'exec 3<>/dev/tcp/"+clientIP+"/80'").Run() == nil; answered {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_ = srv.Process.Kill()
+		_ = srv.Wait()
+		if !answered {
+			t.Error("the host cannot reach a blocked address on port 80")
+		}
 		if IsBanned(clientIP) {
 			t.Error("a blocked bot counts as banned")
 		}
@@ -372,6 +389,36 @@ func TestFirewallIntegration(t *testing.T) {
 			t.Error("not let in by ClearWebBlocks")
 		}
 	})
+
+	if ipset {
+		t.Run("closed ports survive a web block the firewall refuses", func(t *testing.T) {
+			if _, err := SetPortsEgress([]int{8080}, nil); err != nil {
+				t.Fatal(err)
+			}
+			// A set of another type under our name, held by a rule.
+			fw.Lock()
+			fw.webBlockUsed, fw.webBlockSet = false, false
+			fw.Unlock()
+			mustEnsure(t)
+			sh(t, "ipset destroy "+webBlockSetName+" 2>/dev/null; ipset create "+webBlockSetName+" bitmap:port range 1-100 && iptables -N holdset && iptables -A holdset -p tcp -m set --match-set "+webBlockSetName+" src -j RETURN")
+			err := WebBlock(clientIP, time.Now().Add(time.Hour))
+			t.Logf("WebBlock: %v", err)
+			if err == nil {
+				t.Error("a refused web block reported as done")
+			}
+			mustEnsure(t)
+			if canConnect() {
+				t.Error("the closed port opened")
+			}
+			sh(t, "iptables -F holdset && iptables -X holdset && ipset destroy "+webBlockSetName)
+			fw.Lock()
+			fw.webBlockFailedAt = time.Time{}
+			fw.Unlock()
+			if _, err := SetPortsEgress(nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 
 	t.Run("closed port and egress block", func(t *testing.T) {
 		_ = UnbanIP(clientIP)

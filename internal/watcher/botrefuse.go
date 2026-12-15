@@ -3,6 +3,7 @@ package watcher
 import (
 	"maps"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,8 +18,9 @@ import (
 const BotBlockFor = time.Hour
 
 // SetOnBotBlock sets what keeps an address off the web ports for
-// BotBlockFor; it reports whether it did (not for a protected address).
-func (w *WebWatcher) SetOnBotBlock(fn func(ip string) bool) {
+// BotBlockFor; it returns why it did not ("protected", "firewall_error"),
+// "" when it did.
+func (w *WebWatcher) SetOnBotBlock(fn func(ip string) (whyNot string)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.onBotBlock = fn
@@ -31,11 +33,27 @@ func (w *WebWatcher) ForgetBotBlocks() {
 	w.botBlocked = nil
 }
 
-// authenticated: the web server or the site logged a user for the request
-// and did not refuse it. Such a request never counts against its address
-// for the bot's name alone: it is a customer's tool.
+// SetBotsRefusedByWebServer says whether the web server's configuration
+// refuses the blocked bots: only then is a 403 or 444 the bot rule's doing.
+func (w *WebWatcher) SetBotsRefusedByWebServer(on bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.botsRefused = on
+}
+
+// botBlock is what became of the last block of a bot's address.
+type botBlock struct {
+	until  time.Time
+	failed bool // not in force: asked again after until
+}
+
+// authenticated: the log names a user and the request was answered. It
+// never counts against its address for the bot's name alone: it is a
+// customer's tool. nginx and LiteSpeed log the name as the client sent it,
+// so a bot could claim one; it could as well change its User-Agent, and
+// every other rule still sees the request.
 func (e *accessLogEntry) authenticated() bool {
-	return e.user != "" && e.status != 401 && e.status != 403
+	return e.user != "" && e.status >= 200 && e.status < 400
 }
 
 // refuseBot applies a "block" rule to one request of a bot and reports
@@ -45,12 +63,17 @@ func (w *WebWatcher) refuseBot(ip, slug string, entry *accessLogEntry, details m
 	d := maps.Clone(details)
 	why := ""
 	switch {
-	case entry.status == 403 || entry.status == 444:
+	case w.botsRefused && (entry.status == 403 || entry.status == 444):
 		why = "refused_by_web_server"
 	case entry.authenticated():
 		why = "authenticated"
 	case !w.mayBan():
 		why = "detect_only"
+	case entry.cfConnectingIP != "" || entry.forwardedFor != "":
+		// The connection is the proxy's: the firewall never sees the bot.
+		why = "behind_proxy"
+	case strings.Contains(ip, ":"):
+		why = "ipv6"
 	case w.onBotBlock == nil:
 		why = "unavailable"
 	}
@@ -62,31 +85,49 @@ func (w *WebWatcher) refuseBot(ip, slug string, entry *accessLogEntry, details m
 		return why == "refused_by_web_server"
 	}
 	now := time.Now()
-	if now.Before(w.botBlocked[ip]) {
-		return true // requests that were on their way
+	if b, ok := w.botBlocked[ip]; ok && now.Before(b.until) {
+		return !b.failed // else requests that were on their way
+	}
+	if !botBlockSlots.TryAcquire() {
+		return false // asked again at the next request
 	}
 	if w.botBlocked == nil {
-		w.botBlocked = map[string]time.Time{}
+		w.botBlocked = map[string]botBlock{}
 	}
 	if len(w.botBlocked) >= maxBotBlocked {
-		maps.DeleteFunc(w.botBlocked, func(_ string, until time.Time) bool { return !now.Before(until) })
+		maps.DeleteFunc(w.botBlocked, func(_ string, b botBlock) bool { return !now.Before(b.until) })
 		if len(w.botBlocked) >= maxBotBlocked {
 			clear(w.botBlocked)
 		}
 	}
-	w.botBlocked[ip] = now.Add(BotBlockFor)
+	w.botBlocked[ip] = botBlock{until: now.Add(BotBlockFor)}
 	block, report := w.onBotBlock, w.onEvent
+	due := w.botEventDue(ip, slug)
 	go func() {
-		severity := "warning"
-		if block(ip) {
+		whyNot := block(ip)
+		botBlockSlots.Release()
+		if whyNot == "" {
 			d["web_block_minutes"] = strconv.Itoa(int(BotBlockFor / time.Minute))
-		} else {
-			severity, d["not_banned"] = "info", "protected"
+			report(ip, "bot_detected", "warning", d)
+			return
 		}
-		report(ip, "bot_detected", severity, d)
+		w.mu.Lock()
+		if w.botBlocked != nil {
+			w.botBlocked[ip] = botBlock{until: time.Now().Add(botBlockRetry), failed: true}
+		}
+		w.mu.Unlock()
+		if due {
+			d["not_banned"] = whyNot
+			report(ip, "bot_detected", "info", d)
+		}
 	}()
 	return true
 }
 
+// botBlockRetry: an address that could not be blocked is tried again.
+const botBlockRetry = 5 * time.Minute
+
 // maxBotBlocked bounds w.botBlocked.
 const maxBotBlocked = 20000
+
+var botBlockSlots = make(scanSlots, 32)

@@ -69,7 +69,7 @@ func TestUntrustedLogNeverBans(t *testing.T) {
 	// The same lines on the host's log are scored, and a blocked bot is
 	// kept off the web ports.
 	refused := make(chan string, 10)
-	w.SetOnBotBlock(func(ip string) bool { refused <- ip; return true })
+	w.SetOnBotBlock(func(ip string) string { refused <- ip; return "" })
 	w.processLine(host.Path, combinedLine("198.51.100.4", "GET", "/?id=1%20union%20select%201", 200, chromeUA))
 	w.processLine(host.Path, combinedLine("198.51.100.5", "GET", "/", 200, "GPTBot/1.0"))
 	if s, _ := w.scorer.GetScore("198.51.100.4"); s == 0 {

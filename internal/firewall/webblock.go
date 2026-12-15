@@ -1,10 +1,12 @@
 package firewall
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"sort"
+	"strconv"
 	"time"
 )
 
@@ -18,17 +20,25 @@ import (
 // sources, and match the port the client asked for (--ctorigdstport), so a
 // published container port counts too:
 //
-//	-p tcp -m set --match-set infrafence-webblock src -m conntrack --ctorigdstport 80 -j DROP
+//	-p tcp -m set --match-set infrafence-webblock src -m conntrack --ctorigdstport 80 --ctdir ORIGINAL -j DROP
 //
 // for TCP 80 and 443 and UDP 443 (HTTP/3); without ipset, the same per
-// address. They are added with the first blocked address: a server that
+// address. Only packets of connections the address opened (ctdir): answers
+// to the server's own requests to it still arrive. They are added with the first blocked address: a server that
 // blocks no bot has none. IPv4 only, like the bans.
 const (
 	webBlockSetName = "infrafence-webblock"
 	// Past these the addresses that end first make room.
 	webBlockCapIpset    = 20000
 	webBlockCapIptables = 100
+	// The kernel drops an entry by itself when the agent is not there to do
+	// it: a little later than the agent would.
+	webBlockSetTimeout = 65 * time.Minute
+	// webBlockRetry: rules the firewall refused are tried again after this.
+	webBlockRetry = time.Hour
 )
+
+var errWebBlock = errors.New("the firewall refused the web block rules")
 
 var webBlockPorts = []struct {
 	proto string
@@ -37,12 +47,12 @@ var webBlockPorts = []struct {
 
 // webBlockRules returns the INFRAFENCE-PORTS rules of the blocked addresses.
 func (s *fwState) webBlockRules(ipset bool) (rules []string) {
-	if !s.webBlockUsed {
+	if !s.webBlockUsed || ipset && !s.webBlockSet {
 		return nil
 	}
 	add := func(match string) {
 		for _, p := range webBlockPorts {
-			rules = append(rules, fmt.Sprintf("-A %s %s -p %s -m conntrack --ctorigdstport %d -j DROP", portsChainName, match, p.proto, p.port))
+			rules = append(rules, fmt.Sprintf("-A %s %s -p %s -m conntrack --ctorigdstport %d --ctdir ORIGINAL -j DROP", portsChainName, match, p.proto, p.port))
 		}
 	}
 	if ipset {
@@ -83,6 +93,10 @@ func WebBlock(ip string, expires time.Time) error {
 		fw.Unlock()
 		return ErrDisabled
 	}
+	if !fw.webBlockFailedAt.IsZero() && banNow().Sub(fw.webBlockFailedAt) < webBlockRetry {
+		fw.Unlock()
+		return errWebBlock
+	}
 	limit := webBlockCapIptables
 	if ipset {
 		limit = webBlockCapIpset
@@ -96,14 +110,11 @@ func WebBlock(ip string, expires time.Time) error {
 		}
 		delete(fw.webBlocks, gone)
 	}
-	first := !fw.webBlockUsed
+	first := !fw.webBlockSet
 	fw.webBlocks[ip] = expires
 	fw.webBlockUsed = true
 	if ipset && !first {
 		defer fw.Unlock()
-		if !fw.peInForce {
-			return errPortsEgress
-		}
 		if gone != "" {
 			_ = ipsetDel(webBlockSetName, gone)
 		}
@@ -113,18 +124,20 @@ func WebBlock(ip string, expires time.Time) error {
 	if _, err := Ensure(); err != nil {
 		return err
 	}
-	return webBlocksInForce()
-}
-
-// webBlocksInForce: iptables may have refused the rules (no conntrack
-// match); the chains then go on without them.
-func webBlocksInForce() error {
 	fw.Lock()
 	defer fw.Unlock()
-	if !fw.peInForce {
-		return errPortsEgress
+	if _, held := fw.webBlocks[ip]; !held || !fw.peInForce || ipset && !fw.webBlockSet {
+		return errWebBlock
 	}
 	return nil
+}
+
+// failWebBlocksLocked gives the web blocks up for webBlockRetry.
+func (s *fwState) failWebBlocksLocked(err error) {
+	log.Printf("[firewall] blocked bots cannot be kept off the web ports, tried again in %s: %v", webBlockRetry, err)
+	s.webBlockFailedAt = banNow()
+	clear(s.webBlocks)
+	s.webBlockUsed, s.webBlockSet = false, false
 }
 
 // ExpireWebBlocks lets in the addresses whose block ended at or before now.
@@ -173,15 +186,25 @@ func (s *fwState) ensureWebBlockSet(exists bool, count func(string) (int, bool))
 	}
 	ips := s.webBlockIPs()
 	first := !s.webBlockSet
-	if !exists {
-		if err := createIpsetHashIP(webBlockSetName); err != nil {
-			log.Printf("[firewall] web block set: %v", err)
+	if exists && first {
+		// Nothing of this run matches it yet; one a boot or an earlier
+		// version made may have no timeout.
+		if destroyIpset(webBlockSetName) == nil {
+			exists = false
+		} else {
+			_ = flushIpset(webBlockSetName)
+		}
+	} else if exists {
+		if n, ok := count(webBlockSetName); !ok || n >= len(ips) {
 			return ""
 		}
-	} else if first {
-		_ = flushIpset(webBlockSetName)
-	} else if n, ok := count(webBlockSetName); !ok || n >= len(ips) {
-		return ""
+	}
+	if !exists {
+		if out, err := run("ipset", "create", webBlockSetName, "hash:ip", "family", "inet", "maxelem", "65536",
+			"timeout", strconv.Itoa(int(webBlockSetTimeout/time.Second))); err != nil {
+			s.failWebBlocksLocked(fmt.Errorf("ipset create %s: %s (%w)", webBlockSetName, out, err))
+			return ""
+		}
 	}
 	s.webBlockSet = true
 	if len(ips) > 0 {

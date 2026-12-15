@@ -84,7 +84,7 @@ func TestFacebookClaims(t *testing.T) {
 func TestBlockedFacebookCrawlerRefused(t *testing.T) {
 	w, rec := newFacebookWatcher(t, "block")
 	refused := make(chan string, 10)
-	w.SetOnBotBlock(func(ip string) bool { refused <- ip; return true })
+	w.SetOnBotBlock(func(ip string) string { refused <- ip; return "" })
 	w.processLine("/var/log/nginx/access.log", uaLine("57.141.2.8", "/", metaUA))
 	waitFor(t, func() bool { return len(refused) == 1 })
 	if _, b := rec.snapshot(); len(b) != 0 {
