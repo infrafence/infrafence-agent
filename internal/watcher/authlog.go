@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"log"
+	"maps"
 	"net"
 	"regexp"
 	"strconv"
@@ -139,6 +140,7 @@ type Watcher struct {
 	// address must not be banned ("" : it may be). See SetLoginGuard.
 	onLogin  func(line string)
 	neverBan func(ip string) string
+	spare    SpareFunc
 
 	mu          sync.Mutex
 	threshold   int
@@ -181,6 +183,13 @@ func (w *Watcher) SetLoginGuard(onLogin func(line string), neverBan func(ip stri
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.onLogin, w.neverBan = onLogin, neverBan
+}
+
+// SetSpare sets the customer logins' guard (see SpareFunc).
+func (w *Watcher) SetSpare(fn SpareFunc) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.spare = fn
 }
 
 // SetOnEvent sets the callback used to report detection events (e.g. in monitor mode).
@@ -515,23 +524,27 @@ func (w *Watcher) GuessedLogin(ip string) bool {
 	return n >= w.threshold
 }
 
-// guarded reports the attack of an address the login guard protects, which
-// is not banned. Caller must hold w.mu.
+// guarded reports the attack of an address the login guard or a customer's
+// login protects, which is not banned. Caller must hold w.mu.
 func (w *Watcher) guarded(ip, reason string, attempts int) bool {
-	if w.neverBan == nil || w.monitorMode {
+	if w.monitorMode {
 		return false
 	}
-	why := w.neverBan(ip)
-	if why == "" {
+	d := map[string]string{}
+	if w.neverBan != nil {
+		if why := w.neverBan(ip); why != "" {
+			d["action"], d["not_banned"] = "not_banned", why
+		}
+	}
+	if len(d) == 0 && w.spare != nil {
+		maps.Copy(d, w.spare(ip, reason))
+	}
+	if len(d) == 0 {
 		return false
 	}
+	d["reason"], d["attempts"] = reason, strconv.Itoa(attempts)
 	if w.onEvent != nil {
-		go w.onEvent(ip, "brute_force", "critical", map[string]string{
-			"reason":     reason,
-			"attempts":   strconv.Itoa(attempts),
-			"action":     "not_banned",
-			"not_banned": why,
-		})
+		go w.onEvent(ip, "brute_force", "critical", d)
 	}
 	return true
 }

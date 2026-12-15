@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -192,6 +193,7 @@ type WebWatcher struct {
 	floodBacklog map[string]bool
 	onTimedBan TimedBanFunc
 	neverBan   func(ip string) bool
+	spare      SpareFunc // customer logins
 	// untrustedAttempts: checkThresholdOnly's counters for the lines of
 	// Untrusted logs; untrustedBudget: their events per log and minute.
 	untrustedAttempts map[string][]time.Time
@@ -3358,6 +3360,25 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 	details["bot_category"] = category
 	details = w.enrichDetails(logPath, line, "", details)
 
+	// Ban actions: only escalate, never downgrade. Monitor mode never bans,
+	// it just observes everything.
+	prevAction := w.scoredActions[ip]
+	ban := !w.monitorMode && (action == "block" && prevAction != "block" && prevAction != "blacklist" ||
+		action == "blacklist" && prevAction != "blacklist")
+	if ban && w.spare != nil {
+		if d := w.spare(ip, eventType); d != nil {
+			// A customer's address: neither banned nor marked as such, so
+			// its next requests are still checked; reported once an hour.
+			if modsecReported || !w.botEventDue(ip, "spared:"+eventType) {
+				return false
+			}
+			maps.Copy(details, d)
+			log.Printf("[webwatcher] %s matched %s (score=%d) — not banned (%s)", ip, eventType, score, d["not_banned"])
+			go w.onEvent(ip, eventType, severity, details)
+			return true
+		}
+	}
+
 	// Always report the event when score reaches observe level (30+)
 	if modsecReported {
 		log.Printf("[webwatcher] %s matched %s (score=%d, action=%s) — already reported by ModSecurity", ip, eventType, score, action)
@@ -3370,20 +3391,16 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 
 	reported := score >= thresholdObserve && !modsecReported
 
-	// Monitor mode: never ban, just observe everything
-	if w.monitorMode {
+	if !ban {
 		return reported
 	}
-
-	// Ban actions: only escalate, never downgrade
-	prevAction := w.scoredActions[ip]
-	if action == "block" && prevAction != "block" && prevAction != "blacklist" {
+	if action == "block" {
 		w.scoredActions[ip] = "block"
 		w.banned[ip] = true
 		if w.onScoredBan != nil {
 			go w.onScoredBan(ip, eventType, score, 1*time.Hour)
 		}
-	} else if action == "blacklist" && prevAction != "blacklist" {
+	} else {
 		w.scoredActions[ip] = "blacklist"
 		w.banned[ip] = true
 		if w.onScoredBan != nil {

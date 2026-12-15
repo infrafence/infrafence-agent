@@ -382,17 +382,22 @@ func guarded(ip, what string) bool {
 	if !ok {
 		return false
 	}
-	key := what + " " + ip
-	guardLogMu.Lock()
-	if t, seen := guardLogLast[key]; !seen || time.Since(t) >= guardLogEvery {
-		guardLogLast[key] = time.Now()
-		if len(guardLogLast) > 5000 {
-			guardLogLast = map[string]time.Time{key: time.Now()}
-		}
-		guardLogMu.Unlock()
+	if guardLogDue(what + " " + ip) {
 		log.Printf("[guard] not %s %s: SSH login on %s", what, ip, last.UTC().Format("2006-01-02 15:04 UTC"))
-	} else {
-		guardLogMu.Unlock()
+	}
+	return true
+}
+
+// guardLogDue: key was not logged within guardLogEvery.
+func guardLogDue(key string) bool {
+	guardLogMu.Lock()
+	defer guardLogMu.Unlock()
+	if t, seen := guardLogLast[key]; seen && time.Since(t) < guardLogEvery {
+		return false
+	}
+	guardLogLast[key] = time.Now()
+	if len(guardLogLast) > 5000 {
+		guardLogLast = map[string]time.Time{key: time.Now()}
 	}
 	return true
 }
@@ -406,11 +411,12 @@ func guardReason(ip string) string {
 	return ""
 }
 
-// guardBans leaves out the dashboard's bans of addresses with an SSH login.
+// guardBans leaves out the dashboard's bans of addresses with an SSH login,
+// and those a customer's login spares (customerlogins.go).
 func guardBans(bans []api.Ban) []api.Ban {
 	out := bans[:0:0]
 	for _, b := range bans {
-		if guarded(b.IPAddress, "applying the dashboard's ban of") {
+		if guarded(b.IPAddress, "applying the dashboard's ban of") || customerSpareBan(b.ID, b.IPAddress, b.Source, b.Reason) {
 			continue
 		}
 		out = append(out, b)

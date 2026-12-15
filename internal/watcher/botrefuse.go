@@ -88,6 +88,13 @@ func (w *WebWatcher) refuseBot(ip, slug string, entry *accessLogEntry, details m
 	if b, ok := w.botBlocked[ip]; ok && now.Before(b.until) {
 		return !b.failed // else requests that were on their way
 	}
+	if spared := w.sparedBot("block", ip); spared != nil {
+		if w.botEventDue(ip, slug) {
+			maps.Copy(d, spared)
+			go w.onEvent(ip, "bot_detected", "warning", d)
+		}
+		return false
+	}
 	if !botBlockSlots.TryAcquire() {
 		return false // asked again at the next request
 	}

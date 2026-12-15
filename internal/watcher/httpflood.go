@@ -3,6 +3,7 @@ package watcher
 import (
 	"encoding/json"
 	"log"
+	"maps"
 	"net"
 	"sort"
 	"strconv"
@@ -659,6 +660,11 @@ func (w *WebWatcher) floodAct(ip, logPath, line string, d map[string]string, not
 		notBanned = "learning"
 	case w.isDetectOnly(httpFloodType):
 		notBanned = "detect_only"
+	case w.spare != nil:
+		if spared := w.spare(ip, httpFloodType); spared != nil {
+			maps.Copy(d, spared)
+			notBanned = spared["not_banned"]
+		}
 	}
 	s := w.floodStrike(ip)
 	if notBanned != "" {

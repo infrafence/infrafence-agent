@@ -245,6 +245,7 @@ type DBWatcher struct {
 	// login on port ("": it may be): a known client of the database. See
 	// SetKnownClient.
 	knownClient func(ip string, port int) string
+	spare       SpareFunc // customer logins
 
 	mu          sync.Mutex
 	threshold   int
@@ -498,6 +499,13 @@ func (w *DBWatcher) SetKnownClient(knownClient func(ip string, port int) string)
 	w.knownClient = knownClient
 }
 
+// SetSpare sets the customer logins' guard (see SpareFunc).
+func (w *DBWatcher) SetSpare(fn SpareFunc) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.spare = fn
+}
+
 func (w *DBWatcher) SetMonitorMode(enabled bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -740,6 +748,15 @@ func (w *DBWatcher) recordAttempt(ip, reason string, port int) {
 				})
 			}
 			return
+		}
+		if w.spare != nil {
+			if d := w.spare(ip, reason); d != nil {
+				d["reason"], d["attempts"] = reason, strconv.Itoa(count)
+				if w.onEvent != nil {
+					go w.onEvent(ip, reason, "critical", d)
+				}
+				return
+			}
 		}
 		go w.onBan(ip, reason, count)
 	}
