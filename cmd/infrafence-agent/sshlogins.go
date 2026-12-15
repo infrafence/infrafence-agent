@@ -416,7 +416,7 @@ func guardReason(ip string) string {
 func guardBans(bans []api.Ban) []api.Ban {
 	out := bans[:0:0]
 	for _, b := range bans {
-		if guarded(b.IPAddress, "applying the dashboard's ban of") || customerSpareBan(b.ID, b.IPAddress, b.Source, b.Reason) {
+		if guarded(b.IPAddress, "applying the dashboard's ban of") || customerSpareBan(b) {
 			continue
 		}
 		out = append(out, b)

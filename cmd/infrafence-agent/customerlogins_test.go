@@ -58,6 +58,7 @@ func TestCustomerLoginDashboardBans(t *testing.T) {
 	withLoginStore(t)
 	withCustomerLogins(t)
 	panelLoginLogs["/usr/local/cpanel/logs/session_log"](whmLogin)
+	auto, person := false, true
 	ids := func(bans ...api.Ban) (out []int64) {
 		for i := range bans {
 			bans[i].IPAddress = "203.0.113.5"
@@ -68,21 +69,25 @@ func TestCustomerLoginDashboardBans(t *testing.T) {
 		return out
 	}
 	for range 5 { // every sync
-		if got := ids(api.Ban{ID: 7, Reason: "AutoMode: repeated failed logins"}, api.Ban{ID: 0}); len(got) != 0 {
+		if got := ids(api.Ban{ID: 7, Reason: "AutoMode: repeated failed logins", Manual: &auto}, api.Ban{ID: 0, Manual: &auto}); len(got) != 0 {
 			t.Fatalf("applied %v", got)
 		}
 	}
 	// A person's ban applies, and so does one already in force here.
-	if got := ids(api.Ban{ID: 8, Source: "manual"}); len(got) != 1 {
+	if got := ids(api.Ban{ID: 8, Source: "manual"}, api.Ban{ID: 12, Manual: &person}); len(got) != 2 {
 		t.Error("a manual ban is not applied")
 	}
+	// One that does not say may be a person's.
+	if got := ids(api.Ban{ID: 13, Reason: "spam from here"}); len(got) != 1 {
+		t.Error("a ban of unknown origin is not applied")
+	}
 	banInForce = func(string) bool { return true }
-	if got := ids(api.Ban{ID: 9}); len(got) != 1 {
+	if got := ids(api.Ban{ID: 9, Manual: &auto}); len(got) != 1 {
 		t.Error("a ban in force is lifted")
 	}
 	banInForce = func(string) bool { return false }
 	// A detection of an attack, shared by the dashboard.
-	if got := ids(api.Ban{ID: 10, Reason: "web_shell"}, api.Ban{ID: 11}); len(got) != 2 {
+	if got := ids(api.Ban{ID: 10, Reason: "web_shell", Manual: &auto}, api.Ban{ID: 11, Manual: &auto}); len(got) != 2 {
 		t.Errorf("applied %v", got)
 	}
 }

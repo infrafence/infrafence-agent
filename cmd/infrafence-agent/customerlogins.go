@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/infrafence/infrafence-agent/internal/api"
 	"github.com/infrafence/infrafence-agent/internal/authlog"
 	"github.com/infrafence/infrafence-agent/internal/customerlogin"
 	"github.com/infrafence/infrafence-agent/internal/logtail"
@@ -24,9 +25,9 @@ import (
 //   - by the watchers and banAndReport, before a ban of this agent. The
 //     attack is still reported, with not_banned "customer_login";
 //   - before a ban the dashboard orders by itself (AutoMode, the network's
-//     shared bans) is applied. A ban a person made, where the dashboard says
-//     so, a firewall rule, and a ban already in force here are applied as
-//     always.
+//     shared bans) is applied. A ban the dashboard does not say is its own
+//     may be a person's: applied, like a firewall rule and a ban already in
+//     force here.
 //
 // Not exempted from threat lists and blocked countries, which are the
 // owner's choice: leaving out a listed range for one mailbox would open the
@@ -35,7 +36,9 @@ import (
 // Logins are read as they happen, only from logs no customer can write to:
 // the panels' own, the ones a mail or FTP server writes itself and, for what
 // goes through syslog, the systemd journal (watcher.FollowLoginJournal).
-// Without a journal those last ones protect nobody. The addresses are kept
+// Without a journal those last ones protect nobody. Failed logins are
+// also taken from syslog files, where a local user can write one: that only
+// ends a protection, it never gives one. The addresses are kept
 // in /var/lib/infrafence/customer-logins.json (0600).
 
 var (
@@ -191,19 +194,20 @@ func customerSpare(ip, reason string) map[string]string {
 }
 
 // customerSpareBan reports whether a ban the dashboard sends is not applied
-// here. source and reason are "" from a dashboard that does not send them.
-func customerSpareBan(id int64, ip, source, reason string) bool {
+// here: only one it says no person made (manual is false).
+func customerSpareBan(b api.Ban) bool {
 	// One in force was decided before the login or in spite of it: the
 	// dashboard lists this agent's own bans too.
-	if source == "manual" || banInForce(ip) {
+	if b.Manual == nil || *b.Manual || b.Source == "manual" || banInForce(b.IPAddress) {
 		return false
 	}
+	ip, reason := b.IPAddress, b.Reason
 	// An agent's detection shared by the dashboard keeps its own reason;
 	// any other text (AutoMode's) says nothing about the kind of attack.
 	if !customerlogin.IsAttack(reason) {
 		reason = customerlogin.DashboardReason
 	}
-	e, ok := customerLoginStore.Spare(ip, reason, strconv.FormatInt(id, 10))
+	e, ok := customerLoginStore.Spare(ip, reason, strconv.FormatInt(b.ID, 10))
 	if ok && guardLogDue("customer dashboard "+ip) {
 		log.Printf("[guard] not applying the dashboard's ban of %s: customer login (%s) on %s", ip, e.Service, e.Last.UTC().Format("2006-01-02 15:04 UTC"))
 	}

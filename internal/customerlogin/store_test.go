@@ -201,6 +201,68 @@ func TestBotnetAccount(t *testing.T) {
 	}
 }
 
+// Moving on to another address does not give a new budget: an IPv6 line is
+// one address, and an account that lost several protects no new one.
+func TestNextAddress(t *testing.T) {
+	s, _ := newStore(t)
+	attack := func(ip string) (refused string) {
+		_, refused = s.Login(Login{ip, "eve@example.com", "imap"})
+		for i := 0; i < MaxOtherAccounts; i++ {
+			s.Failure(ip, fmt.Sprintf("user%d@example.com", i))
+		}
+		return refused
+	}
+	if r := attack("2001:db8:1:1::1"); r != "" {
+		t.Fatal(r)
+	}
+	if r := attack("2001:db8:1:1:aaaa::2"); r != "attack" {
+		t.Errorf("another address of the same line is protected: %q", r)
+	}
+	for i := 2; i <= MaxAccountLost; i++ {
+		if r := attack(fmt.Sprintf("198.18.%d.7", i)); r != "" {
+			t.Fatal(i, r)
+		}
+	}
+	if r := attack("198.18.99.7"); r != "attack" {
+		t.Errorf("address %d of an attacker's account is protected", MaxAccountLost+1)
+	}
+	// Another customer is not concerned.
+	if _, r := s.Login(Login{"198.18.98.7", "anna@example.com", "imap"}); r != "" {
+		t.Error(r)
+	}
+}
+
+// A phone's many IPv6 lines do not cost the office its protection.
+func TestPhoneAndOffice(t *testing.T) {
+	s, _ := newStore(t)
+	s.Login(Login{ip, "bob@example.com", "imap"})
+	for i := 0; i <= MaxAccountNets; i++ {
+		s.Login(Login{fmt.Sprintf("2001:db8:1:%x::1", i), "bob@example.com", "imap"})
+	}
+	if !spared(s, "mail_brute_force") {
+		t.Error("the office lost its protection")
+	}
+	if _, ok := s.Spare("2001:db8:1:3::1", "mail_brute_force", ""); ok {
+		t.Error("an account on many lines protects each of them")
+	}
+}
+
+// Failures from many other addresses do not reset a protected one's count.
+func TestCountIsNotFlushed(t *testing.T) {
+	s, now := newStore(t)
+	s.Login(Login{ip, "eve", "imap"})
+	for i := 1; i < MaxOtherAccounts; i++ {
+		s.Failure(ip, fmt.Sprintf("user%d", i))
+	}
+	for i := 0; i < 2*maxAttackers; i++ {
+		*now = now.Add(time.Millisecond)
+		s.Failure(fmt.Sprintf("198.%d.%d.%d", 18+i/62500, i/250%250, i%250+1), "x")
+	}
+	if !s.Failure(ip, "last") {
+		t.Error("the count started again")
+	}
+}
+
 func TestBounds(t *testing.T) {
 	s, now := newStore(t)
 	s.Login(Login{ip, "bob", "imap"})

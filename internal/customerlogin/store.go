@@ -48,10 +48,17 @@ const (
 	DashboardGap = time.Hour
 	StrikeWindow = 24 * time.Hour
 
-	// MaxAccountNets: an account that logged in from more networks (/24,
-	// IPv6 /48) than this within Window protects none of them: a stolen
+	// MaxAccountNets: an account that logged in from more networks (/24)
+	// than this within Window protects none of them: a stolen
 	// account used by a botnet. Well above a person on mobile networks.
+	// Each family on its own, IPv6 by /64: a phone changes them often, and
+	// must not cost the office (IPv4) its protection.
 	MaxAccountNets = 30
+
+	// MaxAccountLost: an account with this many addresses that lost their
+	// protection within Window protects no new one: its owner, or whoever
+	// stole it, moves on to the next address each time.
+	MaxAccountLost = 3
 
 	// MaxEntries bounds the addresses kept, maxPerNet those of one network
 	// (so one network can't push the others out), maxAccounts the accounts
@@ -101,7 +108,7 @@ func IsAttack(reason string) bool { return attackReasons[reason] }
 // DashboardReason is the reason of a ban the dashboard ordered by itself.
 const DashboardReason = "dashboard"
 
-// Entry is one address customers logged in from. Accounts are hashes: only
+// Entry is one address (IPv6: one /64) customers logged in from. Accounts are hashes: only
 // whether a name is one of them matters.
 type Entry struct {
 	IP       string    `json:"ip"`
@@ -182,7 +189,7 @@ func (s *Store) Load() error {
 	defer s.mu.Unlock()
 	now := s.now()
 	for _, e := range list {
-		ip := normIP(e.IP)
+		ip := keyIP(e.IP)
 		if ip == "" || len(s.entries) >= MaxEntries || e.Last.After(now.Add(time.Hour)) || !e.live(now) {
 			continue
 		}
@@ -208,7 +215,7 @@ func (s *Store) Len() int {
 // refused says why the login does not protect it: "attack" (it attacks
 // other accounts) or "guessed" (the password was).
 func (s *Store) Login(l Login) (added bool, refused string) {
-	ip := normIP(l.IP)
+	ip := keyIP(l.IP)
 	if ip == "" || l.User == "" {
 		return false, ""
 	}
@@ -233,6 +240,9 @@ func (s *Store) Login(l Login) (added bool, refused string) {
 			return false, "guessed"
 		}
 	}
+	if !known && s.lostAddresses(acct, now) >= MaxAccountLost {
+		return false, "attack"
+	}
 	if e == nil {
 		e = &Entry{IP: ip, net: network(ip)}
 		s.makeRoom(e.net)
@@ -255,7 +265,7 @@ func (s *Store) Login(l Login) (added bool, refused string) {
 // Failure counts a failed login from ip for user ("" when the log does not
 // say); lost: it ended the protection of the address.
 func (s *Store) Failure(ip, user string) (lost bool) {
-	if ip = normIP(ip); ip == "" {
+	if ip = keyIP(ip); ip == "" {
 		return false
 	}
 	s.mu.Lock()
@@ -311,6 +321,17 @@ func (s *Store) Failure(ip, user string) (lost bool) {
 	return true
 }
 
+// lostAddresses counts the addresses of acct that lost their protection.
+func (s *Store) lostAddresses(acct string, now time.Time) int {
+	n := 0
+	for _, e := range s.entries {
+		if e.lost(now) && slices.Contains(e.Accounts, acct) {
+			n++
+		}
+	}
+	return n
+}
+
 // otherAccounts counts the accounts a failed on within AttackWindow, without
 // except and the ones that logged in from the address.
 func (s *Store) otherAccounts(a *attacker, e *Entry, except string, now time.Time) int {
@@ -328,7 +349,7 @@ func (s *Store) otherAccounts(a *attacker, e *Entry, except string, now time.Tim
 // that no customer sets off by mistake ends the protection. key names the
 // dashboard's ban, "" for a detection here.
 func (s *Store) Spare(ip, reason, key string) (Entry, bool) {
-	ip = normIP(ip)
+	ip = keyIP(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -410,11 +431,19 @@ func (s *Store) spreadLocked(e *Entry, now time.Time) bool {
 }
 
 func (s *Store) spreadNow(e *Entry, now time.Time) bool {
+	v6 := strings.Contains(e.IP, ":")
 	for _, acct := range e.Accounts {
 		nets := map[string]bool{}
 		for _, o := range s.entries {
+			if strings.Contains(o.IP, ":") != v6 {
+				continue
+			}
 			if now.Sub(o.Last) < Window && slices.Contains(o.Accounts, acct) {
-				nets[o.net] = true
+				if v6 {
+					nets[o.IP] = true
+				} else {
+					nets[o.net] = true
+				}
 			}
 		}
 		if len(nets) <= MaxAccountNets {
@@ -454,7 +483,8 @@ func (s *Store) makeRoom(n string) {
 }
 
 // pruneAttackers drops the addresses quiet for AttackWindow or, when that
-// frees too little, the older half.
+// frees too little, the older half: never the ones of a protected address,
+// or failures from many others would reset its count.
 func (s *Store) pruneAttackers(now time.Time) {
 	ips := make([]string, 0, len(s.attackers))
 	for ip, a := range s.attackers {
@@ -462,9 +492,11 @@ func (s *Store) pruneAttackers(now time.Time) {
 			delete(s.attackers, ip)
 			continue
 		}
-		ips = append(ips, ip)
+		if s.entries[ip] == nil {
+			ips = append(ips, ip)
+		}
 	}
-	if len(ips) < maxAttackers*3/4 {
+	if len(s.attackers) < maxAttackers*3/4 {
 		return
 	}
 	sort.Slice(ips, func(i, j int) bool { return s.attackers[ips[i]].last.Before(s.attackers[ips[j]].last) })
@@ -538,7 +570,17 @@ func (s *Store) write(list []Entry) error {
 // somebody else's.
 func accountID(user string) string {
 	h := sha256.Sum256([]byte(strings.ToLower(user)))
-	return hex.EncodeToString(h[:8])
+	return hex.EncodeToString(h[:16])
+}
+
+// keyIP is what an address is kept and counted as: itself, or the /64 of an
+// IPv6 one, which is one customer's line. They change address within it all
+// day, and so would an attacker.
+func keyIP(ip string) string {
+	if ip = normIP(ip); strings.Contains(ip, ":") {
+		return net.ParseIP(ip).Mask(net.CIDRMask(64, 128)).String()
+	}
+	return ip
 }
 
 // network is the /24 of an IPv4 address, the /48 of an IPv6 one.

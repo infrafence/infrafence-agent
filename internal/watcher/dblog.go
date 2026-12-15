@@ -252,6 +252,7 @@ type DBWatcher struct {
 	window      time.Duration
 	attempts    map[string][]time.Time
 	banned      map[string]bool
+	spared      map[string]bool // in banned, but not banned (spare)
 	whitelist   map[string]bool
 	wlNets      []*net.IPNet
 	monitorMode bool
@@ -474,6 +475,7 @@ func NewDBWatcher(onBan BanFunc) *DBWatcher {
 		onBan:     onBan,
 		attempts:  make(map[string][]time.Time),
 		banned:    make(map[string]bool),
+		spared:    make(map[string]bool),
 		whitelist: make(map[string]bool),
 	}
 }
@@ -590,6 +592,7 @@ func (w *DBWatcher) cleanup(now time.Time) {
 		if len(recent) == 0 {
 			delete(w.attempts, ip)
 			delete(w.banned, ip)
+			delete(w.spared, ip)
 		} else {
 			w.attempts[ip] = recent
 		}
@@ -607,6 +610,7 @@ func (w *DBWatcher) cleanup(now time.Time) {
 	if len(w.attempts) > dbMaxEntries {
 		w.attempts = make(map[string][]time.Time)
 		w.banned = make(map[string]bool)
+		w.spared = make(map[string]bool)
 		log.Printf("[dbwatcher] attempts map exceeded %d entries — reset", dbMaxEntries)
 	}
 	if len(w.knownSeen) > dbMaxEntries {
@@ -650,6 +654,11 @@ func (w *DBWatcher) recordAttempt(ip, reason string, port int) {
 	defer w.mu.Unlock()
 
 	if w.banned[ip] {
+		if w.spared[ip] && !w.monitorMode && !w.isWhitelisted(ip) && reason == "db_brute_force" && w.spare(ip, reason) == nil {
+			// Not protected any more.
+			delete(w.spared, ip)
+			go w.onBan(ip, reason, w.threshold)
+		}
 		return
 	}
 	if w.isWhitelisted(ip) {
@@ -751,6 +760,7 @@ func (w *DBWatcher) recordAttempt(ip, reason string, port int) {
 		}
 		if w.spare != nil {
 			if d := w.spare(ip, reason); d != nil {
+				w.spared[ip] = true
 				d["reason"], d["attempts"] = reason, strconv.Itoa(count)
 				if w.onEvent != nil {
 					go w.onEvent(ip, reason, "critical", d)

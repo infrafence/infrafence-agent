@@ -828,7 +828,7 @@ func runAgent() {
 	reverbHandlers := ws.Handlers{
 		OnBanCreated: func(p ws.BanCreatedPayload) {
 			log.Printf("[reverb] ban.created: %s", p.IPAddress)
-			if guarded(p.IPAddress, "applying the dashboard's ban of") || customerSpareBan(p.ID, p.IPAddress, "", p.Reason) {
+			if guarded(p.IPAddress, "applying the dashboard's ban of") {
 				return
 			}
 			var expires time.Time

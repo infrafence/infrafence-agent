@@ -100,6 +100,36 @@ func TestSpareSSH(t *testing.T) {
 	if bans, n := r.result(); len(bans) != 0 || n != 1 {
 		t.Errorf("bans %v, %d events", bans, n)
 	}
+	// The protection lost: banned at the next failure, once.
+	r.set(false)
+	for range 2 {
+		w.processLine("Dec 12 21:45:17 web1 sshd[11]: Failed password for bob from 203.0.113.20 port 52114 ssh2")
+	}
+	if bans, _ := r.result(); len(bans) != 1 {
+		t.Errorf("bans after the protection was lost: %v", bans)
+	}
+}
+
+func TestSpareDB(t *testing.T) {
+	r := &spareRecorder{spare: true}
+	w := &DBWatcher{threshold: 5, window: 5 * time.Minute, attempts: map[string][]time.Time{}, banned: map[string]bool{}, spared: map[string]bool{}, onBan: r.ban, onEvent: r.event}
+	w.SetSpare(r.ask)
+	for range 8 {
+		w.recordAttempt("203.0.113.20", "db_brute_force", 3306)
+	}
+	if bans, _ := r.result(); len(bans) != 0 {
+		t.Errorf("bans %v", bans)
+	}
+	r.set(false)
+	w.recordAttempt("203.0.113.20", "db_suspicious", 3306) // a dropped connection never bans
+	if bans, _ := r.result(); len(bans) != 0 {
+		t.Errorf("banned for a dropped connection: %v", bans)
+	}
+	w.recordAttempt("203.0.113.20", "db_brute_force", 3306)
+	w.recordAttempt("203.0.113.20", "db_brute_force", 3306)
+	if bans, _ := r.result(); len(bans) != 1 {
+		t.Errorf("bans after the protection was lost: %v", bans)
+	}
 }
 
 // A spared address is not left unwatched: an attack right after bans it.
