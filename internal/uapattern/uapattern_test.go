@@ -140,3 +140,34 @@ func FuzzCheckAndConfigSafe(f *testing.F) {
 		}
 	})
 }
+
+func TestHasNameAndNameExpr(t *testing.T) {
+	for _, c := range []struct {
+		ua, name string
+		want     bool
+	}{
+		{"Code/1.96.2", "Code", true},
+		{"Mozilla/5.0 (compatible; qrcodegenerate/1.0)", "Code", false},
+		{"Mozilla/5.0 vscode/1.2 Code", "Code", true},
+		{"claude-code/2.0", "Code", true}, // the longer name is looked for first
+		{"GPTBot/1.1; +https://openai.com/gptbot", "OpenAI", false},
+		{"OpenAI. Image fetcher", "OpenAI", true},
+		{"openai", "OpenAI", true},
+		{"openai.", "OpenAI", true},
+		{"openai.1", "OpenAI", true},
+		{"iaskspider/2.0", "iaskspider/2.0", true},
+		{"iaskspider/2.01", "iaskspider/2.0", false},
+		{"", "Code", false},
+	} {
+		if got := HasName(strings.ToLower(c.ua), strings.ToLower(c.name)); got != c.want {
+			t.Errorf("HasName(%q, %q) = %v", c.ua, c.name, got)
+		}
+		expr := NameExpr(c.name)
+		if err := ConfigSafe(expr); err != nil {
+			t.Errorf("NameExpr(%q) not safe: %v", c.name, err)
+		}
+		if got := regexp.MustCompile("(?i)" + expr).MatchString(c.ua); got != c.want {
+			t.Errorf("NameExpr(%q) on %q = %v", c.name, c.ua, got)
+		}
+	}
+}

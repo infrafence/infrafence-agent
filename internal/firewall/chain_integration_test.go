@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -314,6 +315,63 @@ func TestFirewallIntegration(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a blocked bot loses the web ports only", func(t *testing.T) {
+		_ = UnbanIP(clientIP)
+		web, err := net.Listen("tcp", hostIP+":80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer web.Close()
+		canWeb := func() bool {
+			return exec.Command("bash", "-c",
+				fmt.Sprintf("ip netns exec cl timeout 2 bash -c 'exec 3<>/dev/tcp/%s/80'", hostIP)).Run() == nil
+		}
+		if !canWeb() || !canConnect() {
+			t.Fatal("setup: the client should reach both ports")
+		}
+		block := func() {
+			t.Helper()
+			if err := WebBlock(clientIP, time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			if canWeb() {
+				t.Fatalf("a blocked bot reaches port 80:\n%s", sh(t, "iptables -S "+portsChainName))
+			}
+			if !canConnect() {
+				t.Fatal("a blocked bot lost another port")
+			}
+		}
+		block()
+		if IsBanned(clientIP) {
+			t.Error("a blocked bot counts as banned")
+		}
+		if res := mustEnsure(t); len(res.Repairs) != 0 {
+			t.Errorf("repairs with nothing wrong: %v", res.Repairs)
+		}
+		if ipset {
+			sh(t, "ipset flush "+webBlockSetName)
+			if res := mustEnsure(t); len(res.Repairs) != 1 || canWeb() {
+				t.Errorf("flushed set not filled again: %v", res.Repairs)
+			}
+		}
+		SetAllowList([]string{clientIP})
+		if !canWeb() {
+			t.Error("an allow-listed client is blocked")
+		}
+		SetAllowList(nil)
+		if n := ExpireWebBlocks(time.Now()); n != 0 || canWeb() {
+			t.Errorf("let in before its time (%d)", n)
+		}
+		if n := ExpireWebBlocks(time.Now().Add(2 * time.Hour)); n != 1 || !canWeb() {
+			t.Errorf("not let in at its end (%d)", n)
+		}
+		block()
+		ClearWebBlocks()
+		if !canWeb() {
+			t.Error("not let in by ClearWebBlocks")
+		}
+	})
 
 	t.Run("closed port and egress block", func(t *testing.T) {
 		_ = UnbanIP(clientIP)

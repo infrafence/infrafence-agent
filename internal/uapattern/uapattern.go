@@ -112,6 +112,50 @@ func Check(pattern string, isRegex bool) error {
 	return nil
 }
 
+// HasName reports whether ua names the product name, both in lower case: as
+// a whole word, so "code" is not found in "qrcodegenerate", and not as a
+// domain name, so "openai" is not found in "+https://openai.com/gptbot".
+func HasName(ua, name string) bool {
+	if name == "" {
+		return false
+	}
+	for from := 0; ; {
+		i := strings.Index(ua[from:], name)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(name)
+		before := i == 0 || !isWord(name[0]) || !isWord(ua[i-1])
+		after := end == len(ua) || !isWord(name[len(name)-1]) ||
+			!isWord(ua[end]) && !(ua[end] == '.' && end+1 < len(ua) && ua[end+1] >= 'a' && ua[end+1] <= 'z')
+		if before && after {
+			return true
+		}
+		from = i + 1
+	}
+}
+
+// NameExpr is the regular expression, without regard to case, of what
+// HasName finds; it passes ConfigSafe when the quoted name does.
+func NameExpr(name string) string {
+	if name == "" {
+		return ""
+	}
+	expr := regexp.QuoteMeta(name)
+	if isWord(name[0]) {
+		expr = "(^|[^a-zA-Z0-9])" + expr
+	}
+	if isWord(name[len(name)-1]) {
+		expr += "([^a-zA-Z0-9.]|[.][^a-zA-Z]|[.]$|$)"
+	}
+	return expr
+}
+
+func isWord(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
 // core is pattern without anchors, escapes, a trailing slash or version,
 // in lower case: "^Mozilla\/" is "mozilla".
 func core(pattern string) string {

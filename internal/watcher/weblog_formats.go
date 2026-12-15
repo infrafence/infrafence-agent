@@ -93,6 +93,7 @@ type jsonAccessLine struct {
 	// when kept (--accesslog.fields.headers.names.<Name>=keep).
 	ClientHost       string `json:"ClientHost"`
 	ClientAddr       string `json:"ClientAddr"`
+	ClientUsername   string `json:"ClientUsername"`
 	RequestHost      string `json:"RequestHost"`
 	RequestMethod    string `json:"RequestMethod"`
 	RequestPath      string `json:"RequestPath"`
@@ -114,8 +115,9 @@ type jsonAccessLine struct {
 		URI      string              `json:"uri"`
 		Headers  map[string][]string `json:"headers"`
 	} `json:"request"`
-	Status int `json:"status"`
-	Size   int `json:"size"`
+	UserID string `json:"user_id"`
+	Status int    `json:"status"`
+	Size   int    `json:"size"`
 }
 
 func parseJSONAccessLog(line string) (accessLogEntry, parseResult) {
@@ -130,6 +132,9 @@ func parseJSONAccessLog(line string) (accessLogEntry, parseResult) {
 		e.ip = j.ClientHost
 		if e.ip == "" {
 			e.ip = hostOnly(j.ClientAddr)
+		}
+		if j.ClientUsername != "-" {
+			e.user = j.ClientUsername
 		}
 		e.method = j.RequestMethod
 		e.uri = j.RequestPath
@@ -149,6 +154,7 @@ func parseJSONAccessLog(line string) (accessLogEntry, parseResult) {
 		if e.ip == "" {
 			e.ip = r.RemoteIP
 		}
+		e.user = j.UserID
 		e.method = r.Method
 		e.uri = r.URI
 		e.status = j.Status

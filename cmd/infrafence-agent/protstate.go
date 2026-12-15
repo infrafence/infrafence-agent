@@ -503,6 +503,7 @@ func parseBanExpiry(s string) (time.Time, bool) {
 // cannot be reached; onExpired gets the lifted addresses.
 func runBanExpiry(interval time.Duration, onExpired func([]string)) {
 	for range time.Tick(interval) {
+		firewall.ExpireWebBlocks(time.Now())
 		if gone := firewall.ExpireBans(time.Now()); len(gone) > 0 && onExpired != nil {
 			onExpired(gone)
 		}

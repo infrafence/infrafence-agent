@@ -74,11 +74,16 @@ func TestFacebookClaims(t *testing.T) {
 	}
 }
 
-// Meta's own crawler is still banned when the administrator blocks it.
-func TestBlockedFacebookCrawlerBanned(t *testing.T) {
+// Meta's own crawler is still refused when the administrator blocks it.
+func TestBlockedFacebookCrawlerRefused(t *testing.T) {
 	w, rec := newFacebookWatcher(t, "block")
+	refused := make(chan string, 10)
+	w.SetOnBotBlock(func(ip string) bool { refused <- ip; return true })
 	w.processLine("/var/log/nginx/access.log", uaLine("57.141.2.8", "/", metaUA))
-	waitFor(t, func() bool { _, b := rec.snapshot(); return len(b) == 1 })
+	waitFor(t, func() bool { return len(refused) == 1 })
+	if _, b := rec.snapshot(); len(b) != 0 {
+		t.Errorf("banned: %v", b)
+	}
 }
 
 // Neither the preview User-Agent nor Meta's network exempts from the other
@@ -87,7 +92,7 @@ func TestLinkPreviewStillChecked(t *testing.T) {
 	for _, action := range []string{"allow", "block"} {
 		for ip, ua := range map[string]string{"198.51.100.7": iMessageUA, "57.141.2.8": metaUA} {
 			if action == "block" && ua == metaUA {
-				continue // banned for the crawler itself
+				continue // refused for the crawler itself
 			}
 			w, rec := newFacebookWatcher(t, action)
 			w.processLine("/var/log/nginx/access.log", uaLine(ip, "/?id=1%20UNION%20SELECT%20password%20FROM%20wp_users--", ua))

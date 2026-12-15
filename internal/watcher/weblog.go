@@ -117,6 +117,10 @@ type WebWatcher struct {
 	logPaths  []string
 	domainMap map[string][]string // logPath → domain names
 	onBan     BanFunc
+	// Blocked bots (botrefuse.go): what keeps one off the web ports, and
+	// until when each address is.
+	onBotBlock func(ip string) bool
+	botBlocked map[string]time.Time
 	onEvent   EventFunc
 	onScoredBan ScoredBanFunc
 	checkIP   CheckIPFunc
@@ -2074,6 +2078,7 @@ type accessLogEntry struct {
 	referer   string
 	userAgent string
 	domain    string // extracted from vhost_combined format (domain:port IP ...)
+	user      string // the authenticated user the web server logged, "" for none
 
 	format         string // formatCombined, formatTraefikJSON, ... (weblog_formats.go)
 	forwardedFor   string // X-Forwarded-For, when the format logs it
@@ -2117,6 +2122,7 @@ func parseAccessLog(line string) (accessLogEntry, bool) {
 	}
 
 	e.ip = firstField
+	e.user = logUser(line[spaceIdx+1:])
 
 	// Validate IP has at least a dot or colon (quick sanity check)
 	if !strings.ContainsRune(e.ip, '.') && !strings.ContainsRune(e.ip, ':') {
@@ -2192,6 +2198,20 @@ func parseAccessLog(line string) (accessLogEntry, bool) {
 	}
 
 	return e, e.ip != "" && e.uri != ""
+}
+
+// logUser is the user field of a combined line, given what follows the
+// address ("ident user [timestamp] ..."); "" when there is none.
+func logUser(rest string) string {
+	i := strings.IndexByte(rest, '[')
+	if q := strings.IndexByte(rest, '"'); i < 0 || q >= 0 && q < i {
+		return ""
+	}
+	f := strings.Fields(rest[:i])
+	if len(f) < 2 || f[len(f)-1] == "-" {
+		return ""
+	}
+	return f[len(f)-1]
 }
 
 // isVhostField: the first field of a vhost_combined line, a domain with an
@@ -2672,7 +2692,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 		if bot.IsRegex && bot.Re != nil {
 			matched = bot.Re.MatchString(entry.userAgent)
 		} else {
-			matched = strings.Contains(uaLower, strings.ToLower(bot.Pattern))
+			matched = uapattern.HasName(uaLower, bot.lit)
 		}
 		if matched {
 			details := w.enrichDetails(logPath, line, entry.domain, map[string]string{
@@ -2690,21 +2710,22 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				details["link_preview"] = "true"
 			}
 			allow := bot.Action != "block" && bot.Action != "log" && bot.Action != "monitor"
+			dealtWith := false
 			if bot.Action == "block" && w.mayBan() && searchEngineSlugs[bot.Slug] {
-				// Banned only once FCrDNS shows it is not the real crawler.
+				// Refused only once FCrDNS shows it is not the real crawler.
+				blocked := entry
 				w.withBotVerdict(ip, bot.Slug, func(v fcrdnsVerdict, hostname string) {
-					w.blockSearchEngineBot(ip, bot.Slug, v, hostname, details)
+					w.blockSearchEngineBot(ip, bot.Slug, v, hostname, blocked, details)
 				})
+				dealtWith = true
 			} else if bot.Action == "block" && preview {
 				// Often a visitor's own phone: the rule is about the crawler.
 				if w.botEventDue(ip, bot.Slug) {
 					details["not_banned"] = "link_preview"
 					go w.onEvent(ip, "bot_detected", "info", details)
 				}
-			} else if bot.Action == "block" && w.mayBan() {
-				w.banned[ip] = true
-				go w.onBan(ip, "bot_blocked", 1)
-				go w.onEvent(ip, "bot_detected", "warning", details)
+			} else if bot.Action == "block" {
+				dealtWith = w.refuseBot(ip, bot.Slug, &entry, details)
 			} else if allow && verifiable {
 				// An allowed crawler is trusted only once FCrDNS confirms it;
 				// an impostor is scored like any other bad request.
@@ -2713,7 +2734,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				})
 			} else if !w.botEventDue(ip, bot.Slug) {
 				// already reported this bot from this IP within the hour
-			} else if bot.Action == "log" || bot.Action == "block" {
+			} else if bot.Action == "log" {
 				go w.onEvent(ip, "bot_detected", "info", details)
 			} else if bot.Action == "monitor" {
 				// monitor — detected and logged but excluded from stats
@@ -2722,7 +2743,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				// allow, and no rDNS domains to verify it with
 				go w.onEvent(ip, "bot_crawl", "info", details)
 			}
-			if bot.Action == "block" && !preview {
+			if dealtWith {
 				return
 			}
 			botMatched = true

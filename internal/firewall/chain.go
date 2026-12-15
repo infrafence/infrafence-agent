@@ -59,7 +59,12 @@ type fwState struct {
 	userRules   [][]string // iptables args of dashboard rules, in order
 	closedPorts []int      // TCP ports closed to public sources
 	egress      []string   // IPv4 addresses the host may not reach
-	legacyDone  bool
+	// Addresses kept off the web ports and until when (webblock.go): the
+	// rules are added with the first one, and the set made then.
+	webBlocks    map[string]time.Time
+	webBlockUsed bool
+	webBlockSet  bool
+	legacyDone   bool
 
 	// What the chains looked like right after our last rebuild, as iptables
 	// prints them (it normalizes, e.g. adds /32 and -m tcp), and the desired
@@ -103,7 +108,7 @@ type fwState struct {
 	ahead map[string]string
 }
 
-var fw = &fwState{bans: map[string]banEntry{}, geo: map[string][]string{}}
+var fw = &fwState{bans: map[string]banEntry{}, geo: map[string][]string{}, webBlocks: map[string]time.Time{}}
 
 // run executes iptables with args and returns combined output.
 var run = func(name string, args ...string) (string, error) {
@@ -295,6 +300,9 @@ func (s *fwState) ensureSets() (repaired []string) {
 		if what := netSetRepair(set, cidrs, existing[set], count); what != "" {
 			repaired = append(repaired, what)
 		}
+	}
+	if what := s.ensureWebBlockSet(existing[webBlockSetName], count); what != "" {
+		repaired = append(repaired, what)
 	}
 	s.egressSetErr = s.ensureEgressSet()
 	if err := s.egressSetErr; err != nil {
@@ -948,6 +956,8 @@ func (s *fwState) resetSnapshotsLocked() {
 	s.v6Desired, s.v6Applied, s.v6FailedKey, s.v6InForce = "", nil, "", false
 	s.rawDesired, s.rawApplied, s.rawFailedKey, s.rawInForce = "", nil, "", false
 	s.legacyDone = true
+	clear(s.webBlocks)
+	s.webBlockUsed, s.webBlockSet = false, false
 }
 
 // RestoreAllowList sets the allow list saved before a restart, before Init,

@@ -60,12 +60,12 @@ func (b bootSet) args() []string {
 }
 
 // bootSetFor gives a set the type and size the agent creates it with: the
-// ban and egress sets are hash:ip (createIpsetHashIP), every other one
+// ban, egress and web block sets are hash:ip (createIpsetHashIP), every other one
 // hash:net (createIpsetHashNet; replaceNetSet swaps in a larger one when
 // it needs more room), all of family inet like every set the agent makes.
 func bootSetFor(name string) bootSet {
 	b := bootSet{name: name, typ: "hash:net", family: "inet", maxelem: netSetMax(0)}
-	if name == banSetName || name == egressSetName {
+	if name == banSetName || name == egressSetName || name == webBlockSetName {
 		b.typ, b.maxelem = "hash:ip", 65536
 	}
 	return b

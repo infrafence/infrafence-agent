@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
+	"github.com/infrafence/infrafence-agent/internal/firewall"
 	"github.com/infrafence/infrafence-agent/internal/intel"
 	"github.com/infrafence/infrafence-agent/internal/watcher"
 	"github.com/infrafence/infrafence-agent/internal/webserver"
@@ -56,6 +58,7 @@ func setDownloadedBots(webW *watcher.WebWatcher, fps []watcher.BotFingerprintInp
 			fps[i].Slug = intel.SlugOf(fps[i].Pattern)
 		}
 	}
+	intel.Recategorize(fps)
 	botState.Lock()
 	botState.downloaded = fps
 	botState.Unlock()
@@ -79,6 +82,11 @@ func setBotPolicy(webW *watcher.WebWatcher, p *api.BotPolicy) {
 	if changed {
 		log.Printf("[bots] policy: %d category and %d bot override(s)", len(pol.Categories), len(pol.Bots))
 		reapplyBots(webW)
+		// A bot allowed again is let in at once.
+		firewall.ClearWebBlocks()
+		if webW != nil {
+			webW.ForgetBotBlocks()
+		}
 	}
 }
 
@@ -100,7 +108,7 @@ func reapplyBots(webW *watcher.WebWatcher) {
 
 // blockedBotUAs returns the User-Agent patterns of bots the policy blocks,
 // for web-server-level blocking (only used when web server changes are
-// allowed; the firewall ban applies either way).
+// allowed; elsewhere webblock.go refuses the address on the web ports).
 func blockedBotUAs() []webserver.UAFingerprint {
 	botState.Lock()
 	defer botState.Unlock()
@@ -111,4 +119,33 @@ func blockedBotUAs() []webserver.UAFingerprint {
 		}
 	}
 	return out
+}
+
+// blockBotOnWeb keeps a blocked bot's address off the web ports for an hour
+// (firewall/webblock.go), except the addresses banAndReport spares.
+func blockBotOnWeb(ip string) bool {
+	if protectionDisabled() || panelAllowed(ip) || guarded(ip, "blocking a bot from") || watcher.CDNProvider(ip) != "" {
+		return false
+	}
+	if err := firewall.WebBlock(ip, time.Now().Add(watcher.BotBlockFor)); err != nil {
+		log.Printf("[bots] %s not blocked: %v", ip, err)
+		return false
+	}
+	log.Printf("[bots] %s kept off the web ports for %s", ip, watcher.BotBlockFor)
+	return true
+}
+
+// learningBans returns the bans that stay in force in Learning mode: the
+// ones a person added. ok is false, and bans is returned as is, when the
+// dashboard does not say which those are.
+func learningBans(bans []api.Ban) (manual []api.Ban, ok bool) {
+	for _, b := range bans {
+		if b.Manual == nil {
+			return bans, false
+		}
+		if *b.Manual {
+			manual = append(manual, b)
+		}
+	}
+	return manual, true
 }
