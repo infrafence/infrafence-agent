@@ -17,7 +17,7 @@ ftp_sync() { curl -s -X POST -d "$1" "$FTP_API/set-sync" >/dev/null; }
 ftp_syncs() { local n; n=$(curl -s "$FTP_API/state" | grep -o '"syncs":[0-9]*' | cut -d: -f2); echo "${n:-0}"; }
 ftp_scan_event() { curl -s "$FTP_API/state" | grep -o "{\"type\":\"port_scan\",\"severity\":\"[a-z]*\",\"source_ip\":\"$FTP_CLIENT\"[^}]*}" | tail -1; }
 ftp_banned() {
-  curl -s "$FTP_API/state" | sed -n 's/.*"bans":\(\[[^]]*\]\).*/\1/p' | grep -qF "\"$FTP_CLIENT\"" ||
+  grep -qF "\"$FTP_CLIENT\"" <<<"$(curl -s "$FTP_API/state" | sed -n 's/.*"bans":\(\[[^]]*\]\).*/\1/p')" ||
     ipset list infrafence-bans 2>/dev/null | grep -q "^$FTP_CLIENT" || iptables -S INFRAFENCE 2>/dev/null | grep -q "$FTP_CLIENT"
 }
 in_c7() { ip netns exec c7 "$@"; }
@@ -65,7 +65,7 @@ if [ -n "$ftpd" ] && [ "$curl_ftp" = yes ]; then
   # reached the journal after more than 90 s (almalinux-9, oracle-9).
   got_conf=no
   for _ in $(seq 1 180); do
-    journalctl -u infrafence-agent --no-pager | grep -q 'FTP server: .*passive ports 40000-40100' && { got_conf=yes; break; }
+    grep -q 'FTP server: .*passive ports 40000-40100' <<<"$(journalctl -u infrafence-agent --no-pager)" && { got_conf=yes; break; }
     sleep 1
   done
   journalctl -u infrafence-agent --no-pager | grep 'FTP server:' | tail -1 | sed 's/^/[agent] /'

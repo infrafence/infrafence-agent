@@ -171,7 +171,7 @@ curl -s -X POST "$API/set-sync" -d "{$CONFIG, \"threat_feed\": [{\"ip\": \"192.0
 holder=$!
 flagged=no
 for _ in $(seq 1 150); do
-  curl -s "$API/state" | grep -o '{"type":"egress_threat_match"[^}]*' | grep -q '192.0.2.3' && { flagged=yes; break; }
+  grep -q '192.0.2.3' <<<"$(curl -s "$API/state" | grep -o '{"type":"egress_threat_match"[^}]*')" && { flagged=yes; break; }
   sleep 1
 done
 kill $holder 2>/dev/null; wait $holder 2>/dev/null
@@ -197,7 +197,7 @@ if [ -d /etc/ssh/sshd_config.d ]; then
   printf 'LoginGraceTime 900\nUsePAM no\n' >"$SSHD_EXEMPT"
   /usr/sbin/sshd -T -o "PerSourcePenaltyExemptList=192.0.2.3" >/dev/null 2>&1 && echo "PerSourcePenaltyExemptList 192.0.2.3" >>"$SSHD_EXEMPT"
 fi
-if ! /usr/sbin/sshd -T 2>/dev/null | grep -qx 'logingracetime 900' || ! /usr/sbin/sshd -T 2>/dev/null | grep -qx 'usepam no'; then
+if ! grep -qx 'logingracetime 900' <<<"$(/usr/sbin/sshd -T 2>/dev/null)" || ! grep -qx 'usepam no' <<<"$(/usr/sbin/sshd -T 2>/dev/null)"; then
   # No drop-in directory read (OpenSSH 8.0 on EL 8): first line of sshd_config.
   SSHD_MAIN_SAVED=/tmp/sshd_config.fw-test
   cp -p /etc/ssh/sshd_config "$SSHD_MAIN_SAVED"
@@ -215,7 +215,7 @@ ss -tn state established 2>/dev/null | grep -q '192.0.2.1:22 *192.0.2.3:' || { s
 ip netns exec c2 ip route del 192.0.2.1/32 dev veth3 src 192.0.2.3 2>/dev/null
 if [ $flagged = yes ]; then
   regev=ok
-  curl -s "$API/state" | grep -o '{"type":"egress_threat_match"[^}]*}' | grep '192.0.2.3' | grep -q '"regular_destination":"true"' \
+  grep -q '"regular_destination":"true"' <<<"$(curl -s "$API/state" | grep -o '{"type":"egress_threat_match"[^}]*}' | grep '192.0.2.3')" \
     || { log "egress_threat_match for 192.0.2.3 without regular_destination"; regev=fail; }
   curl -s -X POST "$API/set-sync" -d '{"firewall_actions": [{"id": 109, "kind": "block_egress", "ip": "192.0.2.3"}]}' >/dev/null
   if wait_events 109 && expect 109 firewall_action_failed regular_destination && ! egress_has 192.0.2.3; then
@@ -311,7 +311,7 @@ if [ $R_EGRESS = ok ]; then
   # The login can take a while: pam_systemd waits for logind, masked in
   # the test image, until its D-Bus call times out (25 s).
   for _ in $(seq 1 60); do
-    ps -eo args | grep -qE '^sshd(-session)?: root@' && { in=yes; break; }
+    grep -qE '^sshd(-session)?: root@' <<<"$(ps -eo args)" && { in=yes; break; }
     sleep 1
   done
   if [ $in = yes ]; then
@@ -341,7 +341,7 @@ if [ -n "$sock" ]; then
 fi
 
 # ── heartbeat reports the SSH and web ports ──
-curl -s "$API/state" | grep -q '"ssh_ports":\[22' && R_HB=ok || { log "heartbeat without ssh_ports"; curl -s "$API/state" | grep -o '"last_heartbeat":.\{0,200\}'; }
+grep -q '"ssh_ports":\[22' <<<"$(curl -s "$API/state")" && R_HB=ok || { log "heartbeat without ssh_ports"; curl -s "$API/state" | grep -o '"last_heartbeat":.\{0,200\}'; }
 
 EXTRA_RESULT="${EXTRA_RESULT:-} ports=${R_PORTS} egress=${R_EGRESS} persist=${R_PERSIST} ipv6=${R_IPV6} sshsocket=${R_SSHSOCK} heartbeat_ports=${R_HB} sshguard=${R_SSHGUARD}${SSHGUARD_WHY:+ sshguard_why=$SSHGUARD_WHY} regular=${R_REGULAR}"
 [ "$R_PORTS$R_EGRESS$R_PERSIST$R_HB$R_SSHGUARD$R_REGULAR" = okokokokokok ] && [ "$R_IPV6" != fail ] && [ "$R_SSHSOCK" != fail ] || EXTRA_FAIL=1

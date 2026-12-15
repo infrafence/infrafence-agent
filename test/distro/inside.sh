@@ -4,6 +4,9 @@
 # another network namespace and checks detection, ban, blocking and a clean
 # uninstall. Prints one RESULT line; exit status 0 only if everything passed.
 set -uo pipefail
+# In this file and the ones it sources, output that can be long is captured
+# before grep -q: grep stops at the first match, the writer is then killed by
+# SIGPIPE and, with pipefail, a match counts as none.
 
 R_INSTALL=fail R_SERVICE=fail R_SCAN=fail R_DETECT=fail R_BAN=fail R_BLOCK=fail R_UNINSTALL=fail
 SOURCE=none
@@ -133,7 +136,7 @@ invalid=$(curl -s http://127.0.0.1:8080/state | grep -o '"install_invalid":[0-9]
 if grep -q '"step":"started","phase":"start"' <<<"$rep_fail" \
    && grep -q '"step":"download_failed","phase":"download","error":"Checksum mismatch"' <<<"$rep_fail" \
    && [ "$(grep -c '"step":"failed"' <<<"$rep_fail")" = 0 ] \
-   && ! curl -s http://127.0.0.1:8080/state | grep -q SECRETPART \
+   && ! grep -q SECRETPART <<<"$(curl -s http://127.0.0.1:8080/state)" \
    && grep -q '"step":"register_ok","phase":"register"' <<<"$rep_ok" \
    && grep -q '"step":"service_started","phase":"service"' <<<"$rep_ok" \
    && [ "${invalid:-1}" = 0 ]; then
@@ -153,7 +156,7 @@ for p in $(seq 1000 1029); do
   ip netns exec cl timeout 1 bash -c "</dev/tcp/203.0.113.1/$p" 2>/dev/null
 done
 for _ in $(seq 1 15); do
-  if curl -s http://127.0.0.1:8080/state | grep -q '"type":"port_scan"'; then R_SCAN=ok; break; fi
+  if grep -q '"type":"port_scan"' <<<"$(curl -s http://127.0.0.1:8080/state)"; then R_SCAN=ok; break; fi
   sleep 1
 done
 [ "$R_SCAN" = ok ] || { log "no port_scan event"; journalctl -u infrafence-agent --no-pager | grep -i portscan | tail -5; }
@@ -174,7 +177,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 if [ "$R_DETECT" = ok ]; then
-  journalctl -u infrafence-agent --no-pager | grep -q "journal" && SOURCE=journald || SOURCE=logfile
+  grep -q "journal" <<<"$(journalctl -u infrafence-agent --no-pager)" && SOURCE=journald || SOURCE=logfile
   [ -f /var/log/auth.log ] || [ -f /var/log/secure ] || SOURCE=journald
 else
   log "no ban reported; agent log:"; journalctl -u infrafence-agent --no-pager -n 40
@@ -272,7 +275,7 @@ ip6tables -S 2>/dev/null | grep -q INFRAFENCE && left="$left ip6tables"
 [ -e /var/lib/infrafence/trust-state.json ] && left="$left trust-state"
 [ -e /run/infrafence/panel.sock ] && left="$left panel-socket"
 ipset list -n 2>/dev/null | grep -q infrafence && left="$left ipset"
-systemctl list-unit-files 2>/dev/null | grep -q infrafence-agent && left="$left service"
+grep -q infrafence-agent <<<"$(systemctl list-unit-files 2>/dev/null)" && left="$left service"
 [ -e /usr/local/bin/infrafence-agent ] && left="$left binary"
 ls /etc/php/*/*/conf.d/zz-infrafence-hardening.ini /etc/php.d/zz-infrafence-hardening.ini >/dev/null 2>&1 && left="$left php-dropin"
 if [ -z "$left" ]; then R_UNINSTALL=ok; else log "left behind:$left"; fi

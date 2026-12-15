@@ -199,7 +199,7 @@ else
       diff <(echo "$theirs") <(csf_rules) | head -10
     fi
   done
-  curl -s "$API/state" | grep -q '"type":"firewall_rules_restored"' || cf event "no firewall_rules_restored event"
+  grep -q '"type":"firewall_rules_restored"' <<<"$(curl -s "$API/state")" || cf event "no firewall_rules_restored event"
 
   # ── panel coexistence ──
   out=$("$AGENT" panel coexistence --json 2>/dev/null)

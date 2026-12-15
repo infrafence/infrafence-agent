@@ -270,9 +270,9 @@ rc=$?
 hits1=$(curl -fsS $MOCK/release-hits | grep -o '"hits":[0-9]*')
 rm -rf /tmp/au-noossl
 R_SCRIPT=ok
-if [ $rc -eq 0 ] || ! echo "$out" | grep -q "openssl is needed to verify the agent's release signature" \
-   || ! echo "$out" | grep -q "Nothing was downloaded and nothing on this server was changed." \
-   || ! echo "$out" | grep -q "dnf install -y openssl" || [ "$hits0" != "$hits1" ] \
+if [ $rc -eq 0 ] || ! grep -q "openssl is needed to verify the agent's release signature" <<<"$out" \
+   || ! grep -q "Nothing was downloaded and nothing on this server was changed." <<<"$out" \
+   || ! grep -q "dnf install -y openssl" <<<"$out" || [ "$hits0" != "$hits1" ] \
    || ls -d /tmp/infrafence-audit* /var/tmp/infrafence-audit* /dev/shm/infrafence-audit* >/dev/null 2>&1; then
   R_SCRIPT=fail; log "without openssl (exit $rc, release requests $hits0 -> $hits1):"; echo "$out" | tail -12
 fi
@@ -296,11 +296,11 @@ command -v dash >/dev/null && shells="$shells dash"
 for shell in $shells; do
   out=$(RELEASE_BASE=$MOCK/releases WEB_LOG_PATH=/tmp/au-access.log timeout 120 "$shell" -s -- --no-upload </tmp/au-test-audit.sh 2>&1)
   rc=$?
-  if [ $rc -ne 0 ] || ! echo "$out" | grep -q "$VERIFIED" \
-     || ! echo "$out" | grep -q "Note: using a non-default release base (RELEASE_BASE): $MOCK/releases" \
-     || echo "$out" | grep -q "non-default upload URL" \
-     || ! echo "$out" | grep -q "Nothing was sent (--no-upload)." \
-     || ! echo "$out" | grep -q '"schema": 1' \
+  if [ $rc -ne 0 ] || ! grep -q "$VERIFIED" <<<"$out" \
+     || ! grep -q "Note: using a non-default release base (RELEASE_BASE): $MOCK/releases" <<<"$out" \
+     || grep -q "non-default upload URL" <<<"$out" \
+     || ! grep -q "Nothing was sent (--no-upload)." <<<"$out" \
+     || ! grep -q '"schema": 1' <<<"$out" \
      || ls -d /tmp/infrafence-audit* /var/tmp/infrafence-audit* /dev/shm/infrafence-audit* >/dev/null 2>&1; then
     R_SCRIPT=fail; log "audit.sh with $shell (exit $rc):"; echo "$out" | tail -20
   fi
@@ -311,11 +311,11 @@ done
 out=$(RELEASE_BASE=$MOCK/releases INFRAFENCE_AUDIT_URL=$MOCK/api/v1/audit/report timeout 120 sh -s </tmp/au-test-audit.sh 2>&1)
 rc=$?
 state=$(curl -fsS $MOCK/audit-state)
-if [ $rc -eq 0 ] && echo "$out" | grep -q "Your report: $MOCK/tools/server-audit/r#Tk7p3QxV9mZr2LcY8bNw4HsJ6aDf1GeK5uQo" \
-   && echo "$out" | grep -q "Everything that is sent to $MOCK/api/v1/audit/report" \
-   && echo "$out" | grep -q "Note: using a non-default upload URL (INFRAFENCE_AUDIT_URL): $MOCK/api/v1/audit/report" \
-   && ! echo "$out" | grep -q "Uploading in 5 s" \
-   && echo "$state" | grep -q '"reports":1' && echo "$state" | grep -q '"invalid":0'; then
+if [ $rc -eq 0 ] && grep -q "Your report: $MOCK/tools/server-audit/r#Tk7p3QxV9mZr2LcY8bNw4HsJ6aDf1GeK5uQo" <<<"$out" \
+   && grep -q "Everything that is sent to $MOCK/api/v1/audit/report" <<<"$out" \
+   && grep -q "Note: using a non-default upload URL (INFRAFENCE_AUDIT_URL): $MOCK/api/v1/audit/report" <<<"$out" \
+   && ! grep -q "Uploading in 5 s" <<<"$out" \
+   && grep -q '"reports":1' <<<"$state" && grep -q '"invalid":0' <<<"$state"; then
   # What the mock received is a valid report too.
   curl -fsS $MOCK/audit-last >/tmp/au-uploaded.json
   /distro/auditcheck -report /tmp/au-uploaded.json -forbid "$host,$addrs" && R_UPLOAD=ok
@@ -328,7 +328,7 @@ out=$(RELEASE_BASE=$MOCK/releases timeout 120 sh -s -- --no-upload </tmp/au-test
 rc=$?
 curl -fsS "$MOCK/checksum?mode=ok" >/dev/null
 R_BADSIG=ok
-if [ $rc -eq 0 ] || ! echo "$out" | grep -q "checksum mismatch" || echo "$out" | grep -q '"schema"' \
+if [ $rc -eq 0 ] || ! grep -q "checksum mismatch" <<<"$out" || grep -q '"schema"' <<<"$out" \
    || ls -d /tmp/infrafence-audit* >/dev/null 2>&1; then
   R_BADSIG=fail; log "bad checksum accepted (exit $rc):"; echo "$out" | tail -10
 fi
@@ -336,7 +336,7 @@ fi
 if command -v openssl >/dev/null; then
   out=$(RELEASE_BASE=$MOCK/releases timeout 120 sh -s -- --no-upload </distro/audit.sh 2>&1)
   rc=$?
-  if [ $rc -eq 0 ] || ! echo "$out" | grep -q "release signature is not valid" || echo "$out" | grep -q '"schema"' \
+  if [ $rc -eq 0 ] || ! grep -q "release signature is not valid" <<<"$out" || grep -q '"schema"' <<<"$out" \
      || ls -d /tmp/infrafence-audit* >/dev/null 2>&1; then
     R_BADSIG=fail; log "bad signature accepted (exit $rc):"; echo "$out" | tail -10
   fi
@@ -346,7 +346,7 @@ fi
 if command -v setpriv >/dev/null; then
   out=$(setpriv --reuid=65534 --regid=65534 --clear-groups sh -s </distro/audit.sh 2>&1)
   rc=$?
-  if [ $rc -eq 1 ] && echo "$out" | grep -q "The audit needs root: it reads the authentication logs"; then
+  if [ $rc -eq 1 ] && grep -q "The audit needs root: it reads the authentication logs" <<<"$out"; then
     R_NONROOT=ok
   else
     log "non-root (exit $rc):"; echo "$out" | tail -5
