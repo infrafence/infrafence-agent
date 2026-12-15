@@ -206,12 +206,18 @@ func (s *fwState) ensureWebBlockSet(exists bool, count func(string) (int, bool))
 			return ""
 		}
 	}
-	s.webBlockSet = true
 	if len(ips) > 0 {
 		if err := refillSet(webBlockSetName, ips); err != nil {
+			if first {
+				// A set of another type under our name, in use: nobody
+				// would be blocked.
+				s.failWebBlocksLocked(err)
+				return ""
+			}
 			log.Printf("[firewall] web block set: %v", err)
 		}
 	}
+	s.webBlockSet = true
 	if first {
 		return ""
 	}
