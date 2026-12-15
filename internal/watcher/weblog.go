@@ -2648,6 +2648,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	// injection and login brute force rules below: its User-Agent is the
 	// client's own claim.
 	botMatched := false
+	crawler := false // its requests are left out of the 4xx rules below
 	for i := range w.botFingerprints {
 		bot := &w.botFingerprints[i]
 		if bot.lit != "" && !strings.Contains(uaLower, bot.lit) {
@@ -2669,12 +2670,23 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				"bot_action":   bot.Action,
 			})
 			_, verifiable := knownBotDomains[bot.Slug]
+			preview := isLinkPreview(bot.Slug, entry.userAgent)
+			if preview {
+				verifiable = false
+				details["link_preview"] = "true"
+			}
 			allow := bot.Action != "block" && bot.Action != "log" && bot.Action != "monitor"
 			if bot.Action == "block" && w.mayBan() && searchEngineSlugs[bot.Slug] {
 				// Banned only once FCrDNS shows it is not the real crawler.
 				w.withBotVerdict(ip, bot.Slug, func(v fcrdnsVerdict, hostname string) {
 					w.blockSearchEngineBot(ip, bot.Slug, v, hostname, details)
 				})
+			} else if bot.Action == "block" && preview {
+				// Often a visitor's own phone: the rule is about the crawler.
+				if w.botEventDue(ip, bot.Slug) {
+					details["not_banned"] = "link_preview"
+					go w.onEvent(ip, "bot_detected", "info", details)
+				}
 			} else if bot.Action == "block" && w.mayBan() {
 				w.banned[ip] = true
 				go w.onBan(ip, "bot_blocked", 1)
@@ -2696,10 +2708,12 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				// allow, and no rDNS domains to verify it with
 				go w.onEvent(ip, "bot_crawl", "info", details)
 			}
-			if bot.Action == "block" {
+			if bot.Action == "block" && !preview {
 				return
 			}
 			botMatched = true
+			// Naming Facebook is not enough: the address must be Meta's.
+			crawler = !preview && (len(knownBotNetworks[bot.Slug]) == 0 || inBotNetwork(ip, bot.Slug))
 			break
 		}
 	}
@@ -2792,7 +2806,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 		return
 	}
 
-	if botMatched && entry.method != "POST" {
+	if crawler && entry.method != "POST" {
 		return // a crawler's requests (404s among them) are not counted
 	}
 
