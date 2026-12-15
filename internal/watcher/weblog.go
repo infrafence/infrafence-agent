@@ -1939,9 +1939,10 @@ func (w *WebWatcher) tailWithContext(ctx context.Context, logPath string) error 
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
 	fi, err := f.Stat()
+	// Each read opens the file again: kept open, this one would hold the disk
+	// space of the log after it is rotated and deleted.
+	f.Close()
 	if err != nil {
 		return err
 	}
