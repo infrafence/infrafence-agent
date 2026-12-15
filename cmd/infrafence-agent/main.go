@@ -329,72 +329,18 @@ func runAgent() {
 
 	// Start ModSecurity audit log watcher (auto-detects audit log path)
 	if auditWatcher := modsecurity.NewAuditLogWatcher(func(entry modsecurity.AuditEntry) {
-		attackCat := entry.AttackCategory()
-		eventType := modsecurity.MapAttackToEventType(attackCat)
-		severity := modsecurity.MapSeverityToInfraFence(entry.HighestSeverity())
+		ev := modsecEvent(entry)
+		blocked := entry.Blocked()
+		log.Printf("[modsec-audit] %s from %s: %s (rules: %s, blocked: %t)", ev.Type, entry.SourceIP, ev.Details["attack_type"], ev.Details["rule_ids"], blocked)
 
-		// Collect rule IDs and messages for details
-		var ruleIDs, ruleMsgs []string
-		for _, r := range entry.Rules {
-			if r.ID != "" {
-				ruleIDs = append(ruleIDs, r.ID)
-			}
-			if r.Msg != "" {
-				ruleMsgs = append(ruleMsgs, r.Msg)
-			}
+		// Record IP in dedup so the web log watcher skips this IP for 30s.
+		// Not for a request let through: it must not hide what the log rules find.
+		if blocked {
+			modsecDedup.Record(entry.SourceIP)
 		}
 
-		details := map[string]string{
-			"source":      "modsecurity",
-			"attack_type": attackCat,
-			"rule_ids":    strings.Join(ruleIDs, ","),
-			"uri":         entry.URI,
-			"action":      entry.Action,
-			"engine_mode": entry.EngineMode,
-		}
-		if rs := entry.Ruleset(); rs != "" {
-			details["waf_ruleset"] = rs
-		}
-		if entry.Host != "" {
-			details["domain"] = entry.Host
-		}
-		if entry.Method != "" {
-			details["method"] = entry.Method
-		}
-		if entry.StatusCode != "" {
-			details["status_code"] = entry.StatusCode
-		}
-		if len(ruleMsgs) > 0 {
-			msg := strings.Join(ruleMsgs, "; ")
-			if len(msg) > 500 {
-				msg = msg[:500]
-			}
-			details["rule_messages"] = msg
-		}
-		if entry.UserAgent != "" {
-			details["user_agent"] = entry.UserAgent
-		}
-		// The CVE the request tried to exploit, when a matched rule is about one.
-		if cves := entry.CVEs(); len(cves) > 0 {
-			details["cve"] = cves[0]
-			if len(cves) > 1 {
-				details["cves"] = strings.Join(cves, ",")
-			}
-		}
-
-		log.Printf("[modsec-audit] %s from %s: %s (rules: %s)", eventType, entry.SourceIP, attackCat, strings.Join(ruleIDs, ","))
-
-		// Record IP in dedup so the web log watcher skips this IP for 30s
-		modsecDedup.Record(entry.SourceIP)
-
-		if err := apiClient.ReportEvents([]api.EventRequest{{
-			Type:       eventType,
-			Severity:   severity,
-			SourceIP:   entry.SourceIP,
-			Details:    details,
-			OccurredAt: time.Now().UTC().Format(time.RFC3339),
-		}}); err != nil {
-			log.Printf("[modsec-audit] failed to report %s: %v", eventType, err)
+		if err := apiClient.ReportEvents([]api.EventRequest{ev}); err != nil {
+			log.Printf("[modsec-audit] failed to report %s: %v", ev.Type, err)
 		}
 	}); auditWatcher != nil {
 		go auditWatcher.Run()

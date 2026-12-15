@@ -131,7 +131,7 @@ About 1,500 bots recognized from public lists updated daily ([crawler-user-agent
 - For Apache with mod_security2: 13 rules (SQL injection, XSS, RCE, SSRF, path traversal, Shellshock, Log4Shell, Spring4Shell, scanner blocking), blocking on the first request
 - Safe: if Apache's configuration test fails, the change is rolled back
 - A block by a virtual patch, or by a rule tagged with a CVE, is reported with that CVE (`cve`, and `cves` when several), so the dashboard can tell which vulnerabilities are being attacked
-- An existing ModSecurity audit log is read too: OWASP CRS and Comodo WAF (cPanel) matches are reported by attack type (SQL injection, XSS, RCE, path traversal...); a Comodo rule whose message names no known attack stays `unknown`
+- An existing ModSecurity audit log is read too: OWASP CRS and Comodo WAF (cPanel) matches are reported by attack type (SQL injection, XSS, RCE, path traversal...); a Comodo rule whose message names no known attack stays `unknown`. Only requests ModSecurity stopped count as blocks: an attack it only logged is reported as `info`, and a rule that only tracks traffic is not reported
 
 ### Outbound and DNS threat detection
 - **Outbound connections** to IPs on public threat-intelligence lists, downloaded by each server once a day (known-hijacked netblocks, the Emerging Threats compromised-hosts list)
