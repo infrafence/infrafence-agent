@@ -108,16 +108,18 @@ func TestRealGooglebotAllowed(t *testing.T) {
 	}
 }
 
-func TestBlockedGooglebotOnlyImpostorBanned(t *testing.T) {
+func TestBlockedGooglebotOnlyImpostorRefused(t *testing.T) {
 	w, rec := newBotWatcher(t, "block")
+	refused := make(chan string, 10)
+	w.SetOnBotBlock(func(ip string) string { refused <- ip; return "" })
 	w.processLine("/var/log/nginx/access.log", googlebotLine("66.249.66.1"))
 	w.processLine("/var/log/nginx/access.log", googlebotLine("203.0.113.50"))
 	w.processLine("/var/log/nginx/access.log", googlebotLine("203.0.113.60"))
 	waitFor(t, func() bool { e, _ := rec.snapshot(); return len(e) == 3 })
 	time.Sleep(50 * time.Millisecond)
 	e, b := rec.snapshot()
-	if len(b) != 1 || b[0] != "203.0.113.50 bot_blocked" {
-		t.Fatalf("bans %v (events %v)", b, e)
+	if len(b) != 0 || len(refused) != 1 || <-refused != "203.0.113.50" {
+		t.Fatalf("bans %v, want only the impostor refused (events %v)", b, e)
 	}
 	want := map[string]bool{
 		"66.249.66.1 bot_detected verified=true not_banned=verified_crawler":    true,

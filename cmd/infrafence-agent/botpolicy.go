@@ -3,10 +3,14 @@ package main
 import (
 	"encoding/json"
 	"log"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
+	"github.com/infrafence/infrafence-agent/internal/firewall"
 	"github.com/infrafence/infrafence-agent/internal/intel"
+	"github.com/infrafence/infrafence-agent/internal/uapattern"
 	"github.com/infrafence/infrafence-agent/internal/watcher"
 	"github.com/infrafence/infrafence-agent/internal/webserver"
 )
@@ -56,6 +60,7 @@ func setDownloadedBots(webW *watcher.WebWatcher, fps []watcher.BotFingerprintInp
 			fps[i].Slug = intel.SlugOf(fps[i].Pattern)
 		}
 	}
+	intel.Recategorize(fps)
 	botState.Lock()
 	botState.downloaded = fps
 	botState.Unlock()
@@ -79,6 +84,11 @@ func setBotPolicy(webW *watcher.WebWatcher, p *api.BotPolicy) {
 	if changed {
 		log.Printf("[bots] policy: %d category and %d bot override(s)", len(pol.Categories), len(pol.Bots))
 		reapplyBots(webW)
+		// A bot allowed again is let in at once.
+		firewall.ClearWebBlocks()
+		if webW != nil {
+			webW.ForgetBotBlocks()
+		}
 	}
 }
 
@@ -100,15 +110,66 @@ func reapplyBots(webW *watcher.WebWatcher) {
 
 // blockedBotUAs returns the User-Agent patterns of bots the policy blocks,
 // for web-server-level blocking (only used when web server changes are
-// allowed; the firewall ban applies either way).
+// allowed; elsewhere webblock.go refuses the address on the web ports).
 func blockedBotUAs() []webserver.UAFingerprint {
 	botState.Lock()
 	defer botState.Unlock()
 	var out []webserver.UAFingerprint
 	for _, fp := range botState.effective {
-		if fp.Action == "block" {
+		if fp.Action == "block" && !inAllowedName(fp, botState.effective) {
 			out = append(out, webserver.UAFingerprint{Pattern: fp.Pattern, IsRegex: fp.IsRegex})
 		}
 	}
 	return out
+}
+
+// inAllowedName: a longer name that is not blocked holds fp's ("Code" in
+// "Claude-Code"). The agent looks for the longer one first, the web server
+// for each on its own: it would refuse both, so fp is left to the agent.
+func inAllowedName(fp watcher.BotFingerprintInput, all []watcher.BotFingerprintInput) bool {
+	if fp.IsRegex {
+		return false
+	}
+	name := strings.ToLower(fp.Pattern)
+	for _, o := range all {
+		if o.Action != "block" && len(o.Name) > len(name) && uapattern.HasName(strings.ToLower(o.Name), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// blockBotOnWeb keeps a blocked bot's address off the web ports for an hour
+// (firewall/webblock.go), except the addresses banAndReport spares.
+func blockBotOnWeb(ip string) (whyNot string) {
+	if protectionDisabled() || panelAllowed(ip) || guarded(ip, "blocking a bot from") || watcher.CDNProvider(ip) != "" {
+		return "protected"
+	}
+	prot.Lock()
+	learning := prot.settings.MonitorMode
+	prot.Unlock()
+	if learning {
+		return "detect_only" // changed while this was on its way
+	}
+	if err := firewall.WebBlock(ip, time.Now().Add(watcher.BotBlockFor)); err != nil {
+		log.Printf("[bots] %s not blocked: %v", ip, err)
+		return "firewall_error"
+	}
+	log.Printf("[bots] %s kept off the web ports for %s", ip, watcher.BotBlockFor)
+	return ""
+}
+
+// learningBans returns the bans that stay in force in Learning mode: the
+// ones a person added. ok is false, and bans is returned as is, when the
+// dashboard does not say which those are.
+func learningBans(bans []api.Ban) (manual []api.Ban, ok bool) {
+	for _, b := range bans {
+		if b.Manual == nil {
+			return bans, false
+		}
+		if *b.Manual {
+			manual = append(manual, b)
+		}
+	}
+	return manual, true
 }

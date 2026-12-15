@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -311,6 +312,110 @@ func TestFirewallIntegration(t *testing.T) {
 			sh(t, "ipset destroy "+banSetName+" 2>/dev/null || (iptables -F "+chainName+" && iptables -t raw -F "+rawChainName+" && ipset destroy "+banSetName+")")
 			if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "set:"+banSetName) {
 				t.Errorf("destroyed ban set not recreated: %v", res.Repairs)
+			}
+		})
+	}
+
+	t.Run("a blocked bot loses the web ports only", func(t *testing.T) {
+		_ = UnbanIP(clientIP)
+		web, err := net.Listen("tcp", hostIP+":80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer web.Close()
+		canWeb := func() bool {
+			return exec.Command("bash", "-c",
+				fmt.Sprintf("ip netns exec cl timeout 2 bash -c 'exec 3<>/dev/tcp/%s/80'", hostIP)).Run() == nil
+		}
+		if !canWeb() || !canConnect() {
+			t.Fatal("setup: the client should reach both ports")
+		}
+		block := func() {
+			t.Helper()
+			if err := WebBlock(clientIP, time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			if canWeb() {
+				t.Fatalf("a blocked bot reaches port 80:\n%s", sh(t, "iptables -S "+portsChainName))
+			}
+			if !canConnect() {
+				t.Fatal("a blocked bot lost another port")
+			}
+		}
+		block()
+		// The host's own request to the blocked address is answered.
+		srv := exec.Command("ip", "netns", "exec", "cl", "bash", "-c", "exec 3<>/dev/null; perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>80,Listen=>5,ReuseAddr=>1) or die; while($c=$s->accept){print $c \"ok\";close $c}'")
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		answered := false
+		for range 20 {
+			if answered = exec.Command("bash", "-c", "timeout 2 bash -c 'exec 3<>/dev/tcp/"+clientIP+"/80'").Run() == nil; answered {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_ = srv.Process.Kill()
+		_ = srv.Wait()
+		if !answered {
+			t.Error("the host cannot reach a blocked address on port 80")
+		}
+		if IsBanned(clientIP) {
+			t.Error("a blocked bot counts as banned")
+		}
+		if res := mustEnsure(t); len(res.Repairs) != 0 {
+			t.Errorf("repairs with nothing wrong: %v", res.Repairs)
+		}
+		if ipset {
+			sh(t, "ipset flush "+webBlockSetName)
+			if res := mustEnsure(t); len(res.Repairs) != 1 || canWeb() {
+				t.Errorf("flushed set not filled again: %v", res.Repairs)
+			}
+		}
+		SetAllowList([]string{clientIP})
+		if !canWeb() {
+			t.Error("an allow-listed client is blocked")
+		}
+		SetAllowList(nil)
+		if n := ExpireWebBlocks(time.Now()); n != 0 || canWeb() {
+			t.Errorf("let in before its time (%d)", n)
+		}
+		if n := ExpireWebBlocks(time.Now().Add(2 * time.Hour)); n != 1 || !canWeb() {
+			t.Errorf("not let in at its end (%d)", n)
+		}
+		block()
+		ClearWebBlocks()
+		if !canWeb() {
+			t.Error("not let in by ClearWebBlocks")
+		}
+	})
+
+	if ipset {
+		t.Run("closed ports survive a web block the firewall refuses", func(t *testing.T) {
+			if _, err := SetPortsEgress([]int{8080}, nil); err != nil {
+				t.Fatal(err)
+			}
+			// A set of another type under our name, held by a rule.
+			fw.Lock()
+			fw.webBlockUsed, fw.webBlockSet = false, false
+			fw.Unlock()
+			mustEnsure(t)
+			sh(t, "ipset destroy "+webBlockSetName+" 2>/dev/null; ipset create "+webBlockSetName+" bitmap:port range 1-100 && iptables -N holdset && iptables -A holdset -p tcp -m set --match-set "+webBlockSetName+" src -j RETURN")
+			err := WebBlock(clientIP, time.Now().Add(time.Hour))
+			t.Logf("WebBlock: %v", err)
+			if err == nil {
+				t.Error("a refused web block reported as done")
+			}
+			mustEnsure(t)
+			if canConnect() {
+				t.Error("the closed port opened")
+			}
+			sh(t, "iptables -F holdset && iptables -X holdset && ipset destroy "+webBlockSetName)
+			fw.Lock()
+			fw.webBlockFailedAt = time.Time{}
+			fw.Unlock()
+			if _, err := SetPortsEgress(nil, nil); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

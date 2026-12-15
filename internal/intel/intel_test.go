@@ -167,3 +167,40 @@ func TestBotListKey(t *testing.T) {
 		t.Error("a short list is not a change refusal")
 	}
 }
+
+func TestAssistantsAreNotCrawlers(t *testing.T) {
+	crawlers := []watcher.BotFingerprintInput{
+		{Slug: "chatgpt-user", Name: "ChatGPT-User", Pattern: "ChatGPT-User", IsRegex: true, Category: "ai-crawler", Action: "log"},
+		{Slug: "gptbot", Name: "GPTBot", Pattern: "GPTBot", IsRegex: true, Category: "ai-crawler", Action: "log"},
+	}
+	ai, err := ParseAIRobots([]byte(`{
+		"GPTBot":{"function":"Scrapes data to train OpenAI's products."},
+		"Code":{"function":"AI Coding Agents"},
+		"Claude-Code":{"function":"AI Coding Agents"},
+		"Claude-User":{"function":"AI Assistants"},
+		"Claude-Web":{"function":"Undocumented AI Agents"},
+		"Crawl4AI":{"function":"Undocumented AI Agents"},
+		"MistralAI-User/1.0":{"function":"Takes action based on user prompts."},
+		"CledaraBot":{"function":"AI Agents"},
+		"Bytespider":{"function":"LLM training."},
+		"meta-externalagent":{"function":["not","text"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ai[len(ai)-1].Name != "Code" {
+		t.Errorf("the shortest name is not last: %v", ai)
+	}
+	want := map[string]string{
+		"chatgpt-user": AIAssistant, "gptbot": "ai-crawler", "code": AIAssistant, "claude-code": AIAssistant,
+		"claude-user": AIAssistant, "claude-web": AIAssistant, "crawl4ai": "ai-crawler", "mistralai-user": AIAssistant,
+		"cledarabot": "ai-crawler", "bytespider": "ai-crawler", "meta-externalagent": "ai-crawler",
+	}
+	for _, fp := range MergeBots(crawlers, ai) {
+		if fp.Category != want[fp.Slug] || fp.Action != "log" {
+			t.Errorf("%s: %s %s, want %s log", fp.Slug, fp.Category, fp.Action, want[fp.Slug])
+		}
+	}
+	if crawlers[0].Category != "ai-crawler" {
+		t.Error("MergeBots changed its input")
+	}
+}

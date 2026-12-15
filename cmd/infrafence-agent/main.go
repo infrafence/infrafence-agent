@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -303,6 +304,7 @@ func runAgent() {
 	loadFirewallState()
 	egressDestinations.Store(monitor.NewDestinationLog(egressDestPath))
 	loadSSHLoginHistory()
+	loadCustomerLogins()
 	// Regular clients of the database/admin ports, before any close request
 	// is checked (dbclients.go).
 	startDBClients(currentAPIClient.Load, version)
@@ -404,6 +406,9 @@ func runAgent() {
 	// last 30 days is not banned (sshlogins.go).
 	w.SetLoginGuard(noteLoginLine, guardReason)
 	guessedLogin = w.GuessedLogin
+	// One with a recent customer login is not banned at the first suspicion
+	// (customerlogins.go).
+	w.SetSpare(customerSpare)
 	// The SSH logins of the last 30 days, before the first sync and the
 	// detectors start (on the first run; later runs read the saved list).
 	startSSHLoginHistory(apiClient)
@@ -504,6 +509,7 @@ func runAgent() {
 				}
 			},
 		)
+		webW.SetOnBotBlock(blockBotOnWeb)
 		webW.SetCheckIP(func(ip string) string {
 			cc, blocked := geo.IsBlocked(ip)
 			if blocked {
@@ -532,6 +538,7 @@ func runAgent() {
 			_, sshLogin := sshLoginGuard(ip)
 			return sshLogin
 		})
+		webW.SetSpare(customerSpare)
 		// Periodically clean up expired IP scores (every 5 minutes)
 		go func() {
 			ticker := time.NewTicker(5 * time.Minute)
@@ -587,6 +594,7 @@ func runAgent() {
 				}
 				return ""
 			})
+			mailW.SetLoginHooks(customerLoginHooks())
 			log.Printf("[mailwatcher] mail service detected")
 		}
 	} else {
@@ -618,6 +626,7 @@ func runAgent() {
 			})
 			// Regular and declared clients are never banned (dbclients.go).
 			dbW.SetKnownClient(knownDBClient)
+			dbW.SetSpare(customerSpare)
 			log.Printf("[dbwatcher] database service detected")
 		}
 	} else {
@@ -647,6 +656,7 @@ func runAgent() {
 				}
 				return ""
 			})
+			ftpW.SetLoginHooks(customerLoginHooks())
 			log.Printf("[ftpwatcher] FTP service detected")
 		}
 	} else {
@@ -796,6 +806,7 @@ func runAgent() {
 	// Import existing iptables rules on first startup
 	go importExistingRules(apiClient)
 
+	startCustomerLogins(mailW != nil || ftpW != nil)
 	go w.Run()
 	if webW != nil {
 		go webW.Run()
@@ -1146,6 +1157,7 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		if webW != nil {
 			webW.SetMonitorMode(true)
 		}
+		firewall.ClearWebBlocks()
 		noteSuspendedSync()
 		// Nothing new is dropped while suspended: no raw-table early drop.
 		firewall.SetEarlyDrop(false)
@@ -1271,7 +1283,14 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 	// Kept for a restart while the dashboard can't be reached (protstate.go).
 	noteSyncedSettings(dashboardIPs, wlCIDRs, blockedCountries, sync.Config.MonitorMode, sync.Config.BFThreshold, sync.Config.BFWindow)
 
-	// Apply bans (skipped in monitor mode). Bans lifted from a hosting panel
+	if sync.Config.MonitorMode {
+		firewall.ClearWebBlocks()
+		if webW != nil {
+			webW.ForgetBotBlocks()
+		}
+	}
+
+	// Apply bans. Bans lifted from a hosting panel
 	// are left out on this server only, for at most 30 days (panelstate.go).
 	sync.Bans = panelFilterBans(sync.Bans)
 	// Bans already expired here are not applied again (they were lifted
@@ -1281,19 +1300,25 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 	// the dashboard's SSH service users' logins excepted.
 	applySSHServiceUsers(sync.Config.SSHServiceUsers)
 	sync.Bans = guardBans(sync.Bans)
+	// Learning suspends the automatic bans: the cleanup below lifts them,
+	// and the first sync back in Protection applies those still active.
+	manualOnly := false
+	if sync.Config.MonitorMode {
+		sync.Bans, manualOnly = learningBans(sync.Bans)
+	}
 	activeBanIPs := make(map[string]bool, len(sync.Bans))
 	banIPs := make([]string, 0, len(sync.Bans))
 	for _, b := range sync.Bans {
 		activeBanIPs[b.IPAddress] = true
 		banIPs = append(banIPs, b.IPAddress)
 	}
-	if !sync.Config.MonitorMode {
+	if !sync.Config.MonitorMode || manualOnly {
 		firewall.ApplyBans(banExpiries(sync.Bans))
 	}
 	// Refused by ModSecurity too (visitors behind a proxy/CDN).
 	if modsecEngine != nil {
 		modsecIPs := banIPs
-		if sync.Config.MonitorMode {
+		if sync.Config.MonitorMode && !manualOnly {
 			modsecIPs = nil
 		}
 		modsecSetBans(modsecIPs)
@@ -1405,7 +1430,10 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		}
 		// Virtual patches right after: they need the ModSecurity setup.
 		go func(vps []api.VirtualPatchRequest, monitorMode bool) {
-			applyWebserverChanges(client, wsType, uaFps)
+			refused := applyWebserverChanges(client, wsType, uaFps)
+			if webW != nil {
+				webW.SetBotsRefusedByWebServer(refused)
+			}
 			if len(vps) > 0 {
 				applyVirtualPatches(client, wsType, monitorMode, vps)
 			}
@@ -2375,6 +2403,9 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 	intelState.Unlock()
 	applyThreatIntel()
 	setDownloadedBots(webW, bots)
+	if !slices.ContainsFunc(bots, func(b watcher.BotFingerprintInput) bool { return b.Category == intel.AIAssistant }) {
+		botsAt = time.Time{} // cached by an agent older than 1.0.48: download it now
+	}
 	// The last list refused only for its change, and how many days in a row.
 	refusedKey, refusedDays := "", 0
 
@@ -2857,6 +2888,9 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 	}
 	if guarded(ip, "banning") {
 		return // an SSH login in the last 30 days (sshlogins.go)
+	}
+	if customerSpare(ip, reason) != nil {
+		return // a recent customer login (customerlogins.go)
 	}
 	if cdn := watcher.CDNProvider(ip); cdn != "" && source == "webwatcher" {
 		// A CDN edge relays many visitors' requests (internal/watcher):

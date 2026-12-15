@@ -73,7 +73,7 @@ if wait_event 201 && wait_event 204; then
     && grep -q '"clients":"192.0.2.2"' <<<"$(fw_event 201)" || { log "201: $(fw_event 201)"; ok=fail; }
   closed 5432 && { log "5432 closed although 192.0.2.2 is a regular client"; ok=fail; }
   if grep -q '"reason":"regular_clients"' <<<"$(fw_event 204)" && grep -q '"clients":"198.51.100.0/24"' <<<"$(fw_event 204)" && ! closed 3306; then
-    curl -s "$API/state" | grep -q '"entry":"198.51.100.0/24"' && R_DBDECLARED=ok || log "declared hosts not reported"
+    grep -q '"entry":"198.51.100.0/24"' <<<"$(curl -s "$API/state")" && R_DBDECLARED=ok || log "declared hosts not reported"
   else
     log "204: $(fw_event 204)"
   fi

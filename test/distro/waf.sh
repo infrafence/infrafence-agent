@@ -12,7 +12,7 @@ set_sync() { curl -s -X POST -d "$1" "$api/set-sync" >/dev/null; }
 # (details keys come sorted, so KEY is found before any nested braces).
 wait_event() {
   for _ in $(seq 1 "$4"); do
-    curl -s "$api/state" | grep -o "{\"type\":\"$1\"[^}]*" | grep -qF "\"$2\":\"$3\"" && return 0
+    grep -qF "\"$2\":\"$3\"" <<<"$(curl -s "$api/state" | grep -o "{\"type\":\"$1\"[^}]*")" && return 0
     sleep 1
   done
   return 1
@@ -34,7 +34,7 @@ else
 fi
 mkdir -p /var/www/html && echo ok >/var/www/html/index.html
 modsec=no
-{ apachectl -M 2>/dev/null || httpd -M 2>/dev/null; } | grep -q security2_module && curl -s -o /dev/null http://127.0.0.1/ && modsec=yes
+grep -q security2_module <<<"$(apachectl -M 2>/dev/null || httpd -M 2>/dev/null)" && curl -s -o /dev/null http://127.0.0.1/ && modsec=yes
 log "apache with modsecurity: $modsec"
 
 # Log4Shell, obfuscated so only the virtual patch (not the static rules) matches.
@@ -57,10 +57,10 @@ if [ "$modsec" = yes ]; then
     log "vpatch: before=$before applied=$applied"
     # The block is reported with the CVE of the patch (from the audit log, when
     # the distribution's ModSecurity writes one the agent watches).
-    if journalctl -u infrafence-agent --no-pager | grep -q '\[modsec-audit\] watching'; then
+    if grep -q '\[modsec-audit\] watching' <<<"$(journalctl -u infrafence-agent --no-pager)"; then
       R_VPATCH_CVE=fail
       for _ in $(seq 1 30); do
-        curl -s "$api/state" | grep -o '"details":{[^}]*' | grep -F '"source":"modsecurity"' | grep -qF '"cve":"CVE-2021-44228"' &&
+        grep -qF '"cve":"CVE-2021-44228"' <<<"$(curl -s "$api/state" | grep -o '"details":{[^}]*' | grep -F '"source":"modsecurity"')" &&
           { R_VPATCH_CVE=ok; break; }
         sleep 1
       done

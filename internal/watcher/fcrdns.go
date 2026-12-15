@@ -347,22 +347,17 @@ func (w *WebWatcher) withBotVerdict(ip, slug string, fn func(fcrdnsVerdict, stri
 }
 
 // blockSearchEngineBot applies a "block" rule to a search engine crawler:
-// an impostor is banned, the real crawler (and one DNS could not decide)
-// is not. Must be called with w.mu held.
-func (w *WebWatcher) blockSearchEngineBot(ip, slug string, v fcrdnsVerdict, hostname string, details map[string]string) {
+// an impostor is refused (refuseBot), the real crawler (and one DNS could
+// not decide) is not. Must be called with w.mu held.
+func (w *WebWatcher) blockSearchEngineBot(ip, slug string, v fcrdnsVerdict, hostname string, entry accessLogEntry, details map[string]string) {
 	d := maps.Clone(details)
 	if hostname != "" {
 		d["fcrdns_hostname"] = hostname
 	}
 	switch v {
 	case fcrdnsImpostor:
-		if w.banned[ip] {
-			return
-		}
 		d["fcrdns_verified"] = "false"
-		w.banned[ip] = true
-		go w.onBan(ip, "bot_blocked", 1)
-		go w.onEvent(ip, "bot_detected", "warning", d)
+		w.refuseBot(ip, slug, &entry, d)
 	case fcrdnsVerified:
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "true"

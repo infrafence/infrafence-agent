@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -152,11 +153,62 @@ func FetchThreatFeeds(ctx context.Context) ([]api.ThreatEntry, []error) {
 
 // ── Bot fingerprints ────────────────────────────────────────────────────
 
+// AIAssistant is the category of the AI tools people use themselves: chat
+// assistants that open a page for their user, agents, coding tools and
+// connectors. Apart from "ai-crawler" (the crawlers that copy sites to
+// train models or build an index) so that blocking AI crawlers does not
+// shut out a site's own customers.
+const AIAssistant = "ai-assistant"
+
+// Slugs whose category does not follow from the list's "function" field.
+var (
+	assistantSlugs = map[string]bool{
+		"claude-web": true, "google-firebase": true, "openai": true, "grokappandroid": true,
+		"claude-code": true, "codex": true, "code": true, "cursor": true,
+	}
+	notAssistantSlugs = map[string]bool{
+		"tongyibot": true, "yiyanbot": true, "klaviyoaibot": true, "wpbot": true,
+		"cledarabot": true, "meta-webindexer": true, "doubaobot": true,
+	}
+)
+
+// isAssistant tells an AI tool people use from an AI crawler, by its slug
+// and, for an ai.robots.txt entry, its function there. The dashboard does
+// the same (src/lib/bot-catalog.ts).
+func isAssistant(slug, function string) bool {
+	if notAssistantSlugs[slug] {
+		return false
+	}
+	if assistantSlugs[slug] || strings.HasSuffix(slug, "-user") {
+		return true
+	}
+	f := strings.ToLower(strings.TrimSpace(function))
+	switch f {
+	case "ai assistants", "ai agents", "ai coding agents":
+		return true
+	}
+	return strings.Contains(f, "user prompts") || strings.Contains(f, "user-i") || strings.Contains(f, "chatgpt")
+}
+
+// Recategorize moves the AI tools people use out of "ai-crawler" in a list
+// cached by an agent older than 1.0.48, as far as their slugs tell; the
+// next download does the rest. It reports whether it changed anything.
+func Recategorize(fps []watcher.BotFingerprintInput) (changed bool) {
+	for i := range fps {
+		if fps[i].Category == "ai-crawler" && isAssistant(fps[i].Slug, "") {
+			fps[i].Category = AIAssistant
+			changed = true
+		}
+	}
+	return changed
+}
+
 // Default action per crawler-user-agents tag. Anything that looks like a
 // legitimate crawler is allowed (and FCrDNS-verified where we know its
 // domains); AI crawlers, scanners and scripted clients are logged.
 var botActionByTag = map[string]string{
 	"ai-crawler":         "log",
+	AIAssistant:          "log",
 	"scanner":            "log",
 	"http-library":       "log",
 	"browser-automation": "log",
@@ -266,12 +318,14 @@ func ParseCrawlerUserAgents(data []byte) ([]watcher.BotFingerprintInput, error) 
 // ParseAIRobots parses ai-robots-txt/ai.robots.txt robots.json (keyed by
 // user-agent token), with the same checks as ParseCrawlerUserAgents.
 func ParseAIRobots(data []byte) ([]watcher.BotFingerprintInput, error) {
-	var m map[string]json.RawMessage
+	var m map[string]struct {
+		Function any `json:"function"`
+	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
 	out := make([]watcher.BotFingerprintInput, 0, len(m))
-	for name := range m {
+	for name, row := range m {
 		if err := uapattern.Check(name, false); err != nil {
 			if errors.Is(err, uapattern.ErrBroad) {
 				return nil, fmt.Errorf("entry %q: %w", uapattern.Printable(name), err)
@@ -279,21 +333,46 @@ func ParseAIRobots(data []byte) ([]watcher.BotFingerprintInput, error) {
 			uapattern.LogRefused("bots", name, err)
 			continue
 		}
+		slug, category := slugOf(name), "ai-crawler"
+		function, _ := row.Function.(string)
+		if isAssistant(slug, function) {
+			category = AIAssistant
+		}
 		out = append(out, watcher.BotFingerprintInput{
-			Slug:     slugOf(name),
+			Slug:     slug,
 			Name:     name,
 			Pattern:  name,
-			Category: "ai-crawler",
+			Category: category,
 			Action:   "log",
 		})
 	}
+	// The first match decides: the longest name first ("Claude-Code" before
+	// "Code"), and the same order at every download.
+	sort.Slice(out, func(i, j int) bool {
+		if a, b := len(out[i].Name), len(out[j].Name); a != b {
+			return a > b
+		}
+		return out[i].Name < out[j].Name
+	})
 	return out, nil
 }
 
 // MergeBots returns crawler-user-agents entries plus AI crawlers not
-// already covered by one of them.
+// already covered by one of them. An AI crawler there that is an assistant
+// in ai is one in the result.
 func MergeBots(crawlers, ai []watcher.BotFingerprintInput) []watcher.BotFingerprintInput {
 	out := append([]watcher.BotFingerprintInput{}, crawlers...)
+	assistants := map[string]bool{}
+	for _, a := range ai {
+		if a.Category == AIAssistant {
+			assistants[a.Slug] = true
+		}
+	}
+	for i := range out {
+		if out[i].Category == "ai-crawler" && (assistants[out[i].Slug] || isAssistant(out[i].Slug, "")) {
+			out[i].Category = AIAssistant
+		}
+	}
 	compiled := make([]*regexp.Regexp, 0, len(crawlers))
 	for _, c := range crawlers {
 		if re, err := regexp.Compile("(?i)" + c.Pattern); err == nil {

@@ -115,7 +115,7 @@ if [ $ready = yes ]; then
   brute $ATK
   for _ in $(seq 1 30); do banned $ATK && break; sleep 1; done
   if banned $ATK && ! banned $WL && reaches $WL; then R_ALLOW=ok; else log "allow: $ATK banned=$(banned $ATK && echo yes) $WL banned=$(banned $WL && echo yes)"; fi
-  mock_bans | grep -q "$ATK" && { log "$ATK reported although the dashboard refuses the agent"; R_ALLOW=fail; }
+  grep -q "$ATK" <<<"$(mock_bans)" && { log "$ATK reported although the dashboard refuses the agent"; R_ALLOW=fail; }
 
   # ── the expiring ban expires here, the permanent one stays ──
   while [ "$(date +%s)" -lt $((exp_at + 45)) ] && banned $EXP_BAN; do sleep 2; done
@@ -132,9 +132,9 @@ if [ $ready = yes ]; then
   # first, does not list it ──
   curl -s "$API/deny?mode=off" >/dev/null
   systemctl restart infrafence-agent
-  for _ in $(seq 1 60); do mock_bans | grep -q "$ATK" && break; sleep 1; done
+  for _ in $(seq 1 60); do grep -q "$ATK" <<<"$(mock_bans)" && break; sleep 1; done
   sleep 5
-  if mock_bans | grep -q "$ATK" && banned $ATK; then R_OUTBOX=ok; else log "outbox: reported=$(mock_bans | grep -q "$ATK" && echo yes) banned=$(banned $ATK && echo yes)"; fi
+  if grep -q "$ATK" <<<"$(mock_bans)" && banned $ATK; then R_OUTBOX=ok; else log "outbox: reported=$(grep -q "$ATK" <<<"$(mock_bans)" && echo yes) banned=$(banned $ATK && echo yes)"; fi
 fi
 
 # The downloaded database is kept across the restarts and not asked for again.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"maps"
 	"net"
 	"sync/atomic"
 	"time"
@@ -50,23 +51,31 @@ func onPortScan(s scanwatch.Scan) {
 	} else {
 		log.Printf("[portscan] %s tried %d ports in %s (%v)", s.IP, s.Ports, scanwatch.Window, s.Sample)
 	}
+	// Banning, when turned on, applies to single scanning addresses only: a
+	// whole network would catch legitimate users of the same provider.
+	ban := s.Scope == "address" && portScanBan.Load()
+	if ban {
+		intelState.Lock()
+		ban = !intelState.monitorMode
+		intelState.Unlock()
+	}
+	details := s.Details()
+	if ban {
+		if spared := customerSpare(s.IP, "port_scan"); spared != nil {
+			maps.Copy(details, spared)
+			ban = false
+		}
+	}
 	if err := client.ReportEvents([]api.EventRequest{{
 		Type:       "port_scan",
 		Severity:   "warning",
 		SourceIP:   s.IP,
-		Details:    s.Details(),
+		Details:    details,
 		OccurredAt: time.Now().UTC().Format(time.RFC3339),
 	}}); err != nil {
 		log.Printf("[portscan] failed to report: %v", err)
 	}
-	// Banning, when turned on, applies to single scanning addresses only: a
-	// whole network would catch legitimate users of the same provider.
-	if s.Scope == "address" && portScanBan.Load() {
-		intelState.Lock()
-		monitor := intelState.monitorMode
-		intelState.Unlock()
-		if !monitor {
-			banAndReport(client, "portscan", s.IP, "port_scan", s.Ports)
-		}
+	if ban {
+		banAndReport(client, "portscan", s.IP, "port_scan", s.Ports)
 	}
 }

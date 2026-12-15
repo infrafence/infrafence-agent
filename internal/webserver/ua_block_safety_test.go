@@ -3,6 +3,8 @@ package webserver
 import (
 	"strings"
 	"testing"
+
+	"github.com/infrafence/infrafence-agent/internal/uapattern"
 )
 
 // maliciousPatterns would, written as is, end the quoted string, the
@@ -67,8 +69,8 @@ func TestGeneratorsKeepGoodPatterns(t *testing.T) {
 	want := "\"~*GPTBot\"    1;\n" +
 		"\"~*AdsBot-Google([^-]|$)\"    1;\n" +
 		"\"~*^Mozilla\\/5\\.0 \\(compatible; Yahoo\"    1;\n" +
-		"\"~*Meta-ExternalAgent\"    1;\n" +
-		"\"~*Some Bot 1\\.0\"    1;\n"
+		"\"~*" + uapattern.NameExpr("Meta-ExternalAgent") + "\"    1;\n" +
+		"\"~*" + uapattern.NameExpr("Some Bot 1.0") + "\"    1;\n"
 	if nginx != want {
 		t.Errorf("nginx:\n%s\nwant:\n%s", nginx, want)
 	}

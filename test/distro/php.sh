@@ -58,7 +58,7 @@ EOF
   # may not answer yet: wait until the test page answers through nginx (at
   # most 60 s); a page that never answers still fails below.
   for i in $(seq 1 60); do
-    ask | grep -q '^allow_url_include=' && break
+    grep -q '^allow_url_include=' <<<"$(ask)" && break
     if [ "$i" = 10 ] || [ "$i" = 30 ]; then
       for u in apache2 httpd; do systemctl stop "$u" >/dev/null 2>&1; done
       systemctl restart "$fpm" nginx >/dev/null 2>&1

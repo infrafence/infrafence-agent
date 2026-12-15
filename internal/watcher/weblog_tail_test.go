@@ -31,7 +31,6 @@ func TestTailBacklogOverSeveralReads(t *testing.T) {
 	done := make(chan struct{})
 	go func() { w.tailWithContext(ctx, path); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
-	time.Sleep(200 * time.Millisecond) // the tail starts at the end
 
 	appendLog := func(s string) {
 		t.Helper()
@@ -44,15 +43,6 @@ func TestTailBacklogOverSeveralReads(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The backlog: lines of an hour ago.
-	var b strings.Builder
-	for i := 0; b.Len() < maxTailRead+maxTailRead/4; i++ {
-		fmt.Fprintf(&b, "%s\n", strings.Replace(floodLine("203.0.113.30", fmt.Sprintf("/page?id=%d", i), "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", 200), "10:00:00", "09:00:00", 1))
-	}
-	// An over-long line whose end looks like a request of its own.
-	b.WriteString(strings.Repeat("x", 2*maxTailLine) + floodLine("203.0.113.31", "/", "Mozilla/5.0", 200) + "\n")
-	appendLog(b.String())
-
 	waitFor := func(cond func() bool) bool {
 		for range 600 {
 			if cond() {
@@ -62,6 +52,31 @@ func TestTailBacklogOverSeveralReads(t *testing.T) {
 		}
 		return false
 	}
+	// The tail starts at the end of the log: it has when it reads a new line.
+	if !waitFor(func() bool {
+		appendLog(floodLine("198.51.100.1", "/", "Mozilla/5.0", 200) + "\n")
+		return w.RequestsAnalyzed() > 0
+	}) {
+		t.Fatal("the tail did not start")
+	}
+
+	// The backlog: lines of an hour ago.
+	var b strings.Builder
+	for i := 0; b.Len() < maxTailRead+maxTailRead/4; i++ {
+		fmt.Fprintf(&b, "%s\n", strings.Replace(floodLine("203.0.113.30", fmt.Sprintf("/page?id=%d", i), "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", 200), "10:00:00", "09:00:00", 1))
+	}
+	// An over-long line whose end looks like a request of its own.
+	b.WriteString(strings.Repeat("x", 2*maxTailLine) + floodLine("203.0.113.31", "/", "Mozilla/5.0", 200) + "\n")
+	// Renamed into place, as a whole: the tail could see an append of this
+	// size half written, still below the backlog threshold, and rightly take
+	// those lines for live ones.
+	if err := os.WriteFile(path+".new", []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+
 	// Caught up: a few live requests count.
 	select {
 	case <-caughtUp:

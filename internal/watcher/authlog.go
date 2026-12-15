@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"log"
+	"maps"
 	"net"
 	"regexp"
 	"strconv"
@@ -139,12 +140,14 @@ type Watcher struct {
 	// address must not be banned ("" : it may be). See SetLoginGuard.
 	onLogin  func(line string)
 	neverBan func(ip string) string
+	spare    SpareFunc
 
 	mu          sync.Mutex
 	threshold   int
 	window      time.Duration
 	attempts    map[string][]time.Time
 	banned      map[string]bool
+	spared      map[string]bool // in banned, but not banned (spare)
 	whitelist   map[string]bool // IPs or CIDRs that are never banned
 	wlNets      []*net.IPNet    // parsed CIDR whitelists
 	monitorMode bool            // when true, detect but do not ban
@@ -161,6 +164,7 @@ func New(onBan BanFunc) *Watcher {
 		onBan:     onBan,
 		attempts:  make(map[string][]time.Time),
 		banned:    make(map[string]bool),
+		spared:    make(map[string]bool),
 		whitelist: make(map[string]bool),
 	}
 }
@@ -181,6 +185,13 @@ func (w *Watcher) SetLoginGuard(onLogin func(line string), neverBan func(ip stri
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.onLogin, w.neverBan = onLogin, neverBan
+}
+
+// SetSpare sets the customer logins' guard (see SpareFunc).
+func (w *Watcher) SetSpare(fn SpareFunc) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.spare = fn
 }
 
 // SetOnEvent sets the callback used to report detection events (e.g. in monitor mode).
@@ -383,6 +394,7 @@ func (w *Watcher) pruneStale() {
 		if len(recent) == 0 {
 			delete(w.attempts, ip)
 			delete(w.banned, ip)
+			delete(w.spared, ip)
 		} else {
 			w.attempts[ip] = recent
 		}
@@ -391,6 +403,7 @@ func (w *Watcher) pruneStale() {
 	if len(w.attempts) > maxEntries {
 		w.attempts = make(map[string][]time.Time)
 		w.banned = make(map[string]bool)
+		w.spared = make(map[string]bool)
 		log.Printf("[watcher] attempts map exceeded %d entries — reset", maxEntries)
 	}
 }
@@ -441,6 +454,12 @@ func (w *Watcher) recordAttempt(ip, reason string) {
 	defer w.mu.Unlock()
 
 	if w.banned[ip] {
+		if w.spared[ip] && !w.monitorMode && !w.isWhitelisted(ip) && (w.neverBan == nil || w.neverBan(ip) == "") && w.spare(ip, reason) == nil {
+			// Not protected any more.
+			delete(w.spared, ip)
+			go w.onBan(ip, reason, w.threshold)
+			w.emitBanEvent(ip, reason, w.threshold)
+		}
 		return
 	}
 
@@ -515,23 +534,30 @@ func (w *Watcher) GuessedLogin(ip string) bool {
 	return n >= w.threshold
 }
 
-// guarded reports the attack of an address the login guard protects, which
-// is not banned. Caller must hold w.mu.
+// guarded reports the attack of an address the login guard or a customer's
+// login protects, which is not banned. Caller must hold w.mu.
 func (w *Watcher) guarded(ip, reason string, attempts int) bool {
-	if w.neverBan == nil || w.monitorMode {
+	if w.monitorMode {
 		return false
 	}
-	why := w.neverBan(ip)
-	if why == "" {
+	d := map[string]string{}
+	if w.neverBan != nil {
+		if why := w.neverBan(ip); why != "" {
+			d["action"], d["not_banned"] = "not_banned", why
+		}
+	}
+	if len(d) == 0 && w.spare != nil {
+		maps.Copy(d, w.spare(ip, reason))
+		if len(d) > 0 {
+			w.spared[ip] = true
+		}
+	}
+	if len(d) == 0 {
 		return false
 	}
+	d["reason"], d["attempts"] = reason, strconv.Itoa(attempts)
 	if w.onEvent != nil {
-		go w.onEvent(ip, "brute_force", "critical", map[string]string{
-			"reason":     reason,
-			"attempts":   strconv.Itoa(attempts),
-			"action":     "not_banned",
-			"not_banned": why,
-		})
+		go w.onEvent(ip, "brute_force", "critical", d)
 	}
 	return true
 }

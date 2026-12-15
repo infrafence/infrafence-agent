@@ -36,7 +36,8 @@ var privateSources = []string{"10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169
 
 // portsEgressRules returns the contents of both chains as iptables -S lines.
 func (s *fwState) portsEgressRules(ipset bool) (ports, egress []string) {
-	if len(s.closedPorts) > 0 {
+	web := s.webBlockRules(ipset)
+	if len(s.closedPorts)+len(web) > 0 {
 		ports = append(ports, fmt.Sprintf("-A %s -i lo -j RETURN", portsChainName))
 		for _, n := range privateSources {
 			ports = append(ports, fmt.Sprintf("-A %s -s %s -j RETURN", portsChainName, n))
@@ -44,6 +45,7 @@ func (s *fwState) portsEgressRules(ipset bool) (ports, egress []string) {
 		for _, p := range s.closedPorts {
 			ports = append(ports, fmt.Sprintf("-A %s -p tcp -m conntrack --ctstate NEW --ctorigdstport %d -j DROP", portsChainName, p))
 		}
+		ports = append(ports, web...)
 	}
 	if ipset {
 		if len(s.egress) > 0 {

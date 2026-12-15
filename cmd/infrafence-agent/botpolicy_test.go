@@ -100,3 +100,49 @@ func TestCachedListGetsCurrentSlugs(t *testing.T) {
 	}
 	setBotPolicy(nil, nil)
 }
+
+// "Block AI crawlers" leaves the AI tools people use alone, also with a
+// list cached by an older agent.
+func TestBlockingAICrawlersSparesAssistants(t *testing.T) {
+	botState.Lock()
+	botState.downloaded, botState.policyKey, botState.effective = nil, "", nil
+	botState.Unlock()
+	setBotPolicy(nil, &api.BotPolicy{Categories: map[string]string{"ai-crawler": "block"}})
+	t.Cleanup(func() { setBotPolicy(nil, nil) })
+	setDownloadedBots(nil, []watcher.BotFingerprintInput{
+		{Category: "ai-crawler", Action: "log", Pattern: "Claude-User"},
+		{Category: "ai-crawler", Action: "log", Pattern: "Code"},
+		{Category: "ai-crawler", Action: "log", Pattern: "Bytespider"},
+	})
+	if b := blockedBotUAs(); len(b) != 1 || b[0].Pattern != "Bytespider" {
+		t.Fatalf("blocked %+v, want only the crawler", b)
+	}
+}
+
+func TestLearningBans(t *testing.T) {
+	yes, no := true, false
+	bans := []api.Ban{{IPAddress: "203.0.113.1", Manual: &yes}, {IPAddress: "203.0.113.2", Manual: &no}}
+	if m, ok := learningBans(bans); !ok || len(m) != 1 || m[0].IPAddress != "203.0.113.1" {
+		t.Errorf("got %v %v", m, ok)
+	}
+	// An older dashboard: everything stays, as before.
+	if m, ok := learningBans(append(bans, api.Ban{IPAddress: "203.0.113.3"})); ok || len(m) != 3 {
+		t.Errorf("got %v %v", m, ok)
+	}
+}
+
+// The web server refuses every name it is given: one inside a longer name
+// that is allowed is not given to it.
+func TestWebServerNamesSpareLongerAllowedOnes(t *testing.T) {
+	fp := func(name, action string) watcher.BotFingerprintInput {
+		return watcher.BotFingerprintInput{Name: name, Pattern: name, Action: action}
+	}
+	botState.Lock()
+	old := botState.effective
+	botState.effective = []watcher.BotFingerprintInput{fp("Claude-Code", "log"), fp("Code", "block"), fp("Codex", "log"), fp("Bytespider", "block")}
+	botState.Unlock()
+	t.Cleanup(func() { botState.Lock(); botState.effective = old; botState.Unlock() })
+	if b := blockedBotUAs(); len(b) != 1 || b[0].Pattern != "Bytespider" {
+		t.Errorf("given to the web server: %+v", b)
+	}
+}

@@ -324,8 +324,8 @@ func UpdateApacheUABlock(fps []UAFingerprint, report EventReporter) error {
 // written (checkNginxBlocklist, checkApacheConf).
 
 // configPatterns returns the regular expressions of fps to write into a
-// web server's configuration, each once: a literal pattern is quoted
-// (regexp.QuoteMeta) first. A pattern that would match ordinary browsers
+// web server's configuration, each once: a literal pattern is a
+// bot's name, matched as a whole word (uapattern.NameExpr). A pattern that would match ordinary browsers
 // (uapattern.Check) or is not safe in a configuration file
 // (uapattern.ConfigSafe) is left out and logged once.
 func configPatterns(fps []UAFingerprint) []string {
@@ -338,7 +338,7 @@ func configPatterns(fps []UAFingerprint) []string {
 		}
 		pat := fp.Pattern
 		if !fp.IsRegex {
-			pat = regexp.QuoteMeta(fp.Pattern)
+			pat = uapattern.NameExpr(fp.Pattern)
 		}
 		if err := uapattern.ConfigSafe(pat); err != nil {
 			uapattern.LogRefused("ua-block", fp.Pattern, err)

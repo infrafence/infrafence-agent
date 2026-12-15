@@ -1069,6 +1069,8 @@ protected: a user name that logged in from more than 10 networks (/24, IPv6 /48)
 a deploy account used by CI runners, or one listed in the dashboard (**Settings › Network › SSH service
 users**). An address stays protected when another user logged in from it too, or when its users are unknown.
 A login older than what the logs keep is not in the list, so the allow list stays the guarantee.
+Addresses protected for a while by a customer's login to the panel, the mail or FTP server are not in the
+list: that protection is weaker and ends with an attack (README, "Safe on production servers").
 
 <!-- example:ssh_logins -->
 ```json

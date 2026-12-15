@@ -810,6 +810,8 @@ type Ban struct {
 	Reason    string `json:"reason,omitempty"`
 	Source    string `json:"source,omitempty"`
 	CreatedAt string `json:"created_at,omitempty"`
+	// Manual: a person added the ban. nil from a dashboard that does not say.
+	Manual *bool `json:"manual,omitempty"`
 }
 
 func (c *Client) Register(req RegisterRequest) (*RegisterResponse, error) {

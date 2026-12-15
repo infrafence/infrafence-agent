@@ -222,12 +222,14 @@ type MailWatcher struct {
 	onBan    BanFunc
 	onEvent  EventFunc
 	checkIP  CheckIPFunc
+	logins   LoginHooks
 
 	mu          sync.Mutex
 	threshold   int
 	window      time.Duration
 	attempts    map[string][]time.Time
 	banned      map[string]bool
+	spared      map[string]bool // in banned, but not banned (logins.Spare)
 	whitelist   map[string]bool
 	wlNets      []*net.IPNet
 	monitorMode bool
@@ -342,9 +344,13 @@ func NewMailWatcher(onBan BanFunc) *MailWatcher {
 		onBan:     onBan,
 		attempts:  make(map[string][]time.Time),
 		banned:    make(map[string]bool),
+		spared:    make(map[string]bool),
 		whitelist: make(map[string]bool),
 	}
 }
+
+// SetLoginHooks sets the customer logins' hooks; call it before Run.
+func (w *MailWatcher) SetLoginHooks(h LoginHooks) { w.logins = h }
 
 // SetCheckIP sets a callback for geoblocking checks.
 func (w *MailWatcher) SetCheckIP(fn CheckIPFunc) {
@@ -452,6 +458,7 @@ func (w *MailWatcher) cleanupLoop() {
 			if len(recent) == 0 {
 				delete(w.attempts, ip)
 				delete(w.banned, ip)
+				delete(w.spared, ip)
 			} else {
 				w.attempts[ip] = recent
 			}
@@ -460,6 +467,7 @@ func (w *MailWatcher) cleanupLoop() {
 		if len(w.attempts) > maxEntries {
 			w.attempts = make(map[string][]time.Time)
 			w.banned = make(map[string]bool)
+			w.spared = make(map[string]bool)
 			log.Printf("[mailwatcher] attempts map exceeded %d entries — reset", maxEntries)
 		}
 		w.mu.Unlock()
@@ -472,7 +480,13 @@ func (w *MailWatcher) cleanupLoop() {
 func (w *MailWatcher) tail(path string) error {
 	t := logtail.New(path)
 	t.MaxRead, t.MaxLine = maxMailRead, maxMailLine
-	return t.Follow(context.Background(), 0, w.processLine)
+	own := w.logins.OnOwnLine != nil && ownLog(path)
+	return t.Follow(context.Background(), 0, func(line string) {
+		if own {
+			w.logins.OnOwnLine(line)
+		}
+		w.processLine(line)
+	})
 }
 
 func (w *MailWatcher) processLine(line string) {
@@ -485,6 +499,9 @@ func (w *MailWatcher) processLine(line string) {
 		return
 	}
 
+	if w.logins.OnFailure != nil && reason == "mail_brute_force" {
+		w.logins.OnFailure(ip, details["target_user"])
+	}
 	w.recordAttempt(ip, reason, details)
 }
 
@@ -498,6 +515,11 @@ func (w *MailWatcher) recordAttempt(ip, reason string, details map[string]string
 	defer w.mu.Unlock()
 
 	if w.banned[ip] {
+		if w.spared[ip] && !w.monitorMode && !w.isWhitelisted(ip) && w.logins.spare(ip, reason) == nil {
+			// Not protected any more.
+			delete(w.spared, ip)
+			go w.onBan(ip, reason, w.threshold)
+		}
 		return
 	}
 
@@ -532,6 +554,10 @@ func (w *MailWatcher) recordAttempt(ip, reason string, details map[string]string
 	recent = append(recent, now)
 	w.attempts[ip] = recent
 	count := len(recent)
+	var spared map[string]string
+	if count >= w.threshold && !w.monitorMode {
+		spared = w.logins.spare(ip, reason)
+	}
 
 	// Report event for monitor mode or event tracking
 	if w.onEvent != nil {
@@ -544,6 +570,7 @@ func (w *MailWatcher) recordAttempt(ip, reason string, details map[string]string
 			d = map[string]string{}
 		}
 		d["attempts"] = strconv.Itoa(count)
+		maps.Copy(d, spared)
 		go w.onEvent(ip, reason, severity, d)
 	}
 
@@ -552,6 +579,8 @@ func (w *MailWatcher) recordAttempt(ip, reason string, details map[string]string
 		w.banned[ip] = true
 		if w.monitorMode {
 			// Already reported event above
+		} else if spared != nil {
+			w.spared[ip] = true
 		} else {
 			go w.onBan(ip, reason, count)
 		}
