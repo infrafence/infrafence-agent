@@ -39,6 +39,27 @@ func newFacebookWatcher(t *testing.T, action string) (*WebWatcher, *botRecorder)
 	return w, rec
 }
 
+// checkBotClaim sends several requests: an address that is no impostor is
+// never banned.
+func checkBotClaim(t *testing.T, w *WebWatcher, rec *botRecorder, ip, ua, want string) {
+	t.Helper()
+	for range 5 {
+		w.processLine("/var/log/nginx/access.log", uaLine(ip, "/contatti/", ua))
+		w.mu.Lock()
+		w.recentScores = map[string]time.Time{}
+		w.mu.Unlock()
+	}
+	waitFor(t, func() bool { e, _ := rec.snapshot(); return len(e) >= 1 })
+	time.Sleep(30 * time.Millisecond)
+	e, b := rec.snapshot()
+	if e[0] != ip+" "+want {
+		t.Errorf("event %q, want %q", e[0], want)
+	}
+	if !strings.Contains(want, "bot_spoofed") && (len(b) != 0 || len(e) != 1) {
+		t.Errorf("events %v, bans %v; want one event and no ban", e, b)
+	}
+}
+
 func TestFacebookClaims(t *testing.T) {
 	for _, c := range []struct{ name, action, ip, ua, want string }{
 		{"Meta over IPv6, no PTR", "allow", "2a03:2880:10ff:44::", metaUA, "bot_crawl verified=true not_banned="},
@@ -54,22 +75,7 @@ func TestFacebookClaims(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w, rec := newFacebookWatcher(t, c.action)
-			// Several requests: an address that is no impostor is never banned.
-			for range 5 {
-				w.processLine("/var/log/nginx/access.log", uaLine(c.ip, "/contatti/", c.ua))
-				w.mu.Lock()
-				w.recentScores = map[string]time.Time{}
-				w.mu.Unlock()
-			}
-			waitFor(t, func() bool { e, _ := rec.snapshot(); return len(e) >= 1 })
-			time.Sleep(30 * time.Millisecond)
-			e, b := rec.snapshot()
-			if e[0] != c.ip+" "+c.want {
-				t.Errorf("event %q, want %q", e[0], c.want)
-			}
-			if !strings.Contains(c.want, "bot_spoofed") && (len(b) != 0 || len(e) != 1) {
-				t.Errorf("events %v, bans %v; want one event and no ban", e, b)
-			}
+			checkBotClaim(t, w, rec, c.ip, c.ua, c.want)
 		})
 	}
 }
@@ -148,5 +154,24 @@ func TestInBotNetwork(t *testing.T) {
 	}
 	if inBotNetwork("57.141.2.8", "googlebot") {
 		t.Error("Meta's network verified as Googlebot")
+	}
+}
+
+func TestDuckDuckBotClaims(t *testing.T) {
+	const ua = "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)"
+	for _, c := range []struct{ name, action, ip, want string }{
+		{"published address, no PTR", "allow", "20.191.45.212", "bot_crawl verified=true not_banned="},
+		{"published address, blocked", "block", "20.191.45.212", "bot_detected verified=true not_banned=verified_crawler"},
+		{"address not in the list, no PTR", "allow", "203.0.113.81", "bot_crawl verified=unknown not_banned="},
+		{"impostor", "allow", "203.0.113.80", "bot_spoofed verified=false not_banned="},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, rec := newFacebookWatcher(t, c.action)
+			w.UpdateBotFingerprints([]BotFingerprintInput{{Slug: "duckduckbot", Name: "DuckDuckBot", Pattern: "DuckDuckBot", Action: c.action}})
+			checkBotClaim(t, w, rec, c.ip, ua, c.want)
+		})
+	}
+	if n := len(knownBotNetworks["duckduckbot"]); n < 400 {
+		t.Errorf("%d DuckDuckBot addresses read", n)
 	}
 }
