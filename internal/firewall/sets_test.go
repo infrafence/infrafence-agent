@@ -133,3 +133,24 @@ func TestSetEntries(t *testing.T) {
 		t.Errorf("on error: %v", got)
 	}
 }
+
+// `ipset restore` stops at the first line it refuses: an IPv6 ban (the set
+// is IPv4 only) must not keep the other bans from being added or removed.
+func TestBatchLeavesOutIPv6(t *testing.T) {
+	restores := withBanSet(t, "0")
+	ips := []string{"2a03:2880:f80e:6e::", "198.18.0.2", "not-an-ip", "::ffff:198.18.0.3"}
+	for op, f := range map[string]func(string, []string) error{"add": ipsetBatchAdd, "del": ipsetBatchDel} {
+		*restores = nil
+		if err := f(banSetName, ips); err != nil {
+			t.Fatal(err)
+		}
+		want := op + " " + banSetName + " 198.18.0.2 -exist\n" + op + " " + banSetName + " 198.18.0.3 -exist\n"
+		if len(*restores) != 1 || (*restores)[0] != want {
+			t.Errorf("%s: restores = %q, want %q", op, *restores, want)
+		}
+		*restores = nil
+		if err := f(banSetName, []string{"2001:db8::1"}); err != nil || len(*restores) != 0 {
+			t.Errorf("%s, IPv6 only: err %v, restores %q; want none", op, err, *restores)
+		}
+	}
+}

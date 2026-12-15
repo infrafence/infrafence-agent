@@ -178,6 +178,47 @@ func TestFirewallIntegration(t *testing.T) {
 		}
 	})
 
+	if ipset {
+		t.Run("IPv6 bans do not keep IPv4 bans from being restored or lifted", func(t *testing.T) {
+			bans := []Ban{{IP: clientIP}}
+			var v6, v4 []string
+			for i := 1; i <= 20; i++ {
+				v6 = append(v6, fmt.Sprintf("2a03:2880:f80e:%x::", i))
+				v4 = append(v4, fmt.Sprintf("198.18.7.%d", i))
+			}
+			for i := range v6 {
+				bans = append(bans, Ban{IP: v6[i]}, Ban{IP: v4[i]})
+			}
+			held := func() int {
+				n := 0
+				for _, m := range ipsetListMembers(banSetName) {
+					if strings.HasPrefix(m, "198.18.7.") {
+						n++
+					}
+				}
+				return n
+			}
+			RestoreBans(bans)
+			mustEnsure(t)
+			if n := held(); n != 20 {
+				t.Errorf("%d of 20 IPv4 bans restored", n)
+			}
+			fw.Lock()
+			pending := fw.restored
+			for _, ip := range append(append([]string{}, v6...), v4...) {
+				delete(fw.bans, ip)
+			}
+			fw.Unlock()
+			if pending {
+				t.Error("the restore is still pending")
+			}
+			dropFromKernel(append(append([]string{}, v6...), v4...))
+			if n := held(); n != 0 {
+				t.Errorf("%d lifted IPv4 bans still in the set", n)
+			}
+		})
+	}
+
 	t.Run("self-heals after INPUT is flushed (ufw/firewalld reload)", func(t *testing.T) {
 		reload := "iptables -F INPUT && iptables -A INPUT -s " + custIP + " -j DROP && iptables -A INPUT -j ufw-user-input"
 		if ipset {

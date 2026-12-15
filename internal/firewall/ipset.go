@@ -3,6 +3,7 @@ package firewall
 import (
 	"fmt"
 	"log"
+	"net"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -134,40 +135,35 @@ func ipsetDel(setName, ip string) error {
 	return nil
 }
 
-// ipsetBatchAdd adds multiple IPs to an ipset using `ipset restore` for speed.
+// ipsetBatchAdd adds the IPv4 addresses of ips to a hash:ip set in one
+// `ipset restore`.
 func ipsetBatchAdd(setName string, ips []string) error {
-	if len(ips) == 0 {
-		return nil
-	}
-	var b strings.Builder
-	for _, ip := range ips {
-		fmt.Fprintf(&b, "add %s %s -exist\n", setName, ip)
-	}
-	cmd := exec.Command("ipset", "restore")
-	cmd.Stdin = strings.NewReader(b.String())
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ipset batch add to %s (%d IPs): %s (%w)",
-			setName, len(ips), strings.TrimSpace(string(out)), err)
-	}
-	return nil
+	return ipsetBatch("add", setName, ips)
 }
 
-// ipsetBatchDel removes multiple IPs from an ipset in one `ipset restore`.
+// ipsetBatchDel removes the IPv4 addresses of ips from a hash:ip set in one
+// `ipset restore`.
 func ipsetBatchDel(setName string, ips []string) error {
-	if len(ips) == 0 {
+	return ipsetBatch("del", setName, ips)
+}
+
+// ipsetBatch leaves out what a set of family inet cannot hold (IPv6, text
+// that is no address): `ipset restore` stops at the first line it refuses,
+// and the lines after it would be lost.
+func ipsetBatch(op, setName string, ips []string) error {
+	var b strings.Builder
+	n := 0
+	for _, ip := range ips {
+		if p := net.ParseIP(ip).To4(); p != nil {
+			fmt.Fprintf(&b, "%s %s %s -exist\n", op, setName, p)
+			n++
+		}
+	}
+	if n == 0 {
 		return nil
 	}
-	var b strings.Builder
-	for _, ip := range ips {
-		fmt.Fprintf(&b, "del %s %s -exist\n", setName, ip)
-	}
-	cmd := exec.Command("ipset", "restore")
-	cmd.Stdin = strings.NewReader(b.String())
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ipset batch del from %s (%d IPs): %s (%w)",
-			setName, len(ips), strings.TrimSpace(string(out)), err)
+	if out, err := runStdin(b.String(), "ipset", "restore"); err != nil {
+		return fmt.Errorf("ipset batch %s %s (%d IPs): %s (%w)", op, setName, n, out, err)
 	}
 	return nil
 }
