@@ -131,7 +131,7 @@ Environ 1 500 bots connus, issus de listes publiques mises à jour chaque jour (
 - Pour Apache avec mod_security2 : 13 règles (injection SQL, XSS, RCE, SSRF, path traversal, Shellshock, Log4Shell, Spring4Shell, blocage des scanners), blocage dès la première requête
 - Sûr : si le test de configuration d'Apache échoue, la modification est annulée
 - Un blocage par un correctif virtuel, ou par une règle étiquetée avec une CVE, est signalé avec cette CVE (`cve`, et `cves` s'il y en a plusieurs), pour que le tableau de bord sache quelles vulnérabilités sont attaquées
-- Un audit log ModSecurity existant est lu aussi : les correspondances OWASP CRS et Comodo WAF (cPanel) sont signalées par type d'attaque (injection SQL, XSS, RCE, path traversal...) ; une règle Comodo dont le message ne nomme aucune attaque connue reste `unknown`
+- Un audit log ModSecurity existant est lu aussi : les correspondances OWASP CRS et Comodo WAF (cPanel) sont signalées par type d'attaque (injection SQL, XSS, RCE, path traversal...) ; une règle Comodo dont le message ne nomme aucune attaque connue reste `unknown`. Seules les requêtes arrêtées par ModSecurity comptent comme des blocages : une attaque seulement journalisée est signalée en `info`, et une règle qui ne fait que suivre le trafic n'est pas signalée
 
 ### Menaces sortantes et DNS
 - **Connexions sortantes** vers des IP figurant dans des listes publiques de threat intelligence, téléchargées par chaque serveur une fois par jour (réseaux connus pour avoir été détournés, liste des hôtes compromis d'Emerging Threats)

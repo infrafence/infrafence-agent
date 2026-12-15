@@ -28,6 +28,26 @@ type AuditEntry struct {
 	Rules      []RuleMatch
 	Action     string // "Intercepted" or ""
 	EngineMode string // "ENABLED" or "DETECTION_ONLY"
+	Denied     bool   // a rule's message says it denied the request
+}
+
+// Blocked reports whether ModSecurity stopped the request. Rules that only
+// log (pass, tracking rules, DetectionOnly) write entries too. The response
+// status does not tell: a site answers 403 on its own, and a block may
+// redirect or drop the connection.
+func (e *AuditEntry) Blocked() bool {
+	if e.EngineMode == "DETECTION_ONLY" {
+		return false // this mode never stops a request
+	}
+	return e.Denied || strings.HasPrefix(e.Action, "Intercepted")
+}
+
+// Reportable reports whether the entry is an event: a block, or a request
+// let through that matched a rule about a known kind of attack. A rule that
+// only logs and names no attack (such as one that tracks API logins) is
+// ordinary traffic.
+func (e *AuditEntry) Reportable() bool {
+	return len(e.Rules) > 0 && (e.Blocked() || MapAttackToEventType(e.AttackCategory()) != "modsecurity_block")
 }
 
 // RuleMatch represents a single ModSecurity rule match from the H section.
@@ -269,21 +289,26 @@ func (w *AuditLogWatcher) processBuffer(buf *string) {
 func (w *AuditLogWatcher) handleEntry(entry *AuditEntry) {
 	// Only entries with rule matches are events. An entry without one (a request logged for
 	// its status alone, like the agent's own virtual-patch probe, whose rule is nolog) must
-	// not use up the address's rate limit either.
-	if entry == nil || len(entry.Rules) == 0 {
+	// not use up the address's rate limit either, nor must a rule that only logs.
+	if entry == nil || !entry.Reportable() {
 		return
 	}
 
-	// Rate limit: skip if we recently reported this IP
+	// Rate limit: skip if we recently reported this IP. Requests let through have their own
+	// limit, so that they never hide a block.
 	if entry.SourceIP != "" {
+		key := entry.SourceIP
+		if !entry.Blocked() {
+			key += " passed"
+		}
 		w.mu.Lock()
-		lastSeen, exists := w.recentIPs[entry.SourceIP]
+		lastSeen, exists := w.recentIPs[key]
 		now := time.Now()
 		if exists && now.Sub(lastSeen) < w.rateLimit {
 			w.mu.Unlock()
 			return
 		}
-		w.recentIPs[entry.SourceIP] = now
+		w.recentIPs[key] = now
 		// Prune old entries periodically
 		if len(w.recentIPs) > 1000 {
 			for ip, t := range w.recentIPs {
@@ -424,6 +449,11 @@ func (w *AuditLogWatcher) parseSectionH(text string, entry *AuditEntry) {
 		line = strings.TrimSpace(line)
 
 		if strings.HasPrefix(line, "Message:") {
+			// Only the start of the message is ModSecurity's: the rest can hold
+			// request data.
+			if strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "Message:")), "Access denied") {
+				entry.Denied = true
+			}
 			rule := RuleMatch{}
 
 			if m := reRuleID.FindStringSubmatch(line); len(m) > 1 {
