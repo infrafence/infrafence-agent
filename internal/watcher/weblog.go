@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -676,12 +677,39 @@ type nginxBlock struct {
 	root        string // the server-level root ("" when unset or not a literal path)
 }
 
+// nginxDump runs nginx -T (a variable for the tests).
+var nginxDump = func() ([]byte, error) {
+	return exec.Command("nginx", "-T").CombinedOutput()
+}
+
+// nginxDumpFailure is the last nginx -T failure logged: the log paths are
+// detected again every few minutes, and the same failure is logged once.
+var nginxDumpFailure struct {
+	sync.Mutex
+	last string
+}
+
 // detectNginxLogInfo parses nginx config to find ALL access_log paths with their server_names.
+// Without nginx on the host nothing is logged; a failure of nginx -T is
+// logged once until it changes or nginx -T works again.
 func detectNginxLogInfo() []LogPathInfo {
-	out, err := exec.Command("nginx", "-T").CombinedOutput()
+	out, err := nginxDump()
+	nginxDumpFailure.Lock()
+	defer nginxDumpFailure.Unlock()
 	if err != nil {
-		log.Printf("[webwatcher] nginx -T failed: %v (output: %.200s)", err, string(out))
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil // nginx is not installed
+		}
+		msg := fmt.Sprintf("%v (output: %.200s)", err, string(out))
+		if msg != nginxDumpFailure.last {
+			nginxDumpFailure.last = msg
+			log.Printf("[webwatcher] nginx -T failed: %s", msg)
+		}
 		return nil
+	}
+	if nginxDumpFailure.last != "" {
+		nginxDumpFailure.last = ""
+		log.Printf("[webwatcher] nginx -T works again")
 	}
 	return nginxBlocksToLogPathInfos(parseNginxBlocks(string(out)), nil)
 }

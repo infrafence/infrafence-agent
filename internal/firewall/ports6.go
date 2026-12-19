@@ -128,11 +128,13 @@ func removePorts6() (done []string) {
 // (ip6tables, or ip6tables-legacy for a backend the host left).
 func removePorts6Of(bin string) (done []string) {
 	for _, chain := range []string{"INPUT", dockerChain} {
-		for {
-			if _, err := run(bin, append([]string{"-D", chain}, jumpArgs(ports6Comment, portsChainName)...)...); err != nil {
-				break
+		for _, comment := range jumpComments(ports6Comment) {
+			for range maxJumpDeletes {
+				if _, err := run(bin, append([]string{"-D", chain}, jumpArgs(comment, portsChainName)...)...); err != nil {
+					break
+				}
+				done = append(done, "jump:"+bin+":"+chain+"->"+portsChainName)
 			}
-			done = append(done, "jump:"+bin+":"+chain+"->"+portsChainName)
 		}
 	}
 	if _, err := run(bin, "-F", portsChainName); err == nil {

@@ -616,7 +616,8 @@ func (a *appliance) banAndReport(ip, reason, service string, count int, details 
 		}
 		return
 	}
-	expires := a.now().Add(applianceBanFor)
+	banFor, tookStep, _ := sharedExitBanFor("appliance", ip, reason, applianceBanFor, a.now(), a.store.IsBanned)
+	expires := a.now().Add(banFor)
 	added, why, err := a.store.Ban(ip, expires, reason, "local")
 	if err != nil {
 		log.Printf("[pf] ban %s: %v", ip, err)
@@ -628,6 +629,7 @@ func (a *appliance) banAndReport(ip, reason, service string, count int, details 
 		}
 		return
 	}
+	tookStep()
 	log.Printf("[pf] banned %s: %s (count=%d)", ip, reason, count)
 	d["action"] = "banned"
 	if !quiet {

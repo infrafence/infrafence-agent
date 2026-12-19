@@ -45,3 +45,20 @@ func TestReadJournalTrustsOnlySSHD(t *testing.T) {
 		}
 	}
 }
+
+// The journal is followed from now on: at a start or a restart the old
+// messages are not read again (they were, or were before the agent ran).
+func TestJournalArgsNoHistory(t *testing.T) {
+	has := map[string]bool{}
+	for _, a := range journalArgs {
+		has[a] = true
+	}
+	if !has["--follow"] || !has["--lines=0"] {
+		t.Fatalf("journalArgs %v: want --follow --lines=0", journalArgs)
+	}
+	for _, a := range journalArgs {
+		if strings.HasPrefix(a, "--since") || strings.HasPrefix(a, "--cursor") || a == "--boot" || strings.HasPrefix(a, "--lines=") && a != "--lines=0" {
+			t.Errorf("journalArgs reads history: %s", a)
+		}
+	}
+}
