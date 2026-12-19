@@ -2895,6 +2895,8 @@ func banAndReport(client *api.Client, source, ip, reason string, count int) {
 // banAndReportFor is banAndReport with the ban's own duration (http_flood's
 // escalation): the firewall ban and the reported ban end after d. With
 // d = 0 the ban lasts localBanFor here and the dashboard picks its expiry.
+// An exit many users share (Cloudflare WARP...) is banned for a short,
+// slowly growing time, reported with its expiry (sharedexit.go).
 func banAndReportFor(client *api.Client, source, ip, reason string, count int, d time.Duration) {
 	if protectionDisabled() {
 		return // switched off after a long refusal (refusal.go)
@@ -2915,6 +2917,10 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 		log.Printf("[%s] %s is a %s edge address — not banned (%s)", source, ip, cdn, reason)
 		return
 	}
+	capped, tookStep, shared := sharedExitBanFor(source, ip, reason, d, time.Now(), firewall.IsBanned)
+	if shared {
+		d = capped // reported with its expiry: the dashboard does not escalate it
+	}
 	until, expiresAt := time.Now().Add(localBanFor), (*string)(nil)
 	if d > 0 {
 		until = time.Now().Add(d)
@@ -2930,6 +2936,7 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 		}
 		return
 	}
+	tookStep()
 	log.Printf("[%s] banning %s: %s (count=%d)", source, ip, reason, count)
 	panelNoteLocalBan(ip, reason)
 	if err != nil {

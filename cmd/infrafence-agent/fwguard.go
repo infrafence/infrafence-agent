@@ -41,6 +41,13 @@ import (
 //     an hour, in the log and as an info event (never a warning or a
 //     firewall_conflict), and they do not count towards the back-off. A
 //     restore that repairs anything else is logged and reported as above.
+//   - A restore that repairs exactly what the last ones did, 30 s to 10
+//     minutes after the previous one, is another tool rewriting the same
+//     rules on a timer (on a Docker host, say), not new tampering: from the
+//     fourth in a row (the first three are reported as above, and raise a
+//     firewall_conflict) it is still repaired at once, but logged once and
+//     then summarized once an hour, as one warning event with recurring,
+//     instead of an event a minute. A different restore ends the run.
 const (
 	guardTick       = time.Second
 	guardQuick      = 5 * time.Second
@@ -54,6 +61,9 @@ const (
 	guardEventEvery = time.Minute
 	guardConflict   = time.Hour
 	guardExpected   = time.Hour
+	guardRecurGap   = 10 * time.Minute
+	guardRecurAfter = 3
+	guardRecurEvery = time.Hour
 )
 
 type firewallGuard struct {
@@ -94,6 +104,18 @@ type firewallGuard struct {
 	expN         int
 	expTools     map[string]bool
 	expWhat      map[string]bool
+
+	// Recurring restores (recurring): the repairs of the last restore,
+	// when, how many in a row, and whether the run was logged; then how
+	// many were counted since recSince, repairing what.
+	recKey    string
+	recLast   time.Time
+	recRun    int
+	recLogged bool
+	recAhead  map[string]bool // "jump-order:INPUT<MIGRABOX-IN-A": seen ahead in the run
+	recSince  time.Time
+	recN      int
+	recWhat   map[string]bool
 }
 
 func newFirewallGuard(client *api.Client) *firewallGuard {
@@ -128,6 +150,7 @@ func (g *firewallGuard) tick() {
 	now := g.now()
 	g.flushEvents(now)
 	g.flushExpected(now)
+	g.flushRecurring(now)
 	if g.backoff > 0 && now.Sub(g.lastTrouble) >= guardQuiet {
 		g.backoff, g.retryAt = 0, time.Time{}
 	}
@@ -188,6 +211,12 @@ func (g *firewallGuard) tick() {
 			g.lastExpected = now
 		}
 		g.noteExpected(now, tools, res.Repairs)
+		return
+	}
+	if g.recurring(now, res, followUp) {
+		if !followUp {
+			g.lastRepair = now
+		}
 		return
 	}
 	log.Printf("[firewall] guard: restored %v", res.Repairs)
@@ -382,6 +411,101 @@ func (g *firewallGuard) sendExpected(now time.Time, tools string, what []string,
 		},
 		OccurredAt: now.UTC().Format(time.RFC3339),
 	}})
+}
+
+// recurring reports whether a restore repeats the last ones on a timer and
+// is counted for flushRecurring instead of reported. The same restore means
+// the same repairs, and rules ahead of a moved jump that the run has seen
+// before: the run learns them over its first restores (a script that
+// alternates two chains, MIGRABOX-IN-A and -B, or renames its new chain,
+// shows them all by then); afterwards a rule ahead it never saw (a new
+// ACCEPT, another tool) ends the run and is reported at once. A follow-up
+// is part of the restore before it: it does not change the run, and is
+// counted only while one is being counted.
+func (g *firewallGuard) recurring(now time.Time, res firewall.EnsureResult, followUp bool) bool {
+	what := res.Repairs
+	key := strings.Join(sortedKeys(setOf(what)), ",")
+	ahead := map[string]bool{}
+	for r, targets := range res.Ahead {
+		for _, t := range strings.Split(targets, ",") {
+			ahead[r+"<"+t] = true
+		}
+	}
+	seen := func() bool {
+		for a := range ahead {
+			if !g.recAhead[a] {
+				return false
+			}
+		}
+		return true
+	}
+	if followUp {
+		if g.recRun <= guardRecurAfter || key != g.recKey || !seen() {
+			return false
+		}
+	} else {
+		gap := now.Sub(g.recLast)
+		switch {
+		case key != g.recKey || gap < guardBackToBack || gap > guardRecurGap:
+			g.recKey, g.recRun, g.recLogged, g.recAhead = key, 1, false, ahead
+		case g.recRun < guardRecurAfter:
+			g.recRun++ // still learning what comes ahead
+			for a := range ahead {
+				g.recAhead[a] = true
+			}
+		case seen():
+			g.recRun++
+		default:
+			g.recKey, g.recRun, g.recLogged, g.recAhead = key, 1, false, ahead
+		}
+		g.recLast = now
+		if g.recRun <= guardRecurAfter {
+			return false
+		}
+	}
+	if !g.recLogged {
+		g.recLogged = true
+		log.Printf("[firewall] guard: restored %v again, %d times in a row: another tool rewrites these rules on a timer (they are repaired each time). Further restores like this are summarized once an hour", what, g.recRun)
+	}
+	if g.recN == 0 {
+		g.recSince, g.recWhat = now, map[string]bool{}
+	}
+	g.recN++
+	for _, w := range what {
+		g.recWhat[w] = true
+	}
+	return true
+}
+
+// flushRecurring logs and reports the recurring restores counted, once an
+// hour, as one warning event: the rules are missing or out of order for up
+// to a minute each time.
+func (g *firewallGuard) flushRecurring(now time.Time) {
+	if g.recN == 0 || now.Sub(g.recSince) < guardRecurEvery {
+		return
+	}
+	what := sortedKeys(g.recWhat)
+	log.Printf("[firewall] guard: restored %v %d times in the last hour: another tool rewrites these rules on a timer", what, g.recN)
+	g.send([]api.EventRequest{{
+		Type:     "firewall_rules_restored",
+		Severity: "warning",
+		Details: map[string]string{
+			"restored":  strings.Join(what, ", "),
+			"count":     strconv.Itoa(g.recN),
+			"recurring": "true",
+			"hint":      "another tool rewrites these rules on a timer; the agent repairs them each time",
+		},
+		OccurredAt: now.UTC().Format(time.RFC3339),
+	}})
+	g.recN, g.recWhat = 0, nil
+}
+
+func setOf(list []string) map[string]bool {
+	m := make(map[string]bool, len(list))
+	for _, v := range list {
+		m[v] = true
+	}
+	return m
 }
 
 func sortedKeys(m map[string]bool) []string {

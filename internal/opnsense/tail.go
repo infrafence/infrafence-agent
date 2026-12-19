@@ -15,6 +15,15 @@ const maxLine = 64 << 10
 // day: a new target is a new file) and calls fn for each complete line
 // appended after the start. It returns when ctx ends.
 func Tail(ctx context.Context, path string, poll time.Duration, fn func(line string)) {
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	tail(ctx, path, t.C, fn)
+}
+
+// tail is Tail checking path at each tick: the file is opened before the
+// first tick is taken, and every line written before a tick is passed
+// before the next one is taken (what the tests step through).
+func tail(ctx context.Context, path string, tick <-chan time.Time, fn func(line string)) {
 	var f *os.File
 	var fi os.FileInfo
 	var r *bufio.Reader
@@ -42,8 +51,6 @@ func Tail(ctx context.Context, path string, poll time.Duration, fn func(line str
 		f, fi, r, partial = nf, st, bufio.NewReaderSize(nf, 64<<10), nil
 	}
 	open(false)
-	t := time.NewTicker(poll)
-	defer t.Stop()
 	defer func() {
 		if f != nil {
 			f.Close()
@@ -82,7 +89,7 @@ func Tail(ctx context.Context, path string, poll time.Duration, fn func(line str
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-tick:
 		}
 		st, err := os.Stat(path)
 		switch {

@@ -121,7 +121,7 @@ func TestFirewallIntegration(t *testing.T) {
 
 	t.Run("jump sits before the ufw ACCEPT and blocks the banned client", func(t *testing.T) {
 		lines := inputRules(t)
-		if len(lines) == 0 || lines[0] != jumpLine("INPUT", jumpComment, chainName) {
+		if len(lines) == 0 || base(lines)[0] != jumpLine("INPUT", jumpComment, chainName) {
 			t.Fatalf("INFRAFENCE jump is not first:\n%s", strings.Join(lines, "\n"))
 		}
 		if canConnect() {
@@ -137,7 +137,7 @@ func TestFirewallIntegration(t *testing.T) {
 			}
 			return
 		}
-		if !strings.Contains(raw, jumpLine("PREROUTING", rawComment, rawChainName)) ||
+		if !strings.Contains(altCommentRe.ReplaceAllString(raw, "--comment $1 "), jumpLine("PREROUTING", rawComment, rawChainName)) ||
 			!strings.Contains(raw, "-A "+rawChainName+" -m set --match-set "+banSetName+" src -j DROP") {
 			t.Fatalf("no raw early drop:\n%s", raw)
 		}
@@ -283,13 +283,40 @@ func TestFirewallIntegration(t *testing.T) {
 
 	t.Run("DOCKER-USER gets the jump and keeps it", func(t *testing.T) {
 		lines, _ := currentRules(dockerChain)
-		if len(lines) == 0 || lines[0] != jumpLine(dockerChain, jumpComment, chainName) {
+		if len(lines) == 0 || base(lines)[0] != jumpLine(dockerChain, jumpComment, chainName) {
 			t.Fatalf("DOCKER-USER jump missing:\n%s", strings.Join(lines, "\n"))
 		}
 		sh(t, "iptables -F DOCKER-USER && iptables -A DOCKER-USER -j RETURN")
 		if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "jump:"+dockerChain) {
 			t.Errorf("DOCKER-USER jump not restored: %v", res.Repairs)
 		}
+	})
+
+	t.Run("copies of the INPUT jump left by earlier versions are removed", func(t *testing.T) {
+		sh(t, "for i in $(seq 40); do iptables -A INPUT -m comment --comment "+jumpComment+" -j "+chainName+"; done")
+		if res := mustEnsure(t); len(res.Repairs) != 0 {
+			t.Errorf("a clean-up reported as a repair: %v", res.Repairs)
+		}
+		lines := inputRules(t)
+		if n := countLines(lines, jumpLines("INPUT", jumpComment, chainName)); n != 1 || base(lines)[0] != jumpLine("INPUT", jumpComment, chainName) {
+			t.Errorf("%d copies of the jump:\n%s", n, strings.Join(lines, "\n"))
+		}
+	})
+
+	t.Run("DOCKER-USER: another tool's DROP first is left alone, an ACCEPT is not", func(t *testing.T) {
+		sh(t, "iptables -I DOCKER-USER 1 -s 192.0.2.66/32 -j DROP")
+		if res := mustEnsure(t); len(res.Repairs) != 0 {
+			t.Errorf("moved behind a DROP: %v", res.Repairs)
+		}
+		sh(t, "iptables -I DOCKER-USER 1 -p tcp --dport 2222 -j ACCEPT")
+		if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "jump-order:"+dockerChain) {
+			t.Errorf("not moved ahead of an ACCEPT: %v", res.Repairs)
+		}
+		lines, _ := currentRules(dockerChain)
+		if len(lines) == 0 || base(lines)[0] != jumpLine(dockerChain, jumpComment, chainName) {
+			t.Errorf("DOCKER-USER:\n%s", strings.Join(lines, "\n"))
+		}
+		sh(t, "iptables -D DOCKER-USER -p tcp --dport 2222 -j ACCEPT && iptables -D DOCKER-USER -s 192.0.2.66/32 -j DROP")
 	})
 
 	t.Run("whitelist exempts from bans without opening anything", func(t *testing.T) {
@@ -490,7 +517,7 @@ func TestFirewallIntegration(t *testing.T) {
 		if canConnect() {
 			t.Fatal("egress to the client is not blocked")
 		}
-		sh(t, "iptables -D OUTPUT -m comment --comment "+egressComment+" -j "+egressChainName)
+		sh(t, "iptables -D OUTPUT -m comment --comment "+egressComment+" -j "+egressChainName+" || iptables -D OUTPUT -m comment --comment "+egressComment+altSuffix+" -j "+egressChainName)
 		if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "jump:OUTPUT") || canConnect() {
 			t.Fatalf("OUTPUT jump not restored: %v", res.Repairs)
 		}

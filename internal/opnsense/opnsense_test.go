@@ -257,53 +257,103 @@ func TestParseSyslogVariants(t *testing.T) {
 	}
 }
 
+// Stepped by hand: a tick is taken only once the previous one has been
+// handled, so two ticks after a write mean the write has been read.
 func TestTailFollowsLatestSymlink(t *testing.T) {
 	dir := t.TempDir()
 	day1 := filepath.Join(dir, "filter_20261114.log")
 	day2 := filepath.Join(dir, "filter_20261115.log")
 	latest := filepath.Join(dir, "latest.log")
-	os.WriteFile(day1, []byte("old line before start\n"), 0o644)
-	os.Symlink(day1, latest)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendTo := func(path, s string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		must(err)
+		_, err = f.WriteString(s)
+		must(err)
+		must(f.Close())
+	}
+	must(os.WriteFile(day1, []byte("old line before start\n"), 0o644))
+	must(os.Symlink(day1, latest))
 	var mu sync.Mutex
 	var got []string
+	tick := make(chan time.Time)
+	step := func() {
+		tick <- time.Time{}
+		tick <- time.Time{}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		Tail(ctx, latest, 20*time.Millisecond, func(l string) {
+		tail(ctx, latest, tick, func(l string) {
 			mu.Lock()
 			got = append(got, l)
 			mu.Unlock()
 		})
 		close(done)
 	}()
-	time.Sleep(60 * time.Millisecond)
-	f, _ := os.OpenFile(day1, os.O_APPEND|os.O_WRONLY, 0)
-	f.WriteString("a\nb-partial")
-	time.Sleep(60 * time.Millisecond)
-	f.WriteString("-done\n")
-	f.Close()
-	time.Sleep(60 * time.Millisecond)
+	step() // opened, at the end
+	appendTo(day1, "a\nb-partial")
+	step()
+	appendTo(day1, "-done\n")
+	step()
 	// Midnight: a new file and the symlink switched.
-	os.WriteFile(day2, []byte("c\n"), 0o644)
-	os.Remove(latest)
-	os.Symlink(day2, latest)
-	time.Sleep(100 * time.Millisecond)
-	f, _ = os.OpenFile(day2, os.O_APPEND|os.O_WRONLY, 0)
-	f.WriteString("d\n")
-	f.Close()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(got)
-		mu.Unlock()
-		if n >= 4 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	must(os.WriteFile(day2, []byte("c\n"), 0o644))
+	must(os.Remove(latest))
+	must(os.Symlink(day2, latest))
+	step()
+	appendTo(day2, "d\n")
+	step()
 	cancel()
 	<-done
+	mu.Lock()
+	defer mu.Unlock()
 	if want := []string{"a", "b-partial-done", "c", "d"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+// The symlink missing for a tick (being switched) is retried, not fatal.
+func TestTailSymlinkGoneForATick(t *testing.T) {
+	dir := t.TempDir()
+	day1 := filepath.Join(dir, "filter_20261114.log")
+	day2 := filepath.Join(dir, "filter_20261115.log")
+	latest := filepath.Join(dir, "latest.log")
+	if err := os.WriteFile(day1, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(day1, latest); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	tick := make(chan time.Time)
+	step := func() { tick <- time.Time{}; tick <- time.Time{} }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		tail(ctx, latest, tick, func(l string) { got = append(got, l) })
+		close(done)
+	}()
+	step()
+	if err := os.Remove(latest); err != nil {
+		t.Fatal(err)
+	}
+	step()
+	if err := os.WriteFile(day2, []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(day2, latest); err != nil {
+		t.Fatal(err)
+	}
+	step()
+	cancel()
+	<-done
+	if want := []string{"new"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %q want %q", got, want)
 	}
 }
