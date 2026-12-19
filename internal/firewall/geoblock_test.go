@@ -45,15 +45,16 @@ func TestCountryDropsComeAfterTheAllowList(t *testing.T) {
 }
 
 func TestExcludeAddrs(t *testing.T) {
-	cidrs := []string{"198.51.100.0/24", "203.0.113.8/31", "192.0.2.1/32", "2001:db8::/32"}
+	cidrs := []string{"198.51.100.0/24", "203.0.113.8/31", "192.0.2.1/32", "2001:db8::/126", "2001:db9::/32"}
 	got, n := excludeAddrs(cidrs, []string{"198.51.100.77", "203.0.113.9", "192.0.2.1", "10.9.9.9", "::ffff:198.51.100.77", "2001:db8::1", "junk"})
 	want := []string{
 		"198.51.100.0/26", "198.51.100.64/29", "198.51.100.72/30", "198.51.100.76/32",
 		"198.51.100.78/31", "198.51.100.80/28", "198.51.100.96/27", "198.51.100.128/25",
 		"203.0.113.8/32",
-		"2001:db8::/32",
+		"2001:db8::/128", "2001:db8::2/127",
+		"2001:db9::/32",
 	}
-	if !reflect.DeepEqual(got, want) || n != 3 {
+	if !reflect.DeepEqual(got, want) || n != 4 {
 		t.Fatalf("got %v (%d excluded), want %v", got, n, want)
 	}
 	if got, n := excludeAddrs(cidrs, nil); !reflect.DeepEqual(got, cidrs) || n != 0 {

@@ -55,17 +55,22 @@ type fwState struct {
 	// not in the ipset yet.
 	restored    bool
 	threat      []string // threat-feed CIDRs; nil when not blocking
+	threat6     []string // the IPv6 ones
 	geo         map[string][]string
 	userRules   [][]string // iptables args of dashboard rules, in order
 	closedPorts []int      // TCP ports closed to public sources
 	egress      []string   // IPv4 addresses the host may not reach
 	// Addresses kept off the web ports and until when (webblock.go): the
-	// rules are added with the first one, and the set made then.
-	webBlocks        map[string]time.Time
-	webBlockUsed     bool
-	webBlockSet      bool
-	webBlockFailedAt time.Time
-	legacyDone       bool
+	// rules are added with the first one, and the set made then; the same
+	// for IPv6 addresses (the fields ending in 6).
+	webBlocks         map[string]time.Time
+	webBlockUsed      bool
+	webBlockSet       bool
+	webBlockFailedAt  time.Time
+	webBlockUsed6     bool
+	webBlockSet6      bool
+	webBlock6FailedAt time.Time
+	legacyDone        bool
 
 	// What the chains looked like right after our last rebuild, as iptables
 	// prints them (it normalizes, e.g. adds /32 and -m tcp), and the desired
@@ -89,6 +94,12 @@ type fwState struct {
 	v6Applied   []string
 	v6FailedKey string
 	v6InForce   bool
+
+	// INFRAFENCE and INFRAFENCE-RULES over IPv6 (main6.go).
+	main6 main6State
+	// ruleExempt: the addresses of SetRuleExempt, read at the start of
+	// the current Ensure.
+	ruleExempt []string
 
 	// The raw-table early drop (raw.go): wanted (SetEarlyDrop), and the
 	// chain as last applied, like the filter chains. A desired state
@@ -208,12 +219,7 @@ func (s *fwState) desiredRules(ipset bool) (main []string, user []string) {
 		if s.threat != nil {
 			main = append(main, fmt.Sprintf("-A %s -m set --match-set %s src -j DROP", chainName, threatSetName))
 		}
-		var geo []string
-		for set := range s.geo {
-			geo = append(geo, set)
-		}
-		sort.Strings(geo)
-		for _, set := range geo {
+		for _, set := range s.geoSets("inet") {
 			main = append(main, fmt.Sprintf("-A %s -m set --match-set %s src -j DROP", chainName, set))
 		}
 	} else {
@@ -233,9 +239,23 @@ func (s *fwState) desiredRules(ipset bool) (main []string, user []string) {
 		}
 	}
 	for _, r := range s.userRules {
-		user = append(user, "-A "+rulesChainName+" "+strings.Join(r, " "))
+		if r = unmapped(r); ruleIs4(r) && safeArgs(r) {
+			user = append(user, "-A "+rulesChainName+" "+strings.Join(r, " "))
+		}
 	}
 	return main, user
+}
+
+// geoSets returns the country sets of family ("inet" or "inet6"), sorted.
+func (s *fwState) geoSets(family string) []string {
+	var geo []string
+	for set := range s.geo {
+		if setFamily(set) == family {
+			geo = append(geo, set)
+		}
+	}
+	sort.Strings(geo)
+	return geo
 }
 
 func subJumps() []string {
@@ -519,9 +539,11 @@ func (s *fwState) syncChains(ipset bool) (repaired []string, err error) {
 	return repaired, nil
 }
 
-func chainsKey(want map[string][]string) string {
+func chainsKey(want map[string][]string) string { return chainsKeyOf(ourChains, want) }
+
+func chainsKeyOf(chains []string, want map[string][]string) string {
 	var b strings.Builder
-	for _, c := range ourChains {
+	for _, c := range chains {
 		b.WriteString(strings.Join(want[c], "\n"))
 		b.WriteString("\n--\n")
 	}
@@ -530,19 +552,25 @@ func chainsKey(want map[string][]string) string {
 
 // restoreChains replaces the contents of our chains in one iptables-restore.
 func restoreChains(want map[string][]string) error {
+	return restoreChainsWith("iptables-restore", ourChains, want)
+}
+
+// restoreChainsWith is restoreChains for iptables-restore or
+// ip6tables-restore.
+func restoreChainsWith(bin string, chains []string, want map[string][]string) error {
 	var b strings.Builder
 	b.WriteString("*filter\n")
-	for _, c := range ourChains {
+	for _, c := range chains {
 		fmt.Fprintf(&b, ":%s - [0:0]\n", c)
 	}
-	for _, c := range ourChains {
+	for _, c := range chains {
 		for _, l := range want[c] {
 			b.WriteString(l + "\n")
 		}
 	}
 	b.WriteString("COMMIT\n")
-	if out, err := runStdin(b.String(), "iptables-restore", "--noflush"); err != nil {
-		return fmt.Errorf("iptables-restore: %s (%w)", out, err)
+	if out, err := runStdin(b.String(), bin, "--noflush"); err != nil {
+		return fmt.Errorf("%s: %s (%w)", bin, out, err)
 	}
 	return nil
 }
@@ -801,8 +829,10 @@ type EnsureResult struct {
 // Ensure makes the host's firewall match the agent's state. Safe to call
 // often: it only changes what is missing or wrong.
 func Ensure() (res EnsureResult, err error) {
+	exempt := ruleExemptSnapshot()
 	fw.Lock()
 	defer fw.Unlock()
+	fw.ruleExempt = exempt
 	res = EnsureResult{First: !fw.initialized}
 	if fw.disabled {
 		return res, nil
@@ -850,9 +880,10 @@ func Ensure() (res EnsureResult, err error) {
 	}
 	res.Repairs = append(res.Repairs, ensureDockerJump()...)
 	res.Repairs = append(res.Repairs, fw.ensureRaw(ipset)...)
-	res.Repairs = append(res.Repairs, fw.ensurePorts6()...)
+	res.Repairs = append(res.Repairs, fw.ensurePorts6(ipset && !fw.main6.perIP)...)
+	res.Repairs = append(res.Repairs, fw.ensureMain6(ipset)...)
 	// Only now, and only what is in force in nf_tables.
-	res.Repairs = append(res.Repairs, removeStaleLegacy(peErr == nil, fw.v6InForce, false)...)
+	res.Repairs = append(res.Repairs, removeStaleLegacy(peErr == nil, fw.v6InForce, fw.main6.inForce, false)...)
 	fw.initialized = true
 	return res, peErr
 }
@@ -862,7 +893,8 @@ func Ensure() (res EnsureResult, err error) {
 //
 // NeedsRepair reports whether the INPUT jump to the INFRAFENCE chain is
 // gone or no longer ahead of the first rule that can ACCEPT (a banned
-// address would pass behind it), with a single "iptables -S INPUT": cheap
+// address would pass behind it), with one "iptables -S INPUT" (and one of
+// ip6tables where the agent blocks over IPv6): cheap
 // enough for the guard to ask every few seconds, so the bans are back within
 // seconds of a firewall rebuild (csf -r, a ufw or firewalld reload,
 // iptables-restore) instead of at the next full Ensure. An error (iptables
@@ -870,14 +902,22 @@ func Ensure() (res EnsureResult, err error) {
 // while switched off.
 func NeedsRepair() (bool, error) {
 	fw.Lock()
-	skip := !fw.initialized || fw.disabled
+	skip, v6 := !fw.initialized || fw.disabled, fw.main6.inForce
 	fw.Unlock()
 	if skip {
 		return false, nil
 	}
-	out, err := run("iptables", "-S", "INPUT")
+	if missing, err := jumpBehind("iptables"); missing || err != nil || !v6 {
+		return missing, err
+	}
+	return jumpBehind("ip6tables")
+}
+
+// jumpBehind is NeedsRepair for iptables or ip6tables.
+func jumpBehind(bin string) (bool, error) {
+	out, err := run(bin, "-S", "INPUT")
 	if err != nil {
-		return false, fmt.Errorf("iptables -S INPUT: %s (%w)", out, err)
+		return false, fmt.Errorf("%s -S INPUT: %s (%w)", bin, out, err)
 	}
 	var lines []string
 	for _, l := range strings.Split(out, "\n") {
@@ -899,7 +939,8 @@ func SetAllowList(entries []string) {
 	if changed {
 		kept := fw.egress[:0:0]
 		for _, ip := range fw.egress {
-			if reason := fw.egressRefusal(ip); reason != "" {
+			// (Not one refused only because IPv6 is not in force now.)
+			if reason := fw.egressRefusal(ip); reason != "" && reason != "ipv6_unsupported" {
 				log.Printf("[firewall] egress block to %s lifted: %s", ip, reason)
 				continue
 			}
@@ -963,10 +1004,12 @@ func (s *fwState) resetSnapshotsLocked() {
 	s.lastDesired, s.applied = "", nil
 	s.peFailedKey, s.peInForce = "", false
 	s.v6Desired, s.v6Applied, s.v6FailedKey, s.v6InForce = "", nil, "", false
+	s.main6 = main6State{}
 	s.rawDesired, s.rawApplied, s.rawFailedKey, s.rawInForce = "", nil, "", false
 	s.legacyDone = true
 	clear(s.webBlocks)
 	s.webBlockUsed, s.webBlockSet, s.webBlockFailedAt = false, false, time.Time{}
+	s.webBlockUsed6, s.webBlockSet6, s.webBlock6FailedAt = false, false, time.Time{}
 }
 
 // RestoreAllowList sets the allow list saved before a restart, before Init,
@@ -983,8 +1026,11 @@ func RestoreAllowList(entries []string) {
 func RemoveAll() []string {
 	done := removeChainsOf("iptables")
 	migrateLegacy()
+	if hasIp6tables() {
+		done = append(done, removeMain6Of("ip6tables")...)
+	}
 	done = append(done, removePorts6()...)
-	done = append(done, removeStaleLegacy(true, true, true)...)
+	done = append(done, removeStaleLegacy(true, true, true, true)...)
 	if HasIpset() {
 		if out, err := run("ipset", "list", "-n"); err == nil {
 			for _, n := range strings.Fields(out) {
@@ -1048,15 +1094,15 @@ var (
 // stale: it keeps closed ports and dashboard rules that were changed since,
 // and its references keep the sets from being destroyed. Only ever the
 // agent's own jumps and chains, and only where the nf_tables copy is in
-// force (v4, v6: false while its rules were refused there, so the legacy
+// force (v4, ports6, main6: false while its rules were refused there, so the legacy
 // copy stays the one that works). Left alone while Docker's DOCKER-USER
 // chain is only in legacy (Docker still runs on that backend until it
 // restarts): there the legacy jump is what protects published ports;
 // uninstall removes them all the same. Nothing when the legacy filter table is not loaded (listing it would load
 // it).
-func removeStaleLegacy(v4, v6, uninstall bool) []string {
+func removeStaleLegacy(v4, ports6, main6, uninstall bool) []string {
 	v4 = v4 && tableLoaded(legacyTables4, "filter")
-	v6 = v6 && tableLoaded(legacyTables6, "filter")
+	v6 := (ports6 || main6) && tableLoaded(legacyTables6, "filter")
 	if !v4 && !v6 {
 		return nil
 	}
@@ -1091,8 +1137,13 @@ func removeStaleLegacy(v4, v6, uninstall bool) []string {
 		}
 	}
 	if v6 && isNft("ip6tables") {
-		if out := legacy("ip6tables-legacy"); out != "" && !dockerOnLegacy("ip6tables", out, ports6Comment, portsChainName) {
-			done = append(done, removePorts6Of("ip6tables-legacy")...)
+		if out := legacy("ip6tables-legacy"); out != "" {
+			if main6 && !dockerOnLegacy("ip6tables", out, jumpComment, chainName) {
+				done = append(done, removeMain6Of("ip6tables-legacy")...)
+			}
+			if ports6 && !dockerOnLegacy("ip6tables", out, ports6Comment, portsChainName) {
+				done = append(done, removePorts6Of("ip6tables-legacy")...)
+			}
 		}
 	}
 	if len(done) > 0 {

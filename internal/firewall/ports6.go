@@ -15,7 +15,7 @@ import (
 // from INPUT ahead of any rule that can ACCEPT and first in DOCKER-USER when
 // Docker has one. There is no INFRAFENCE chain in ip6tables, so the chain
 // itself returns early for loopback, private (ULA, link-local) and
-// allow-listed sources. Egress blocks stay IPv4 only.
+// allow-listed sources. The IPv6 web blocks (webblock.go) are in it too.
 const ports6Comment = "infrafence-ports"
 
 // privateSources6 are never affected by a closed port.
@@ -58,8 +58,9 @@ func (s *fwState) allowEntries6() []string {
 }
 
 // ports6Rules returns the contents of the IPv6 INFRAFENCE-PORTS chain.
-func (s *fwState) ports6Rules() []string {
-	if len(s.closedPorts) == 0 {
+func (s *fwState) ports6Rules(ipset bool) []string {
+	web := s.webBlockRules6(ipset)
+	if len(s.closedPorts)+len(web) == 0 {
 		return nil
 	}
 	rules := []string{fmt.Sprintf("-A %s -i lo -j RETURN", portsChainName)}
@@ -69,28 +70,44 @@ func (s *fwState) ports6Rules() []string {
 	for _, p := range s.closedPorts {
 		rules = append(rules, fmt.Sprintf("-A %s -p tcp -m conntrack --ctstate NEW --ctorigdstport %d -j DROP", portsChainName, p))
 	}
-	return rules
+	return append(rules, web...)
 }
 
 // ensurePorts6 keeps the IPv6 chain and its jumps in place. Failures are
 // logged and leave ports6InForce false: callers then report the ports as
 // closed over IPv4 only.
-func (s *fwState) ensurePorts6() (repaired []string) {
+func (s *fwState) ensurePorts6(ipset bool) (repaired []string) {
 	if !hasIp6tables() {
 		s.v6InForce = false
 		return nil
 	}
-	want := s.ports6Rules()
+	if ipset {
+		if what := s.ensureWebBlockSet6(); what != "" {
+			repaired = append(repaired, what)
+		}
+	}
+	want := s.ports6Rules(ipset)
 	key := strings.Join(want, "\n")
 	have, ok := currentRulesOf("ip6tables", portsChainName)
 	if !ok || key != s.v6Desired || !equal(have, s.v6Applied) {
-		var b strings.Builder
-		fmt.Fprintf(&b, "*filter\n:%s - [0:0]\n", portsChainName)
-		for _, l := range want {
-			b.WriteString(l + "\n")
+		restore := func(want []string) (string, error) {
+			var b strings.Builder
+			fmt.Fprintf(&b, "*filter\n:%s - [0:0]\n", portsChainName)
+			for _, l := range want {
+				b.WriteString(l + "\n")
+			}
+			b.WriteString("COMMIT\n")
+			return runStdin(b.String(), "ip6tables-restore", "--noflush")
 		}
-		b.WriteString("COMMIT\n")
-		if out, err := runStdin(b.String(), "ip6tables-restore", "--noflush"); err != nil {
+		out, err := restore(want)
+		if err != nil && len(s.webBlockRules6(ipset)) > 0 {
+			// The closed ports do not go with the web block rules.
+			s.failWebBlocks6Locked(fmt.Errorf("ip6tables-restore: %s (%w)", out, err))
+			want = s.ports6Rules(ipset)
+			key = strings.Join(want, "\n")
+			out, err = restore(want)
+		}
+		if err != nil {
 			if key != s.v6FailedKey {
 				log.Printf("[firewall] ip6tables-restore %s: %s (%v)", portsChainName, out, err)
 			}

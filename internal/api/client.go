@@ -347,6 +347,7 @@ type HeartbeatRequest struct {
 	FirewallMode        string             `json:"firewall_mode,omitempty"`
 	BanCapacity         int                `json:"ban_capacity,omitempty"`
 	ActiveBans          int                `json:"active_bans,omitempty"`
+	IPv6Enforced        bool               `json:"ipv6_enforced"` // always sent: false is told apart from an agent before 1.0.49
 	KubernetesInfo      interface{}        `json:"kubernetes_info,omitempty"`
 	YaraInstalled       bool               `json:"yara_installed,omitempty"`
 	ModsecActive        bool               `json:"modsec_active,omitempty"`

@@ -360,12 +360,25 @@ func runAgent() {
 
 	// Initialize proactive country geoblocker (ipset hash:net)
 	// Panel URL is protected so geoblocking never cuts off agent ↔ panel communication.
+	// IPv4 and IPv6 networks: the IPv4 ones are blocked even when the
+	// IPv6 ones cannot be read.
 	geoBlocker := firewall.NewGeoBlocker(func(cc string) ([]string, error) {
-		return geo.ExtractCIDRs(cc)
+		v4, err := geo.ExtractCIDRs(cc)
+		if err != nil {
+			return nil, err
+		}
+		v6, err := geo.ExtractCIDRs6(cc)
+		if err != nil {
+			log.Printf("[geoblock] %s: IPv6 networks not blocked: %v", cc, err)
+		}
+		return slices.Concat(v4, v6), nil
 	}, cfg.ServerURL)
 	// Left out of every country set: the SSH sessions open now and the
 	// addresses with an SSH login in the last 30 days (sshlogins.go).
 	geoBlocker.SetExempt(func() []string { return append(sshSessionAddrs(), sshLoginExempt()...) })
+	// The same addresses are spared over IPv6 by a dashboard rule that
+	// blocks everyone (it was made thinking of IPv4).
+	firewall.SetRuleExempt(func() []string { return append(sshSessionAddrs(), sshLoginExempt()...) })
 	rebuild := func() {
 		if active := geoBlocker.ActiveCountries(); len(active) > 0 {
 			geoBlocker.Reload()
@@ -990,6 +1003,7 @@ func runAgent() {
 				FirewallMode:      fwStatus.Mode,
 				BanCapacity:       fwStatus.Capacity,
 				ActiveBans:        fwStatus.ActiveBans,
+				IPv6Enforced:      firewall.IPv6InForce(),
 				KubernetesInfo:    collectK8sInfo(k8sClient),
 				YaraInstalled: func() bool {
 					if yaraScanner != nil {

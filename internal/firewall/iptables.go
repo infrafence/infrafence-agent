@@ -58,7 +58,7 @@ func FirewallStatus() Status {
 			Mode:       "ipset",
 			HasIpset:   true,
 			Capacity:   ipsetBanCap,
-			ActiveBans: ipsetEntryCount(banSetName),
+			ActiveBans: ipsetEntryCount(banSetName) + ipsetEntryCount(banSet6Name),
 			CSF:        csf,
 		}
 	}
@@ -281,7 +281,7 @@ func BanIPOnceUntil(ip string, expires time.Time) (added bool, err error) {
 		return false, fmt.Errorf("refusing to ban safe IP: %s", ip)
 	}
 	if !enforceable(parsed) {
-		return false, fmt.Errorf("IPv6 bans need ipset: %s", ip)
+		return false, fmt.Errorf("nothing can be blocked over IPv6 on this server: %s", ip)
 	}
 	added, out := claimBan(parsed.String(), expires)
 	evicted(out)
@@ -310,16 +310,18 @@ func applyBan(parsed net.IP, ip string) error {
 	if Disabled() {
 		return nil // recorded, applied when protection is back
 	}
-	if HasIpset() {
-		return ipsetAdd(banSetName, ip)
+	if parsed.To4() == nil && !IPv6InForce() {
+		return fmt.Errorf("%s is recorded, but nothing is blocked over IPv6 on this server", ip)
 	}
-	if parsed.To4() == nil {
-		return fmt.Errorf("IPv6 bans need ipset: %s", ip)
+	v6Rules := parsed.To4() == nil && perIPBans6()
+	if HasIpset() && !v6Rules {
+		return ipsetAdd(banSetOf(parsed), parsed.String())
 	}
-	if _, err := run("iptables", "-C", chainName, "-s", ip, "-j", "DROP"); err == nil {
+	bin := iptablesOf(parsed)
+	if _, err := run(bin, "-C", chainName, "-s", ip, "-j", "DROP"); err == nil {
 		return nil
 	}
-	if out, err := run("iptables", "-A", chainName, "-s", ip, "-j", "DROP"); err != nil {
+	if out, err := run(bin, "-A", chainName, "-s", ip, "-j", "DROP"); err != nil {
 		return fmt.Errorf("ban %s: %s (%w)", ip, out, err)
 	}
 	return nil
@@ -342,10 +344,15 @@ func UnbanIP(ip string) error {
 		return nil
 	}
 
-	if HasIpset() {
-		return ipsetDel(banSetName, ip)
+	v6 := parsed.To4() == nil
+	if HasIpset() && !(v6 && perIPBans6()) {
+		// Also while IPv6 is not in force: the set may come back in use.
+		if err := ipsetDel(banSetOf(parsed), parsed.String()); err != nil && (!v6 || IPv6InForce()) {
+			return err
+		}
+		return nil
 	}
-	_, _ = run("iptables", "-D", chainName, "-s", ip, "-j", "DROP")
+	_, _ = run(iptablesOf(parsed), "-D", chainName, "-s", ip, "-j", "DROP")
 	return nil
 }
 
@@ -436,6 +443,15 @@ func ApplyBans(bans []Ban) {
 		if err := ipsetBatchAdd(banSetName, safe); err != nil {
 			log.Printf("[firewall] ipset batch ban failed: %v", err)
 		}
+		if perIPBans6() {
+			fw.Lock()
+			fw.syncPerIP6()
+			fw.Unlock()
+		} else if IPv6InForce() {
+			if err := ipsetBatchAdd(banSet6Name, safe); err != nil {
+				log.Printf("[firewall] ipset batch ban failed: %v", err)
+			}
+		}
 	} else if _, err := Ensure(); err != nil {
 		log.Printf("[firewall] apply bans: %v", err)
 	}
@@ -448,6 +464,7 @@ func ApplyBans(bans []Ban) {
 // It only touches the agent's own bans (INFRAFENCE chain / ipset), never
 // rules someone else put in INPUT.
 func CleanupStaleBans(activeBanIPs map[string]bool, activeRuleIPs map[string]bool) int {
+	activeBanIPs, activeRuleIPs = canonicalIPs(activeBanIPs), canonicalIPs(activeRuleIPs)
 	fw.Lock()
 	var stale []string
 	for ip := range fw.bans {
@@ -470,10 +487,15 @@ func CleanupStaleBans(activeBanIPs map[string]bool, activeRuleIPs map[string]boo
 	if HasIpset() {
 		// Also drop set members the agent no longer knows about (e.g. from
 		// before a restart).
-		for _, ip := range ipsetListMembers(banSetName) {
-			if !activeBanIPs[ip] && !activeRuleIPs[ip] {
-				if err := ipsetDel(banSetName, ip); err == nil {
-					removed++
+		for _, set := range []string{banSetName, banSet6Name} {
+			for _, ip := range ipsetListMembers(set) {
+				if p := net.ParseIP(ip); p != nil {
+					ip = p.String()
+				}
+				if !activeBanIPs[ip] && !activeRuleIPs[ip] {
+					if err := ipsetDel(set, ip); err == nil {
+						removed++
+					}
 				}
 			}
 		}
@@ -485,10 +507,27 @@ func CleanupStaleBans(activeBanIPs map[string]bool, activeRuleIPs map[string]boo
 			}
 		}
 	}
+	if len(stale) > 0 && perIPBans6() {
+		fw.Lock()
+		fw.syncPerIP6()
+		fw.Unlock()
+	}
 	if removed > 0 {
 		log.Printf("[firewall] cleanup: removed %d expired bans", removed)
 	}
 	return removed
+}
+
+// canonicalIPs returns the addresses as the agent writes its bans.
+func canonicalIPs(ips map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(ips))
+	for ip, v := range ips {
+		if p := net.ParseIP(ip); p != nil {
+			ip = p.String()
+		}
+		out[ip] = out[ip] || v
+	}
+	return out
 }
 
 // ParsedRule represents an iptables rule parsed from `iptables -S INPUT`.
