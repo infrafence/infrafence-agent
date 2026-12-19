@@ -110,7 +110,7 @@ A blocked bot is refused, its address is not banned: nginx or Apache refuses its
 
 ### Malware scanner
 - **Signature scanning** — 28 built-in patterns for web shells, backdoors, crypto miners and phishing kits
-- **YARA engine** — web-relevant community rules from [YARA Forge](https://github.com/YARAHQ/yara-forge), refreshed daily, only from sources whose license allows commercial use (signature-base, ReversingLabs). Needs the `yara` tool, installable with one click from the dashboard
+- **YARA engine** — web-relevant community rules from [YARA Forge](https://github.com/YARAHQ/yara-forge), refreshed daily, only from sources whose license allows commercial use (signature-base, ReversingLabs). Needs the `yara` tool (4.0 or later), installable with one click from the dashboard
 - **Every finding** explains why it matched, its severity and the file's SHA-256, with links to check it on public malware databases
 - **Framework detection** — WordPress, Laravel, Django, Symfony, CakePHP, CodeIgniter, Node/Express, Rails, Joomla, Drupal
 - **Framework security checks** — `.env` exposure, DEBUG mode, APP_KEY, loose permissions, Telescope, wp-config

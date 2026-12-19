@@ -2,6 +2,9 @@
 
 All notable changes to the InfraFence Agent.
 
+## v1.0.49 (unreleased)
+- **fix: YARA scans find malware again with YARA 4.0 and 4.1** (Ubuntu 22.04, Debian 11). The rule files were given to `yara` as `forge:/etc/infrafence/...`, which YARA before 4.2 reads as one file name it cannot open, and YARA 4.0 also refused `-N`; every YARA scan failed and was taken for "no matches". The rules are now named relative to their directory, `-N` is given from YARA 4.1, and a failed YARA scan is logged with `yara`'s own error. YARA 3.x (Ubuntu 20.04) still has no YARA scan, the signature scan goes on. On those servers YARA now reads the web roots' files at each scan, at low priority, one thread and at most 5 minutes per web root, as it already did with YARA 4.2 and later.
+
 ## v1.0.48
 - **feat: the AI tools people use have a category of their own.** Tools a person uses (Claude, ChatGPT, Codex and other assistants, in a browser, an editor or a terminal) were listed with the crawlers that collect pages for AI companies, so blocking "AI crawlers" blocked them too. They are now `ai-assistant`, only logged unless you choose otherwise; a block on AI crawlers no longer touches them, so to keep refusing them, block the new category too. A rule you set for a single bot stays as it is.
 - **fix: a bot you block is kept off the web, not banned from the server.** A blocked name in the User-Agent used to ban the address from every port, mail and SSH included, and on a shared address everyone behind it. Where the agent manages the web server's bot rules, nginx or Apache refuses the request and nothing else happens. Elsewhere the address loses ports 80 and 443 for one hour. It is not a ban: it is reported as `bot_detected` with `web_block_minutes`, and other services stay reachable. When nothing is blocked, the event says why in `not_banned`. IPv4 only, like the bans.
