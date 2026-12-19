@@ -889,8 +889,9 @@ func runAgent() {
 				log.Printf("[updater] heartbeat failed: %v", err)
 				return
 			}
+			// Asked for from the dashboard: not held back by the update window.
 			if resp.LatestAgentVersion != nil && resp.AgentDownloadBaseURL != nil {
-				maybeUpdate(apiClient, *resp.LatestAgentVersion, *resp.AgentDownloadBaseURL, reportUpdateEvent)
+				maybeUpdate(apiClient, *resp.LatestAgentVersion, *resp.AgentDownloadBaseURL, true, reportUpdateEvent)
 			}
 		},
 		OnMalwareScanRequested: func(p ws.MalwareScanRequestedPayload) {
@@ -1056,7 +1057,7 @@ func runAgent() {
 
 			// Check for agent update
 			if resp.LatestAgentVersion != nil && resp.AgentDownloadBaseURL != nil {
-				go maybeUpdate(apiClient, *resp.LatestAgentVersion, *resp.AgentDownloadBaseURL, reportUpdateEvent)
+				go maybeUpdate(apiClient, *resp.LatestAgentVersion, *resp.AgentDownloadBaseURL, false, reportUpdateEvent)
 			}
 
 			// Pick up real-time push once the server reports it, without
@@ -1165,8 +1166,9 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		// suspended (host settings aren't applied in this state, so read the
 		// customer's update choice here).
 		autoUpdate.Store(autoUpdateChosen(sync.Config.MonitorConfig))
+		applyUpdateWindow(sync.Config.UpdateWindow)
 		if sync.AgentUpdate != nil && sync.AgentUpdate.LatestVersion != "" {
-			go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, reportUpdateEvent)
+			go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, agentUpdateImmediate(sync.AgentUpdate), reportUpdateEvent)
 		}
 		return nil
 	}
@@ -1332,6 +1334,7 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 	// Threat intel: lists the agent downloads itself (internal/intel) plus any
 	// the dashboard sends. Re-applied only when one of its inputs changes.
 	applyHostSettings(sync.Config.MonitorConfig)
+	applyUpdateWindow(sync.Config.UpdateWindow)
 	intelState.Lock()
 	intelState.monitorMode = sync.Config.MonitorMode
 	intelState.whitelist = append(append([]string{}, wlIPs...), wlCIDRs...)
@@ -1675,7 +1678,7 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 
 	// Check for agent update from sync response
 	if sync.AgentUpdate != nil && sync.AgentUpdate.LatestVersion != "" {
-		go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, reportUpdateEvent)
+		go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, agentUpdateImmediate(sync.AgentUpdate), reportUpdateEvent)
 	}
 
 	// Panel changes the dashboard could not be told about yet.

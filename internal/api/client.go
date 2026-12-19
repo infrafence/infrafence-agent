@@ -466,6 +466,11 @@ type BanRequest struct {
 type AgentUpdateInfo struct {
 	LatestVersion   string `json:"latest_version"`
 	DownloadBaseURL string `json:"download_base_url"`
+	// InstallNow marks an update a person asked for ("Install now" in the
+	// dashboard) and Security a release that fixes a security problem in the
+	// agent: both are installed at once, outside the update window.
+	InstallNow bool `json:"install_now,omitempty"`
+	Security   bool `json:"security,omitempty"`
 }
 
 // WafRule is a dynamic WAF detection pattern synced from the panel.
@@ -714,6 +719,20 @@ type SyncConfig struct {
 	// SSH users whose logins never protect an address (Settings, SSH service
 	// users). Absent from dashboards that don't send it: nil keeps the list.
 	SSHServiceUsers *[]string `json:"ssh_service_users,omitempty"`
+	// UpdateWindow is when automatic agent updates are installed. Absent
+	// from dashboards that don't send it: updates are installed as soon as
+	// they are offered.
+	UpdateWindow *UpdateWindow `json:"update_window,omitempty"`
+}
+
+// UpdateWindow is the organization's update window (Settings): whole hours
+// of local time in Timezone, from Start (included) to End (excluded); a
+// window may cross midnight (22 to 4). An empty or unknown Timezone means
+// the server's own time zone.
+type UpdateWindow struct {
+	Start    *int   `json:"start"`
+	End      *int   `json:"end"`
+	Timezone string `json:"timezone,omitempty"`
 }
 
 // Resolution says a problem event's subject ("port:tcp/3306",
