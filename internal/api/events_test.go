@@ -917,3 +917,274 @@ func TestFlushGivesUpWhileHeld(t *testing.T) {
 		t.Fatalf("depth %d, want the event kept", s.depth())
 	}
 }
+
+// attackFrom is an urgent brute force event from the n-th address.
+func attackFrom(n int) EventRequest {
+	return EventRequest{Type: "brute_force", Severity: "critical", SourceIP: "198.51." + strconv.Itoa(n/250) + "." + strconv.Itoa(n%250),
+		Details: map[string]string{"n": strconv.Itoa(n)}, OccurredAt: "2026-10-15T12:00:00Z"}
+}
+
+func queuedTypes(s *eventSender) map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := map[string]int{}
+	for _, q := range s.queue {
+		m[q.ev.Type]++
+	}
+	return m
+}
+
+// The queue's counters match what it holds.
+func checkCounters(t *testing.T, s *eventSender) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var urgent, attack, attackBytes, bytes int
+	for _, q := range s.queue {
+		bytes += q.size
+		if q.urgent {
+			urgent++
+		}
+		if q.attack {
+			attack++
+			attackBytes += q.size
+		}
+		if q.size != eventSize(q.ev) {
+			t.Fatalf("event %s: size %d, holds %d", q.ev.Type, q.size, eventSize(q.ev))
+		}
+	}
+	if urgent != s.urgent || attack != s.attack || attackBytes != s.attackBytes || bytes != s.bytes {
+		t.Fatalf("counters urgent %d attack %d/%d bytes %d, queue holds %d %d/%d %d",
+			s.urgent, s.attack, s.attackBytes, s.bytes, urgent, attack, attackBytes, bytes)
+	}
+}
+
+func TestAttackFloodNeverDropsIntegrityEvents(t *testing.T) {
+	s, _ := idleSender()
+	integrity := []EventRequest{
+		{Type: "malware_realtime", Severity: "critical", Details: map[string]string{"file_path": "/var/www/x.php"}},
+		{Type: "quarantine_completed", Severity: "info"},
+		{Type: "update_completed", Severity: "info"},
+		{Type: "binary_recovered", Severity: "critical"},
+		{Type: "firewall_action_done", Severity: "info", SourceIP: "203.0.113.9"},
+	}
+	_ = s.add(integrity[:3])
+	for i := 0; i < 3*eventQueueMax; i++ {
+		_ = s.add([]EventRequest{attackFrom(i)})
+		if i == eventQueueMax {
+			_ = s.add(integrity[3:])
+		}
+	}
+	got := queuedTypes(s)
+	for _, e := range integrity {
+		if got[e.Type] != 1 {
+			t.Errorf("%s dropped by the flood (queued: %v)", e.Type, got)
+		}
+	}
+	s.mu.Lock()
+	if s.attack > eventAttackMax {
+		t.Errorf("%d attack events queued, quota %d", s.attack, eventAttackMax)
+	}
+	if s.droppedSystem != 0 || s.dropped == 0 {
+		t.Errorf("dropped %d, of them %d not attacks: want only attack events dropped", s.dropped, s.droppedSystem)
+	}
+	s.mu.Unlock()
+	checkCounters(t, s)
+}
+
+func TestAttackEventsOfOneAddressAreMergedWhenTheirQuotaIsFull(t *testing.T) {
+	s, clock := idleSender()
+	_ = s.add([]EventRequest{{Type: "malware_realtime", Severity: "critical"}})
+	base := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
+	ev := func(i int) EventRequest {
+		return EventRequest{Type: "mail_brute_force", Severity: "critical", SourceIP: "203.0.113.7",
+			Details:    map[string]string{"attempts": strconv.Itoa(i + 1), "mailbox": "info@example.com"},
+			OccurredAt: base.Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339Nano)}
+	}
+	for i := 0; i < eventAttackMax; i++ {
+		_ = s.add([]EventRequest{ev(i)})
+	}
+	if got := queuedTypes(s); got["mail_brute_force"] != eventAttackMax {
+		t.Fatalf("merged before the quota was full: %v", got)
+	}
+	_ = s.add([]EventRequest{ev(eventAttackMax)})
+	checkCounters(t, s)
+	s.mu.Lock()
+	if len(s.queue) != 3 || s.queue[0].ev.Type != "malware_realtime" {
+		t.Fatalf("queue %d events, want malware_realtime, the merged event, the new one", len(s.queue))
+	}
+	m := s.queue[1].ev
+	if m.Details["aggregated_count"] != strconv.Itoa(eventAttackMax) ||
+		m.Details["aggregated_since"] != ev(0).OccurredAt ||
+		m.Details["attempts"] != strconv.Itoa(eventAttackMax) || m.Details["mailbox"] != "info@example.com" ||
+		m.OccurredAt != ev(eventAttackMax-1).OccurredAt || m.Severity != "critical" {
+		t.Fatalf("merged event %+v", m)
+	}
+	if s.queue[2].ev.Details["aggregated_count"] != "" {
+		t.Fatalf("new event merged: %+v", s.queue[2].ev)
+	}
+	if s.dropped != 0 || s.aggregated != eventAttackMax-1 {
+		t.Fatalf("dropped %d, merged %d; want 0 and %d", s.dropped, s.aggregated, eventAttackMax-1)
+	}
+	s.mu.Unlock()
+
+	// The warning reports the merge, nothing dropped.
+	clock.Advance(time.Second)
+	batch, _ := s.take(clock.Now(), true)
+	warn := batch[len(batch)-1]
+	if len(batch) != 4 || warn.Type != "event_queue_overflow" || warn.Details["aggregated"] != strconv.Itoa(eventAttackMax-1) || warn.Details["dropped"] != "0" {
+		t.Fatalf("overflow event %+v", warn)
+	}
+}
+
+func TestMergedEventsMergeAgain(t *testing.T) {
+	a := EventRequest{Type: "brute_force", SourceIP: "203.0.113.7", OccurredAt: "2026-10-15T12:00:05Z",
+		Details: map[string]string{"aggregated_count": "10", "aggregated_since": "2026-10-15T12:00:01Z"}}
+	b := EventRequest{Type: "brute_force", SourceIP: "203.0.113.7", OccurredAt: "2026-10-15T12:00:09Z",
+		Details: map[string]string{"aggregated_count": "4", "aggregated_since": "2026-10-15T12:00:06Z"}}
+	m := mergeEvents(a, b)
+	if m.Details["aggregated_count"] != "14" || m.Details["aggregated_since"] != "2026-10-15T12:00:01Z" || m.OccurredAt != b.OccurredAt {
+		t.Fatalf("merged %+v", m)
+	}
+	// A bogus count counts as one event.
+	c := EventRequest{Type: "x", Details: map[string]string{"aggregated_count": "-5"}}
+	if m := mergeEvents(c, EventRequest{Type: "x"}); m.Details["aggregated_count"] != "2" {
+		t.Fatalf("merged %+v", m)
+	}
+}
+
+// Only events of one type, address, severity and window are merged.
+func TestMergeKeepsTypesAddressesSeveritiesAndWindowsApart(t *testing.T) {
+	s, clock := idleSender()
+	n := 0
+	add := func(typ, ip, sev string) {
+		n++
+		_ = s.add([]EventRequest{{Type: typ, Severity: sev, SourceIP: ip, Details: map[string]string{"n": strconv.Itoa(n)}}})
+	}
+	for i := 0; i < eventAttackMax/8; i++ {
+		add("mail_brute_force", "203.0.113.1", "warning")
+		add("mail_brute_force", "203.0.113.1", "critical")
+		add("mail_brute_force", "203.0.113.2", "warning")
+		add("brute_force", "203.0.113.1", "warning")
+	}
+	clock.Advance(eventAggregateWindow)
+	for i := 0; i < eventAttackMax/8; i++ {
+		add("mail_brute_force", "203.0.113.1", "warning")
+		add("mail_brute_force", "203.0.113.1", "critical")
+		add("mail_brute_force", "203.0.113.2", "warning")
+		add("brute_force", "203.0.113.1", "warning")
+	}
+	add("port_scan", "203.0.113.3", "warning")
+	checkCounters(t, s)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) != 9 {
+		t.Fatalf("%d events queued, want 4 groups in 2 windows and the new one", len(s.queue))
+	}
+	for _, q := range s.queue[:8] {
+		if q.ev.Details["aggregated_count"] != strconv.Itoa(eventAttackMax/8) {
+			t.Fatalf("group %s/%s/%s: %s events", q.ev.Type, q.ev.SourceIP, q.ev.Severity, q.ev.Details["aggregated_count"])
+		}
+	}
+}
+
+func TestFullQueueDropsAttackEventsBeforeOthers(t *testing.T) {
+	s, _ := idleSender()
+	for i := 0; i < eventQueueMax-eventAttackMax; i++ {
+		_ = s.add([]EventRequest{info("host_preflight")})
+	}
+	for i := 0; i < eventAttackMax; i++ {
+		_ = s.add([]EventRequest{attackFrom(i)})
+	}
+	_ = s.add([]EventRequest{{Type: "quarantine_completed", Severity: "info"}})
+	got := queuedTypes(s)
+	if got["host_preflight"] != eventQueueMax-eventAttackMax || got["quarantine_completed"] != 1 || got["brute_force"] != eventAttackMax-eventDropChunk {
+		t.Fatalf("queued %v: want the oldest attack events dropped, the others kept", got)
+	}
+	checkCounters(t, s)
+}
+
+func TestAttackEventNeverDropsOtherEvents(t *testing.T) {
+	s, _ := idleSender()
+	for i := 0; i < eventQueueMax; i++ {
+		_ = s.add([]EventRequest{info("malware_scan_progress")})
+	}
+	_ = s.add([]EventRequest{attackFrom(1)})
+	got := queuedTypes(s)
+	if got["malware_scan_progress"] != eventQueueMax || got["brute_force"] != 0 {
+		t.Fatalf("queued %v: want the attack event dropped itself", got)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dropped != 1 || s.droppedSystem != 0 {
+		t.Fatalf("dropped %d (%d not attacks), want the attack event only", s.dropped, s.droppedSystem)
+	}
+}
+
+func TestAttackEvents(t *testing.T) {
+	for _, tc := range []struct {
+		e    EventRequest
+		want bool
+	}{
+		{EventRequest{Type: "mail_brute_force", SourceIP: "203.0.113.2"}, true},
+		{EventRequest{Type: "sql_injection", SourceIP: "203.0.113.2"}, true},
+		{EventRequest{Type: "port_scan", SourceIP: "203.0.113.2"}, true},
+		{EventRequest{Type: "http_flood", SourceIP: "203.0.113.2"}, true},
+		{EventRequest{Type: "port_scan"}, false},
+		{EventRequest{Type: "malware_realtime", SourceIP: "203.0.113.2"}, false},
+		{EventRequest{Type: "quarantine_completed", SourceIP: "203.0.113.2"}, false},
+		{EventRequest{Type: "update_completed", SourceIP: "203.0.113.2"}, false},
+		{EventRequest{Type: "firewall_action_done", SourceIP: "203.0.113.2"}, false},
+		{EventRequest{Type: "integrity_change", SourceIP: "203.0.113.2"}, false},
+		{EventRequest{Type: "event_queue_overflow"}, false},
+		{EventRequest{Type: "ssh_session", SourceIP: "203.0.113.2"}, false},
+		{EventRequest{Type: "system_audit", SourceIP: "203.0.113.2"}, false},
+		{EventRequest{Type: "admin_login", SourceIP: "203.0.113.2"}, false},
+	} {
+		if got := attackEvent(tc.e); got != tc.want {
+			t.Errorf("attackEvent(%s, %q) = %v, want %v", tc.e.Type, tc.e.SourceIP, got, tc.want)
+		}
+	}
+}
+
+func TestSpoolLimitKeepsIntegrityEvents(t *testing.T) {
+	var events []EventRequest
+	events = append(events, EventRequest{Type: "malware_realtime", Severity: "critical"})
+	for i := 0; i < eventQueueMax; i++ {
+		events = append(events, attackFrom(i))
+	}
+	events = append(events, EventRequest{Type: "update_failed", Severity: "critical"})
+	kept := spoolLimit(events)
+	if len(kept) != eventQueueMax {
+		t.Fatalf("%d kept, want %d", len(kept), eventQueueMax)
+	}
+	if kept[0].Type != "malware_realtime" || kept[len(kept)-1].Type != "update_failed" {
+		t.Fatalf("kept %s ... %s: want the integrity events kept, in order", kept[0].Type, kept[len(kept)-1].Type)
+	}
+	if kept[1].Details["n"] != "2" {
+		t.Fatalf("first attack kept %s, want the oldest dropped", kept[1].Details["n"])
+	}
+}
+
+// A merge then a drop: the warning starts at the first of them.
+func TestOverflowStartsAtTheFirstMerge(t *testing.T) {
+	s, clock := idleSender()
+	for i := 0; i <= eventAttackMax; i++ {
+		_ = s.add([]EventRequest{{Type: "brute_force", Severity: "critical", SourceIP: "203.0.113.7"}})
+	}
+	s.mu.Lock()
+	first := s.firstDrop
+	s.mu.Unlock()
+	if s.aggregated == 0 || first.IsZero() {
+		t.Fatal("no merge")
+	}
+	clock.Advance(time.Minute)
+	for i := 0; i < eventQueueMax; i++ {
+		_ = s.add([]EventRequest{info("host_preflight")})
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dropped == 0 || !s.firstDrop.Equal(first) {
+		t.Fatalf("dropped %d, first loss %v, want %v", s.dropped, s.firstDrop, first)
+	}
+}

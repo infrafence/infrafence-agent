@@ -206,3 +206,72 @@ func TestEximAuthMethod(t *testing.T) {
 		}
 	}
 }
+
+// A single failed login is a warning and bans nothing; from the fifth
+// failure of the address in the window the event is critical, and the
+// address is banned at the threshold as before.
+func TestMailSeverityByAttempts(t *testing.T) {
+	type ev struct{ severity, attempts string }
+	evs := make(chan ev, 10)
+	bans := make(chan int, 10)
+	w := &MailWatcher{
+		threshold: 6,
+		window:    5 * time.Minute,
+		attempts:  map[string][]time.Time{},
+		banned:    map[string]bool{},
+		spared:    map[string]bool{},
+		whitelist: map[string]bool{},
+		onBan:     func(ip, reason string, count int) { bans <- count },
+		onEvent: func(ip, eventType, severity string, d map[string]string) {
+			if eventType != "mail_brute_force" || d["protocol"] != "imap" || d["target_user"] != "info@example.com" || d["auth_method"] == "" {
+				t.Errorf("event %s %v", eventType, d)
+			}
+			evs <- ev{severity, d["attempts"]}
+		},
+	}
+	line := "Nov  2 10:22:00 mx1 dovecot: imap-login: Disconnected (auth failed, 1 attempts in 2 secs): user=<info@example.com>, method=PLAIN, rip=203.0.113.20, lip=192.0.2.1"
+	got := map[string]string{}
+	for i := 1; i <= 6; i++ {
+		w.processLine(line)
+		e := <-evs
+		got[e.attempts] = e.severity
+		if i < 6 {
+			select {
+			case n := <-bans:
+				t.Fatalf("banned after %d failures (count %d)", i, n)
+			default:
+			}
+		}
+	}
+	for n, want := range map[string]string{"1": "warning", "2": "warning", "4": "warning", "5": "critical", "6": "critical"} {
+		if got[n] != want {
+			t.Errorf("attempts %s: severity %q, want %q", n, got[n], want)
+		}
+	}
+	select {
+	case n := <-bans:
+		if n != 6 {
+			t.Errorf("ban count %d, want 6", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("not banned at the threshold")
+	}
+}
+
+func TestMailSeverity(t *testing.T) {
+	for _, c := range []struct {
+		reason   string
+		attempts int
+		want     string
+	}{
+		{"mail_brute_force", 1, "warning"},
+		{"mail_brute_force", 4, "warning"},
+		{"mail_brute_force", 5, "critical"},
+		{"mail_brute_force", 50, "critical"},
+		{"mail_relay_scan", 50, "warning"},
+	} {
+		if got := mailSeverity(c.reason, c.attempts); got != c.want {
+			t.Errorf("mailSeverity(%s, %d) = %s, want %s", c.reason, c.attempts, got, c.want)
+		}
+	}
+}
