@@ -1,10 +1,10 @@
 package firewall
 
 import (
-	"encoding/binary"
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -117,10 +117,13 @@ func (g *GeoBlocker) ApplyCountryBlocks(countries []string) {
 }
 
 // addCountry loads the country's CIDRs, without the exempt addresses, into
-// its set and adds it to the chain. A country already blocked keeps its set
-// when loading the new one fails.
+// its sets (one per family: the IPv6 one is the IPv4 name with a 6 at the
+// end) and adds them to the chains. A country already blocked keeps its
+// sets when loading the new ones fails. The IPv6 networks are left out,
+// and the IPv4 ones blocked all the same, where nothing can be blocked
+// over IPv6 or ip6tables cannot use sets.
 func (g *GeoBlocker) addCountry(cc string, exempt []string) {
-	setName := ipsetSetName(cc)
+	setName, set6 := ipsetSetName(cc), ipsetSetName(cc)+"6"
 	active := g.activeCountries[cc]
 
 	cidrs, err := g.cidrProvider(cc)
@@ -136,39 +139,77 @@ func (g *GeoBlocker) addCountry(cc string, exempt []string) {
 		log.Printf("[geoblock] %s: %d address(es) with an SSH session open now left out", cc, n)
 		cidrs = kept
 	}
+	v4, v6 := splitFamilies(cidrs)
 
-	if err := replaceNetSet(setName, cidrs); err != nil {
-		log.Printf("[geoblock] failed to load set %s with %d CIDRs: %v", setName, len(cidrs), err)
+	if err := replaceNetSet(setName, v4); err != nil {
+		log.Printf("[geoblock] failed to load set %s with %d CIDRs: %v", setName, len(v4), err)
 		if !active {
 			_ = destroyIpset(setName)
 		}
 		return
 	}
+	if len(v6) > 0 && (!ip6tablesInstalled() || perIPBans6()) {
+		v6 = nil
+	}
+	if len(v6) > 0 {
+		if err := replaceNetSet(set6, v6); err != nil {
+			log.Printf("[geoblock] %s: IPv6 networks not blocked, IPv4 is not affected: %v", cc, err)
+			v6 = nil
+		}
+	}
 	fw.Lock()
-	fw.geo[setName] = cidrs
+	fw.geo[setName] = v4
+	had6 := fw.geo[set6] != nil
+	if len(v6) > 0 {
+		fw.geo[set6] = v6
+	} else {
+		delete(fw.geo, set6)
+	}
 	fw.Unlock()
 	if _, err := Ensure(); err != nil {
 		log.Printf("[geoblock] failed to add %s to the %s chain: %v", setName, chainName, err)
 		if !active {
 			fw.Lock()
 			delete(fw.geo, setName)
+			delete(fw.geo, set6)
 			fw.Unlock()
 			_ = destroyIpset(setName)
+			_ = destroyIpset(set6)
 		}
 		return
+	}
+	if had6 && len(v6) == 0 {
+		_ = destroyIpset(set6) // no rule refers to it any more
 	}
 
 	g.activeCountries[cc] = true
 	delete(g.logged, cc)
-	log.Printf("[geoblock] ✓ blocked %s: %d CIDRs loaded into %s", cc, ipsetEntryCount(setName), setName)
+	n6 := 0
+	if len(v6) > 0 && IPv6InForce() {
+		n6 = ipsetEntryCount(set6)
+	}
+	log.Printf("[geoblock] ✓ blocked %s: %d IPv4 CIDRs loaded into %s, %d IPv6 into %s", cc, ipsetEntryCount(setName), setName, n6, set6)
 }
 
-// removeCountry removes the country from the chain, then destroys its set.
+// splitFamilies returns the IPv4 and the IPv6 networks of cidrs.
+func splitFamilies(cidrs []string) (v4, v6 []string) {
+	for _, c := range cidrs {
+		if n := parseNet(c); n != nil && n.IP.To4() == nil {
+			v6 = append(v6, c)
+		} else {
+			v4 = append(v4, c)
+		}
+	}
+	return v4, v6
+}
+
+// removeCountry removes the country from the chains, then destroys its sets.
 func (g *GeoBlocker) removeCountry(cc string) {
-	setName := ipsetSetName(cc)
+	setName, set6 := ipsetSetName(cc), ipsetSetName(cc)+"6"
 
 	fw.Lock()
 	delete(fw.geo, setName)
+	delete(fw.geo, set6)
 	fw.Unlock()
 	// The chain must stop referencing the set before it can be destroyed.
 	if _, err := Ensure(); err != nil {
@@ -178,9 +219,15 @@ func (g *GeoBlocker) removeCountry(cc string) {
 	if err := destroyIpset(setName); err != nil {
 		log.Printf("[geoblock] warning: failed to destroy set %s: %v", setName, err)
 	}
+	if ipsetExists(set6) {
+		_ = flushIpset(set6)
+		if err := destroyIpset(set6); err != nil {
+			log.Printf("[geoblock] warning: failed to destroy set %s: %v", set6, err)
+		}
+	}
 
 	delete(g.activeCountries, cc)
-	log.Printf("[geoblock] ✓ unblocked %s: set %s removed", cc, setName)
+	log.Printf("[geoblock] ✓ unblocked %s: sets %s and %s removed", cc, setName, set6)
 }
 
 // ActiveCountries returns the list of currently blocked countries.
@@ -210,16 +257,18 @@ func (g *GeoBlocker) Cleanup() {
 	}
 }
 
-// excludeAddrs returns cidrs without the IPv4 addresses in ips (a network
-// holding one is split into the smaller networks around it), and how many
-// of those addresses were in cidrs.
+// excludeAddrs returns cidrs without the addresses in ips, IPv4 and IPv6
+// (a network holding one is split into the smaller networks around it),
+// and how many of those addresses were in cidrs.
 func excludeAddrs(cidrs, ips []string) (out []string, excluded int) {
-	var ex []uint32
-	seen := map[uint32]bool{}
+	var ex []netip.Addr
+	seen := map[netip.Addr]bool{}
 	for _, ip := range ips {
-		if p := net.ParseIP(ip).To4(); p != nil && !seen[binary.BigEndian.Uint32(p)] {
-			seen[binary.BigEndian.Uint32(p)] = true
-			ex = append(ex, binary.BigEndian.Uint32(p))
+		if a, err := netip.ParseAddr(strings.TrimSpace(ip)); err == nil {
+			if a = a.Unmap().WithZone(""); !seen[a] {
+				seen[a] = true
+				ex = append(ex, a)
+			}
 		}
 	}
 	if len(ex) == 0 {
@@ -227,46 +276,48 @@ func excludeAddrs(cidrs, ips []string) (out []string, excluded int) {
 	}
 	out = make([]string, 0, len(cidrs))
 	for _, c := range cidrs {
-		_, n, err := net.ParseCIDR(c)
-		if err != nil || n.IP.To4() == nil {
+		n, err := netip.ParsePrefix(c)
+		if err != nil {
 			out = append(out, c)
 			continue
 		}
-		ones, _ := n.Mask.Size()
-		base := binary.BigEndian.Uint32(n.IP.To4())
+		if a := n.Addr(); a.Is4In6() && n.Bits() >= 96 {
+			n = netip.PrefixFrom(a.Unmap(), n.Bits()-96)
+		}
+		n = n.Masked()
 		for _, a := range ex {
-			if inNet(a, base, ones) {
+			if n.Contains(a) {
 				excluded++
 			}
 		}
-		out = appendWithout(out, base, ones, ex)
+		out = appendWithout(out, n, ex)
 	}
 	return out, excluded
 }
 
-// inNet reports whether address a is in the network base/ones.
-func inNet(a, base uint32, ones int) bool {
-	return uint64(a) >= uint64(base) && uint64(a) < uint64(base)+uint64(1)<<(32-ones)
-}
-
-// appendWithout appends the network base/ones, split around the addresses
-// in ex.
-func appendWithout(out []string, base uint32, ones int, ex []uint32) []string {
+// appendWithout appends the network n, split around the addresses in ex.
+func appendWithout(out []string, n netip.Prefix, ex []netip.Addr) []string {
 	hit := false
 	for _, a := range ex {
-		if inNet(a, base, ones) {
+		if n.Contains(a) {
 			hit = true
 			break
 		}
 	}
 	if !hit {
-		ip := make(net.IP, 4)
-		binary.BigEndian.PutUint32(ip, base)
-		return append(out, (&net.IPNet{IP: ip, Mask: net.CIDRMask(ones, 32)}).String())
+		return append(out, n.String())
 	}
-	if ones == 32 {
+	if n.IsSingleIP() {
 		return out // the address itself
 	}
-	out = appendWithout(out, base, ones+1, ex)
-	return appendWithout(out, base+uint32(1)<<(31-ones), ones+1, ex)
+	low := netip.PrefixFrom(n.Addr(), n.Bits()+1)
+	b := n.Addr().As16()
+	bit := n.Bits() + 128 - n.Addr().BitLen()
+	b[bit/8] |= 0x80 >> (bit % 8)
+	high := netip.AddrFrom16(b)
+	if n.Addr().Is4() {
+		high = high.Unmap()
+	}
+	out = appendWithout(out, low, ex)
+	return appendWithout(out, netip.PrefixFrom(high, n.Bits()+1), ex)
 }

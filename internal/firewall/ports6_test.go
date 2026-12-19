@@ -15,7 +15,7 @@ type fake6 struct {
 
 func withFake6(t *testing.T, present bool) *fake6 {
 	t.Helper()
-	f := &fake6{chains: map[string][]string{"INPUT": {"-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"}}}
+	f := &fake6{chains: map[string][]string{"INPUT": {"-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"}, "OUTPUT": nil}}
 	oldRun, oldStdin, oldHas := run, runStdin, hasIp6tables
 	hasIp6tables = func() bool { return present }
 	run = func(name string, args ...string) (string, error) {
@@ -28,13 +28,12 @@ func withFake6(t *testing.T, present bool) *fake6 {
 		if name != "ip6tables-restore" {
 			return "", fmt.Errorf("unexpected %s", name)
 		}
-		var chain string
 		for _, l := range strings.Split(stdin, "\n") {
 			switch {
 			case strings.HasPrefix(l, ":"):
-				chain = strings.Fields(l[1:])[0]
-				f.chains[chain] = nil
+				f.chains[strings.Fields(l[1:])[0]] = nil
 			case strings.HasPrefix(l, "-A "):
+				chain := strings.Fields(l)[1]
 				f.chains[chain] = append(f.chains[chain], l)
 			}
 		}
@@ -106,7 +105,7 @@ func TestPorts6Mirror(t *testing.T) {
 	fw.Lock()
 	fw.closedPorts = []int{6379}
 	fw.allow = []string{"2001:db8:aa::/48", "198.51.100.4"}
-	fw.ensurePorts6()
+	fw.ensurePorts6(true)
 	fw.Unlock()
 
 	chain := strings.Join(f.chains[portsChainName], "\n")
@@ -134,7 +133,7 @@ func TestPorts6Mirror(t *testing.T) {
 	// Another tool flushes the chain: the next run puts it back.
 	f.chains[portsChainName] = nil
 	fw.Lock()
-	repaired := fw.ensurePorts6()
+	repaired := fw.ensurePorts6(true)
 	fw.Unlock()
 	if len(f.chains[portsChainName]) == 0 || len(repaired) == 0 {
 		t.Fatalf("not repaired: %v %v", f.chains[portsChainName], repaired)
@@ -150,7 +149,7 @@ func TestPorts6Missing(t *testing.T) {
 	withFake6(t, false)
 	fw.Lock()
 	fw.closedPorts = []int{6379}
-	fw.ensurePorts6()
+	fw.ensurePorts6(true)
 	fw.Unlock()
 	if _, ok := Ports6InForce(); ok {
 		t.Fatal("ports reported closed over IPv6 without ip6tables")

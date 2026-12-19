@@ -121,6 +121,11 @@ var dropFromKernel = func(ips []string) {
 		if err := ipsetBatchDel(banSetName, gone); err != nil {
 			log.Printf("[firewall] %v", err)
 		}
+		if fw.main6.perIP {
+			fw.syncPerIP6()
+		} else if err := ipsetBatchDel(banSet6Name, gone); err != nil && fw.main6.inForce {
+			log.Printf("[firewall] %v", err)
+		}
 		return
 	}
 	if _, err := Ensure(); err != nil {
@@ -221,6 +226,7 @@ func RestoreBans(bans []Ban) int {
 		}
 	}
 	fw.restored = len(ok) > 0
+	fw.main6.loaded = false
 	fw.Unlock()
 	return len(ok)
 }
@@ -245,9 +251,20 @@ func SetBanExpiry(ip string, expires time.Time) bool {
 	return ok
 }
 
-// enforceable: without ipset only IPv4 bans can be put in the chain; an
-// IPv6 one would take room and evict a real ban while blocking nothing.
-func enforceable(ip net.IP) bool { return ip.To4() != nil || HasIpset() }
+// enforceable: where IPv6 rules cannot be put in force (no ip6tables, or
+// the kernel refuses them) an IPv6 ban would take room and evict a real ban
+// while blocking nothing, and be reported as blocked.
+func enforceable(ip net.IP) bool {
+	if ip.To4() != nil {
+		return true
+	}
+	if !ip6tablesInstalled() {
+		return false
+	}
+	fw.Lock()
+	defer fw.Unlock()
+	return !fw.main6.tried || fw.main6.inForce
+}
 
 func short(ips []string) []string {
 	if len(ips) > 10 {

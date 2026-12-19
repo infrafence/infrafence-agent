@@ -44,7 +44,7 @@ func ipsetSetName(countryCode string) string {
 func createIpsetHashNet(name string, maxelem int) error {
 	// -exist: no error when the set exists with the same parameters
 	out, err := exec.Command("ipset", "create", name, "hash:net",
-		"maxelem", strconv.Itoa(maxelem), "-exist").CombinedOutput()
+		"family", setFamily(name), "maxelem", strconv.Itoa(maxelem), "-exist").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("ipset create %s: %s (%w)", name, strings.TrimSpace(string(out)), err)
 	}
@@ -110,7 +110,7 @@ func populateIpsetBatch(setName string, cidrs []string) error {
 // createIpsetHashIP creates an ipset hash:ip set for individual IP bans.
 func createIpsetHashIP(name string) error {
 	out, err := exec.Command("ipset", "create", name, "hash:ip",
-		"maxelem", "65536", "-exist").CombinedOutput()
+		"family", setFamily(name), "maxelem", "65536", "-exist").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("ipset create %s hash:ip: %s (%w)", name, strings.TrimSpace(string(out)), err)
 	}
@@ -135,26 +135,26 @@ func ipsetDel(setName, ip string) error {
 	return nil
 }
 
-// ipsetBatchAdd adds the IPv4 addresses of ips to a hash:ip set in one
-// `ipset restore`.
+// ipsetBatchAdd adds to a hash:ip set the addresses of its family among
+// ips, in one `ipset restore`.
 func ipsetBatchAdd(setName string, ips []string) error {
 	return ipsetBatch("add", setName, ips)
 }
 
-// ipsetBatchDel removes the IPv4 addresses of ips from a hash:ip set in one
-// `ipset restore`.
+// ipsetBatchDel removes from a hash:ip set the addresses of its family
+// among ips, in one `ipset restore`.
 func ipsetBatchDel(setName string, ips []string) error {
 	return ipsetBatch("del", setName, ips)
 }
 
-// ipsetBatch leaves out what a set of family inet cannot hold (IPv6, text
+// ipsetBatch leaves out what the set cannot hold (the other family, text
 // that is no address): `ipset restore` stops at the first line it refuses,
 // and the lines after it would be lost.
 func ipsetBatch(op, setName string, ips []string) error {
 	var b strings.Builder
-	n := 0
+	n, v6 := 0, setFamily(setName) == "inet6"
 	for _, ip := range ips {
-		if p := net.ParseIP(ip).To4(); p != nil {
+		if p := net.ParseIP(ip); p != nil && (p.To4() == nil) == v6 {
 			fmt.Fprintf(&b, "%s %s %s -exist\n", op, setName, p)
 			n++
 		}

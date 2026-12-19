@@ -23,7 +23,8 @@ import (
 //	                   from INFRAFENCE (containers' traffic in DOCKER-USER):
 //	                   drops everything to the blocked addresses, through
 //	                   the infrafence-egress ipset or one rule each without
-//	                   ipset. IPv4 only.
+//	                   ipset. The IPv6 addresses are in the IPv6 chain of the
+//	                   same name (main6.go), with infrafence-egress6.
 const (
 	portsChainName  = "INFRAFENCE-PORTS"
 	egressChainName = "INFRAFENCE-EGRESS"
@@ -47,22 +48,39 @@ func (s *fwState) portsEgressRules(ipset bool) (ports, egress []string) {
 		}
 		ports = append(ports, web...)
 	}
-	if ipset {
-		if len(s.egress) > 0 {
-			egress = append(egress, fmt.Sprintf("-A %s -m set --match-set %s dst -j DROP", egressChainName, egressSetName))
-		}
-	} else {
-		for _, ip := range s.egress {
-			egress = append(egress, fmt.Sprintf("-A %s -d %s/32 -j DROP", egressChainName, ip))
+	return ports, egressRulesOf(ipset, egressSetName, s.egressOf(false), "/32")
+}
+
+// egressOf returns the blocked egress addresses of one family.
+func (s *fwState) egressOf(v6 bool) []string {
+	var out []string
+	for _, ip := range s.egress {
+		if isV6(ip) == v6 {
+			out = append(out, ip)
 		}
 	}
-	return ports, egress
+	return out
+}
+
+// egressRulesOf returns the INFRAFENCE-EGRESS rules of ips, one family.
+func egressRulesOf(ipset bool, set string, ips []string, host string) (egress []string) {
+	if ipset {
+		if len(ips) > 0 {
+			egress = append(egress, fmt.Sprintf("-A %s -m set --match-set %s dst -j DROP", egressChainName, set))
+		}
+		return egress
+	}
+	for _, ip := range ips {
+		egress = append(egress, fmt.Sprintf("-A %s -d %s%s -j DROP", egressChainName, ip, host))
+	}
+	return egress
 }
 
 // SetPortsEgress replaces the closed ports and blocked egress addresses and
 // applies them. Entries that are invalid or must never be blocked (the
 // server's own and protected addresses, the allow list, private ranges,
-// IPv6) are left out and returned as skipped.
+// IPv6 where nothing can be blocked over IPv6) are left out and returned as
+// skipped.
 func SetPortsEgress(closed []int, egress []string) (skipped []string, err error) {
 	skipped, changed := setPortsEgress(closed, egress)
 	if !changed {
@@ -97,7 +115,11 @@ func setPortsEgress(closed []int, egress []string) (skipped []string, changed bo
 			skipped = append(skipped, e+" ("+reason+")")
 			continue
 		}
-		ips[net.ParseIP(e).To4().String()] = true
+		p := net.ParseIP(strings.TrimSpace(e))
+		if v4 := p.To4(); v4 != nil {
+			p = v4
+		}
+		ips[p.String()] = true
 	}
 	newPorts := make([]int, 0, len(ports))
 	for p := range ports {
@@ -115,24 +137,31 @@ func setPortsEgress(closed []int, egress []string) (skipped []string, changed bo
 }
 
 // PortsEgress returns the closed ports and blocked egress addresses in force:
-// none while iptables refuses their rules or the egress set cannot be filled.
+// none while iptables refuses their rules or the egress set cannot be
+// filled, and the IPv6 addresses only while they are in force over IPv6.
 func PortsEgress() (closed []int, egress []string) {
+	ipset := HasIpset()
 	fw.Lock()
 	defer fw.Unlock()
 	if !fw.peInForce {
 		return nil, nil
 	}
 	closed = append([]int(nil), fw.closedPorts...)
-	if !HasIpset() || fw.egressSetErr == nil {
-		egress = append([]string(nil), fw.egress...)
+	if !ipset || fw.egressSetErr == nil {
+		egress = fw.egressOf(false)
 	}
+	if fw.main6.inForce && (!ipset || fw.main6.perIP || fw.main6.egressSetErr == nil) {
+		egress = append(egress, fw.egressOf(true)...)
+	}
+	sort.Strings(egress)
 	return closed, egress
 }
 
 // EgressRefusal returns why ip may not be blocked for egress, or "" when it
-// may: "invalid", "ipv6_unsupported", "private_target" (reserved ranges,
-// this server) or "allowlisted_target" (protected addresses such as the
-// dashboard's, the allow list).
+// may: "invalid", "ipv6_unsupported" (an IPv6 address where nothing can be
+// blocked over IPv6), "private_target" (reserved ranges, this server) or
+// "allowlisted_target" (protected addresses such as the dashboard's, the
+// allow list).
 func EgressRefusal(ip string) string {
 	fw.Lock()
 	defer fw.Unlock()
@@ -145,7 +174,7 @@ func (s *fwState) egressRefusal(ip string) string {
 	case p == nil:
 		return "invalid"
 	case p.To4() == nil:
-		return "ipv6_unsupported"
+		return s.egressRefusal6(p)
 	}
 	p = p.To4()
 	if isReservedIP(p) || isLocalIP(p) || p.IsUnspecified() || p.IsMulticast() || p[0] == 0 ||
@@ -160,35 +189,60 @@ func (s *fwState) egressRefusal(ip string) string {
 	return ""
 }
 
-// ensureEgressSet makes the infrafence-egress set hold exactly s.egress.
+// egressRefusal6 is egressRefusal for an IPv6 address.
+func (s *fwState) egressRefusal6(p net.IP) string {
+	if !ip6tablesInstalled() || s.main6.tried && !s.main6.inForce {
+		return "ipv6_unsupported"
+	}
+	if isReservedIP(p) || isLocalIP(p) || p.IsUnspecified() || p.IsMulticast() || !p.IsGlobalUnicast() {
+		return "private_target"
+	}
+	for _, a := range s.allowEntries6() {
+		if n := parseNet(a); n != nil && n.Contains(p) {
+			return "allowlisted_target"
+		}
+	}
+	return ""
+}
+
+// ensureEgressSet makes the infrafence-egress set hold exactly the IPv4
+// addresses of s.egress.
 func (s *fwState) ensureEgressSet() error {
-	if err := createIpsetHashIP(egressSetName); err != nil {
+	return syncHashIPSet(egressSetName, s.egressOf(false))
+}
+
+// syncHashIPSet makes the hash:ip set name hold exactly ips.
+func syncHashIPSet(name string, ips []string) error {
+	if err := createIpsetHashIP(name); err != nil {
 		return err
 	}
 	have := map[string]bool{}
-	for _, m := range ipsetListMembers(egressSetName) {
+	for _, m := range ipsetListMembers(name) {
+		if p := net.ParseIP(m); p != nil {
+			m = p.String()
+		}
 		have[m] = true
 	}
 	want := map[string]bool{}
-	for _, ip := range s.egress {
+	for _, ip := range ips {
 		want[ip] = true
 	}
 	var b strings.Builder
 	for ip := range want {
 		if !have[ip] {
-			fmt.Fprintf(&b, "add %s %s -exist\n", egressSetName, ip)
+			fmt.Fprintf(&b, "add %s %s -exist\n", name, ip)
 		}
 	}
 	for ip := range have {
 		if !want[ip] {
-			fmt.Fprintf(&b, "del %s %s -exist\n", egressSetName, ip)
+			fmt.Fprintf(&b, "del %s %s -exist\n", name, ip)
 		}
 	}
 	if b.Len() == 0 {
 		return nil
 	}
 	if out, err := runStdin(b.String(), "ipset", "restore"); err != nil {
-		return fmt.Errorf("ipset restore %s: %s (%w)", egressSetName, out, err)
+		return fmt.Errorf("ipset restore %s: %s (%w)", name, out, err)
 	}
 	return nil
 }

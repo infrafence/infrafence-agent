@@ -7,6 +7,7 @@ import (
 	"log"
 	"math/bits"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -287,6 +288,67 @@ func (l *Lookup) ExtractCIDRs(countryCode string) ([]string, error) {
 	d.cidrCache[countryCode] = cidrs
 	log.Printf("[geoip] %s: %d IPv4 networks", countryCode, len(cidrs))
 	return cidrs, nil
+}
+
+// ExtractCIDRs6 is ExtractCIDRs for the IPv6 networks of the country
+// (none in an IPv4-only database), with sibling networks merged.
+func (l *Lookup) ExtractCIDRs6(countryCode string) ([]string, error) {
+	d := l.cur.Load()
+	if d == nil {
+		return nil, fmt.Errorf("geoip database not loaded")
+	}
+	countryCode = strings.ToUpper(strings.TrimSpace(countryCode))
+	if countryCode == "" {
+		return nil, fmt.Errorf("empty country code")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	key := countryCode + "/6"
+	if cached, ok := d.cidrCache[key]; ok {
+		return cached, nil
+	}
+	var nets []netip.Prefix
+	dec := &countryDecoder{r: d.r, cache: map[uintptr]string{}}
+	err := walkIPv6(d.r, d.data, func(p [16]byte, depth int, off uintptr) error {
+		cc, err := dec.at(off)
+		if err == nil && cc == countryCode {
+			if len(nets) >= MaxCIDRs {
+				return fmt.Errorf("more than %d IPv6 networks for %s: database refused", MaxCIDRs, countryCode)
+			}
+			nets = append(nets, netip.PrefixFrom(netip.AddrFrom16(p), depth))
+		}
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("network iteration error: %w", err)
+	}
+	// Networks of the tree do not nest: their first addresses order them.
+	sort.Slice(nets, func(i, j int) bool { return nets[i].Addr().Less(nets[j].Addr()) })
+	var merged []netip.Prefix
+	for _, n := range nets {
+		merged = appendMerged(merged, n)
+	}
+	cidrs := make([]string, len(merged))
+	for i, n := range merged {
+		cidrs[i] = n.String()
+	}
+	d.cidrCache[key] = cidrs
+	log.Printf("[geoip] %s: %d IPv6 networks", countryCode, len(cidrs))
+	return cidrs, nil
+}
+
+// appendMerged appends n, a network after every one in nets, and joins it with the networks before it into the one
+// that holds both as long as they are the two halves of it.
+func appendMerged(nets []netip.Prefix, n netip.Prefix) []netip.Prefix {
+	for len(nets) > 0 && n.Bits() > 0 {
+		last := nets[len(nets)-1]
+		parent := netip.PrefixFrom(n.Addr(), n.Bits()-1).Masked()
+		if last.Bits() != n.Bits() || last.Addr() != parent.Addr() || n.Addr() == parent.Addr() {
+			break
+		}
+		nets, n = nets[:len(nets)-1], parent
+	}
+	return append(nets, n)
 }
 
 // v4range is an inclusive range of IPv4 addresses.
