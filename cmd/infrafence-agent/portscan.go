@@ -59,7 +59,7 @@ func onPortScan(s scanwatch.Scan) {
 		ban = !intelState.monitorMode
 		intelState.Unlock()
 	}
-	details := s.Details()
+	details, ban := portScanVerdict(s, ban)
 	if ban {
 		if spared := customerSpare(s.IP, "port_scan"); spared != nil {
 			maps.Copy(details, spared)
@@ -78,4 +78,21 @@ func onPortScan(s scanwatch.Scan) {
 	if ban {
 		banAndReport(client, "portscan", s.IP, "port_scan", s.Ports)
 	}
+}
+
+// portScanVerdict returns the event details of a scan, and whether it may
+// be banned (ban: banning is on). Probes are single packets whose source can
+// be forged: only an address that also completed connections is proven, and
+// may be banned. The others are reported, marked so that the dashboard keeps
+// them out of reputation, network bans and AutoMode.
+func portScanVerdict(s scanwatch.Scan, ban bool) (map[string]string, bool) {
+	details := s.Details()
+	if !s.Verified() {
+		details["unauthenticated_source"] = "true"
+		if ban {
+			details["action"], details["not_banned"] = "not_banned", "unverified_source"
+			ban = false
+		}
+	}
+	return details, ban
 }

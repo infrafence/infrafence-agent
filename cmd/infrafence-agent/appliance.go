@@ -760,8 +760,9 @@ func (a *appliance) onFilter(r opnsense.FilterRecord) {
 		// bans, AutoMode and aggregates.
 		d["unauthenticated_source"] = "true"
 		// Blocked packets never completed a handshake: the source can be
-		// forged, so a scan is reported, never banned here (unlike the
-		// server agent's port_scan_ban, which sees accepted SYNs only).
+		// forged, so a scan is reported, never banned here (as the server
+		// agent's port_scan_ban, which bans only an address that also
+		// completed connections).
 		if scanBan {
 			d["not_banned"] = "blocked packets: the source address can be forged"
 		}

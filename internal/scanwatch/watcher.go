@@ -80,11 +80,15 @@ func (w *Watcher) run(ctx context.Context) {
 			case now := <-t.C:
 				for _, at := range l.Due(now) {
 					for _, s := range a.Observe(net.IP(at.src.AsSlice()), at.port, at.at) {
+						if s.Scope == "address" {
+							s.HandshakePorts = l.HandshakePorts(at.src, now)
+						}
 						w.onScan(s)
 					}
 				}
 				if now.Sub(lastPrune) >= 30*time.Second {
 					a.Prune(now)
+					l.PruneHandshakes(now)
 					lastPrune = now
 				}
 			}
