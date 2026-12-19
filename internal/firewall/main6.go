@@ -5,8 +5,8 @@ import (
 	"log"
 	"net"
 	"os/exec"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -545,56 +545,55 @@ func lineIndex(lines []string, line string) int {
 	return -1
 }
 
+// firstIndexOf returns the position of the first line that is one of
+// want, -1 for none.
+func firstIndexOf(lines, want []string) int {
+	for i, l := range lines {
+		if slices.Contains(want, l) {
+			return i
+		}
+	}
+	return -1
+}
+
 // ensureRulesJump6 keeps the INFRAFENCE-RULES jump, whose rules may ACCEPT,
-// right after the agent's jumps for bans and closed ports.
+// right after the agent's jumps for bans and closed ports, in one copy.
+// Moved like the other jumps (placeJumpAt): inserted under the other
+// comment, the old copies deleted by their exact rule.
 func ensureRulesJump6() (repaired []string, err error) {
 	lines, ok := currentRulesOf("ip6tables", "INPUT")
 	if !ok {
 		return nil, fmt.Errorf("cannot list ip6tables INPUT")
 	}
-	after := max(lineIndex(lines, jumpLine("INPUT", jumpComment, chainName)),
-		lineIndex(lines, jumpLine("INPUT", ports6Comment, portsChainName)))
-	have := lineIndex(lines, jumpLine("INPUT", rulesComment, rulesChainName))
-	if have > after {
+	after := max(firstIndexOf(lines, jumpLines("INPUT", jumpComment, chainName)),
+		firstIndexOf(lines, jumpLines("INPUT", ports6Comment, portsChainName)))
+	rules := jumpLines("INPUT", rulesComment, rulesChainName)
+	have := firstIndexOf(lines, rules)
+	switch {
+	case have > after && countLines(lines, rules) == 1:
+		return nil, nil
+	case have > after:
+		// In place, with copies further down: one kept where it is.
+		deleted, err := placeJumpAt("ip6tables", nil, "INPUT", rulesComment, rulesChainName, lines, have+1)
+		if err != nil {
+			return nil, err
+		}
+		logExtraJumps("ip6tables", "filter", "INPUT", deleted-1)
 		return nil, nil
 	}
-	args := jumpArgs(rulesComment, rulesChainName)
-	if out, err := run("ip6tables", append([]string{"-I", "INPUT", strconv.Itoa(after + 2)}, args...)...); err != nil {
-		return nil, fmt.Errorf("insert ip6tables rules jump: %s (%w)", out, err)
+	deleted, err := placeJumpAt("ip6tables", nil, "INPUT", rulesComment, rulesChainName, lines, after+2)
+	if err != nil {
+		return nil, fmt.Errorf("ip6tables rules jump: %w", err)
 	}
-	if have >= 0 {
-		if out, err := run("ip6tables", "-D", "INPUT", strconv.Itoa(have+1)); err != nil {
-			return nil, fmt.Errorf("remove old ip6tables rules jump: %s (%w)", out, err)
-		}
-	}
+	logExtraJumps("ip6tables", "filter", "INPUT", deleted-1)
 	return []string{"jump:ip6tables:INPUT-rules"}, nil
 }
 
-// ensureDockerJump6 keeps the INFRAFENCE jump at the top of DOCKER-USER,
-// where only the closed ports' own jump may come before it.
+// ensureDockerJump6 keeps the INFRAFENCE jump in DOCKER-USER ahead of any
+// rule that can let traffic through, as for IPv4 (ensureFirstJump): the
+// closed ports' own jump and other tools' DROP rules may come first.
 func ensureDockerJump6() (repaired []string) {
-	lines, ok := currentRulesOf("ip6tables", dockerChain)
-	if !ok {
-		return nil // no Docker, or Docker without ip6tables
-	}
-	want := 0
-	if len(lines) > 0 && lines[0] == jumpLine(dockerChain, ports6Comment, portsChainName) {
-		want = 1
-	}
-	jump := jumpLine(dockerChain, jumpComment, chainName)
-	if len(lines) > want && lines[want] == jump {
-		return nil
-	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		if lines[i] == jump {
-			_, _ = run("ip6tables", "-D", dockerChain, strconv.Itoa(i+1))
-		}
-	}
-	if out, err := run("ip6tables", append([]string{"-I", dockerChain, strconv.Itoa(want + 1)}, jumpArgs(jumpComment, chainName)...)...); err != nil {
-		log.Printf("[firewall] insert ip6tables %s jump: %s (%v)", dockerChain, out, err)
-		return nil
-	}
-	return []string{"jump:ip6tables:" + dockerChain}
+	return ensureFirstJump("ip6tables", dockerChain, jumpComment, chainName)
 }
 
 // removeMain6Of removes the IPv6 chains and their jumps with bin
@@ -606,11 +605,13 @@ func removeMain6Of(bin string) (done []string) {
 		{dockerChain, jumpComment, chainName},
 		{"OUTPUT", egressComment, egressChainName},
 	} {
-		for {
-			if _, err := run(bin, append([]string{"-D", c.chain}, jumpArgs(c.comment, c.target)...)...); err != nil {
-				break
+		for _, comment := range jumpComments(c.comment) {
+			for range maxJumpDeletes {
+				if _, err := run(bin, append([]string{"-D", c.chain}, jumpArgs(comment, c.target)...)...); err != nil {
+					break
+				}
+				done = append(done, "jump:"+bin+":"+c.chain+"->"+c.target)
 			}
-			done = append(done, "jump:"+bin+":"+c.chain+"->"+c.target)
 		}
 	}
 	for _, ch := range ourChains6 {

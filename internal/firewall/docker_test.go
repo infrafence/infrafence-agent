@@ -52,8 +52,10 @@ func (f *fakeTables) do(bin string, args []string) (string, error) {
 	case "-S":
 		return strings.Join(append([]string{"-N " + args[1]}, rules...), "\n"), nil
 	case "-I":
+		pos, _ := strconv.Atoi(args[2])
+		pos = min(max(pos, 1), len(rules)+1)
 		rule = "-A " + args[1] + " " + strings.Join(args[3:], " ")
-		f.chains[key] = append([]string{rule}, rules...)
+		f.chains[key] = slices.Insert(slices.Clone(rules), pos-1, rule)
 	case "-C":
 		if !slices.Contains(rules, rule) {
 			return "", errNoMatch
@@ -267,5 +269,158 @@ func TestJumpDuplicatesCleanedUp(t *testing.T) {
 	defer func() { fw.Lock(); fw.initialized = init; fw.Unlock() }()
 	if missing, err := NeedsRepair(); err != nil || missing {
 		t.Errorf("NeedsRepair with the -b comment: %v %v", missing, err)
+	}
+}
+
+// The same race over IPv6 (main6.go): the agent's three jumps in ip6tables
+// INPUT (bans, closed ports, the dashboard's rules after both) and its
+// DOCKER-USER jump, with a script inserting at position 1 in INPUT and in
+// DOCKER-USER right after each listing. One copy of each jump always, the
+// rules jump after the other two, nothing of the script's or the
+// customer's deleted, nothing deleted by number.
+func TestJumpsRacingAnotherInsertIPv6(t *testing.T) {
+	in := func(c, target string) string { return jumpLine("INPUT", c, target) }
+	customer := []string{"-A INPUT -i lo -j ACCEPT", "-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT", "-A INPUT -p udp -m udp --dport 51820 -j DROP"}
+	dockerCustomer := "-A DOCKER-USER -i wg-media -j DROP"
+	f := fakeIptables(t, map[string][]string{
+		"ip6tables INPUT": append([]string{"-A INPUT -j MIGRABOX-IN-A",
+			in(jumpComment, chainName), in(ports6Comment, portsChainName), in(rulesComment, rulesChainName)}, customer...),
+		"ip6tables " + dockerChain: {"-A DOCKER-USER -j TLMEDIA-IN-A", jumpLine(dockerChain, jumpComment, chainName), dockerCustomer},
+	})
+	ab := map[string]string{"A": "B", "B": "A"}
+	inAB, dockerAB := "A", "A"
+	swapIn := func() {
+		old := "MIGRABOX-IN-" + inAB
+		inAB = ab[inAB]
+		_, _ = f.do("ip6tables", []string{"-I", "INPUT", "1", "-j", "MIGRABOX-IN-" + inAB})
+		for {
+			if _, err := f.do("ip6tables", []string{"-D", "INPUT", "-j", old}); err != nil {
+				break
+			}
+		}
+	}
+	swapDocker := func() {
+		old := "TLMEDIA-IN-" + dockerAB
+		dockerAB = ab[dockerAB]
+		_, _ = f.do("ip6tables", []string{"-I", dockerChain, "1", "-j", "TLMEDIA-IN-" + dockerAB})
+		for {
+			if _, err := f.do("ip6tables", []string{"-D", dockerChain, "-j", old}); err != nil {
+				break
+			}
+		}
+	}
+	for i := range 40 {
+		strike := ""
+		f.other = func(c string) {
+			if strike != "" {
+				if strike == "INPUT" {
+					swapIn()
+				} else {
+					swapDocker()
+				}
+				strike = ""
+				return
+			}
+			switch {
+			case i%2 == 0 && c == "ip6tables -S INPUT":
+				strike = "INPUT"
+			case i%3 == 0 && c == "ip6tables -S "+dockerChain:
+				strike = dockerChain
+			}
+		}
+		for _, j := range []struct{ comment, target string }{{ports6Comment, portsChainName}, {jumpComment, chainName}} {
+			if _, err := ensureJumpAheadOf("ip6tables", "INPUT", j.comment, j.target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := ensureRulesJump6(); err != nil {
+			t.Fatal(err)
+		}
+		ensureDockerJump6()
+		f.other = nil
+
+		rules := base(f.chains["ip6tables INPUT"])
+		main, ports, user := in(jumpComment, chainName), in(ports6Comment, portsChainName), in(rulesComment, rulesChainName)
+		for _, j := range []string{main, ports, user} {
+			if n := countLines(rules, []string{j}); n != 1 {
+				t.Fatalf("run %d: %d copies of %s:\n%s", i, n, j, strings.Join(rules, "\n"))
+			}
+		}
+		if slices.Index(rules, user) < max(slices.Index(rules, main), slices.Index(rules, ports)) {
+			// One place off after a race is moved back at the next check.
+			if _, err := ensureRulesJump6(); err != nil {
+				t.Fatal(err)
+			}
+			rules = base(f.chains["ip6tables INPUT"])
+			if slices.Index(rules, user) < max(slices.Index(rules, main), slices.Index(rules, ports)) {
+				t.Fatalf("run %d: rules jump before the others:\n%s", i, strings.Join(rules, "\n"))
+			}
+		}
+		for _, r := range customer {
+			if !slices.Contains(rules, r) {
+				t.Fatalf("run %d: customer rule deleted: %s", i, r)
+			}
+		}
+		if n := countLines(rules, []string{"-A INPUT -j MIGRABOX-IN-A", "-A INPUT -j MIGRABOX-IN-B"}); n != 1 {
+			t.Fatalf("run %d: %d jumps of the script in INPUT", i, n)
+		}
+		d := base(f.chains["ip6tables "+dockerChain])
+		if countLines(d, []string{jumpLine(dockerChain, jumpComment, chainName)}) != 1 || !slices.Contains(d, dockerCustomer) ||
+			countLines(d, []string{"-A DOCKER-USER -j TLMEDIA-IN-A", "-A DOCKER-USER -j TLMEDIA-IN-B"}) != 1 {
+			t.Fatalf("run %d: DOCKER-USER:\n%s", i, strings.Join(d, "\n"))
+		}
+		swapIn()
+		swapDocker()
+	}
+	for _, c := range f.cmds {
+		if strings.HasPrefix(c, "ip6tables -D") && !strings.Contains(c, "--comment infrafence") {
+			t.Errorf("the agent deleted by number or another rule: %s", c)
+		}
+	}
+}
+
+// The IPv6 rules jump ahead of the agent's other jumps is moved after
+// them; its extra copies are removed, one kept where it is.
+func TestRulesJump6MovedAndDeduplicated(t *testing.T) {
+	main := jumpLine("INPUT", jumpComment+altSuffix, chainName)
+	ports := jumpLine("INPUT", ports6Comment, portsChainName)
+	user := jumpLine("INPUT", rulesComment, rulesChainName)
+	f := fakeIptables(t, map[string][]string{
+		"ip6tables INPUT": {user, main, ports, "-A INPUT -j ACCEPT"},
+	})
+	if r, err := ensureRulesJump6(); err != nil || strings.Join(r, ",") != "jump:ip6tables:INPUT-rules" {
+		t.Fatalf("repairs %v, %v", r, err)
+	}
+	got := base(f.chains["ip6tables INPUT"])
+	want := base([]string{main, ports, user, "-A INPUT -j ACCEPT"})
+	if !slices.Equal(got, want) {
+		t.Errorf("INPUT:\n%s", strings.Join(got, "\n"))
+	}
+	f.chains["ip6tables INPUT"] = []string{main, ports, user, "-A INPUT -j ACCEPT", user, user}
+	if r, err := ensureRulesJump6(); err != nil || r != nil {
+		t.Fatalf("clean-up: repairs %v, %v", r, err)
+	}
+	if got := base(f.chains["ip6tables INPUT"]); !slices.Equal(got, want) {
+		t.Errorf("after clean-up:\n%s", strings.Join(got, "\n"))
+	}
+}
+
+// The legacy rules earlier versions put in INPUT are deleted by their
+// exact rule, so a rule another tool inserts meanwhile is never hit.
+func TestMigrateLegacyDeletesByRule(t *testing.T) {
+	legacy := "-A INPUT -m set --match-set infrafence-bans src -j DROP"
+	f := fakeIptables(t, map[string][]string{
+		"iptables INPUT": {"-A INPUT -j ACCEPT", legacy, "-A INPUT -s 198.51.100.7/32 -j DROP"},
+	})
+	f.other = func(c string) {
+		if strings.HasPrefix(c, "iptables -D") {
+			f.other = nil
+			_, _ = f.do("iptables", []string{"-I", "INPUT", "1", "-j", "OTHER"})
+		}
+	}
+	migrateLegacy()
+	want := []string{"-A INPUT -j OTHER", "-A INPUT -j ACCEPT", "-A INPUT -s 198.51.100.7/32 -j DROP"}
+	if got := f.chains["iptables INPUT"]; !slices.Equal(got, want) {
+		t.Errorf("INPUT:\n%s", strings.Join(got, "\n"))
 	}
 }

@@ -661,14 +661,24 @@ func jumpLines(chain, comment, target string) []string {
 const maxJumpDeletes = 500
 
 // placeJump puts the agent's jump from chain to target at the top of chain
-// and leaves exactly one copy of it there. lines is chain as just listed.
+// and leaves exactly one copy of it there (placeJumpAt position 1).
+func placeJump(bin string, table []string, chain, comment, target string, lines []string) (deleted int, err error) {
+	return placeJumpAt(bin, table, chain, comment, target, lines, 1)
+}
+
+// placeJumpAt puts the agent's jump from chain to target at position pos
+// (counted from 1, as iptables -I does) and leaves exactly one copy of it.
+// lines is chain as just listed.
 // With no copy, it is inserted at position 1 under the base comment.
 // Otherwise it is inserted at position 1 under the comment of none of the
 // copies, then every copy under the other comment is deleted by its exact
 // rule: there is never a moment without the jump. When copies exist under
 // both comments (an interrupted move), those of the comment found lower
-// in the chain go first. Returns the copies deleted.
-func placeJump(bin string, table []string, chain, comment, target string, lines []string) (deleted int, err error) {
+// in the chain go first. Returns the copies deleted. pos is the only
+// number used, for the insert: another tool inserting meanwhile can put
+// the jump one place off, never delete a rule or leave a copy behind; the
+// next check moves it again if it must.
+func placeJumpAt(bin string, table []string, chain, comment, target string, lines []string, pos int) (deleted int, err error) {
 	count := map[string]int{}
 	first := map[string]int{}
 	for i, l := range lines {
@@ -709,7 +719,11 @@ func placeJump(bin string, table []string, chain, comment, target string, lines 
 	if cur != "" {
 		use = otherComment(cur)
 	}
-	insert := append(append(append([]string{}, table...), "-I", chain, "1"), jumpArgs(use, target)...)
+	if count[base] > 0 && count[alt] > 0 {
+		// The copies deleted first may have been above pos.
+		pos = max(1, pos-count[otherComment(cur)])
+	}
+	insert := append(append(append([]string{}, table...), "-I", chain, strconv.Itoa(pos)), jumpArgs(use, target)...)
 	if out, err := run(bin, insert...); err != nil {
 		return deleted, fmt.Errorf("insert %s jump: %s (%w)", chain, out, err)
 	}
@@ -961,8 +975,11 @@ func migrateLegacy() {
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := lines[i]
-		if strings.Contains(l, "--match-set infrafence-") && strings.HasSuffix(l, "-j DROP") {
-			if out, err := run("iptables", "-D", "INPUT", strconv.Itoa(i+1)); err != nil {
+		// Deleted by its exact rule, not its number (another tool may
+		// insert meanwhile); such a rule never has a quoted value.
+		spec, ok := strings.CutPrefix(l, "-A INPUT ")
+		if ok && !strings.ContainsAny(spec, `"'`) && strings.Contains(l, "--match-set infrafence-") && strings.HasSuffix(l, "-j DROP") {
+			if out, err := run("iptables", append([]string{"-D", "INPUT"}, strings.Fields(spec)...)...); err != nil {
 				log.Printf("[firewall] migrate: could not remove legacy rule %q: %s", l, out)
 			} else {
 				log.Printf("[firewall] migrate: moved legacy rule into %s chain: %s", chainName, l)

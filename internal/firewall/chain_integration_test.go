@@ -632,6 +632,25 @@ func TestFirewallIntegration(t *testing.T) {
 			t.Errorf("repaired again with nothing changed: %v", res.Repairs)
 		}
 
+		// A script's chain inserted first, and copies of the agent's jumps
+		// left by earlier versions: moved ahead, one copy of each kept,
+		// the rules jump after the other two, still blocking.
+		sh(t, "ip6tables -N SCRIPT-IN 2>/dev/null; ip6tables -F SCRIPT-IN && ip6tables -A SCRIPT-IN -j RETURN && ip6tables -I INPUT 1 -j SCRIPT-IN")
+		for _, j := range []struct{ comment, target string }{{jumpComment, chainName}, {rulesComment, rulesChainName}} {
+			sh(t, "for i in $(seq 30); do ip6tables -A INPUT -m comment --comment "+j.comment+" -j "+j.target+"; done")
+		}
+		mustEnsure(t)
+		in6, _ := currentRulesOf("ip6tables", "INPUT")
+		main, user := jumpLines("INPUT", jumpComment, chainName), jumpLines("INPUT", rulesComment, rulesChainName)
+		if countLines(in6, main) != 1 || countLines(in6, user) != 1 || firstIndexOf(in6, main) > firstIndexOf(in6, []string{"-A INPUT -j SCRIPT-IN"}) ||
+			firstIndexOf(in6, user) < firstIndexOf(in6, main) {
+			t.Errorf("ip6tables INPUT:\n%s", strings.Join(in6, "\n"))
+		}
+		if canConnect6() {
+			t.Fatal("banned client could connect after the move")
+		}
+		sh(t, "ip6tables -D INPUT -j SCRIPT-IN && ip6tables -F SCRIPT-IN && ip6tables -X SCRIPT-IN")
+
 		SetAllowList([]string{clientIP6})
 		if !canConnect6() {
 			t.Fatal("whitelisted client should connect")
@@ -744,7 +763,7 @@ func TestFirewallIntegration(t *testing.T) {
 		if _, egress := PortsEgress(); len(egress) != 1 || canConnect6() {
 			t.Fatalf("IPv6 egress not blocked (%v):\n%s", egress, sh(t, "ip6tables -S"))
 		}
-		sh(t, "ip6tables -D OUTPUT -m comment --comment "+egressComment+" -j "+egressChainName)
+		sh(t, "ip6tables -D OUTPUT -m comment --comment "+egressComment+" -j "+egressChainName+" || ip6tables -D OUTPUT -m comment --comment "+egressComment+altSuffix+" -j "+egressChainName)
 		if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "jump:ip6tables:OUTPUT") || canConnect6() {
 			t.Fatalf("IPv6 OUTPUT jump not restored: %v", res.Repairs)
 		}
