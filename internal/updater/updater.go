@@ -399,6 +399,9 @@ func restartService() error {
 	return fmt.Errorf("no init system could restart the service")
 }
 
+// IsNewer reports whether latest is a newer version than current.
+func IsNewer(current, latest string) bool { return isNewer(current, latest) }
+
 // isNewer returns true if latest > current using simple semver comparison.
 func isNewer(current, latest string) bool {
 	current = strings.TrimPrefix(current, "v")
