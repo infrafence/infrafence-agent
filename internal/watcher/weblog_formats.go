@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,15 +106,17 @@ type jsonAccessLine struct {
 	ForwardedFor     string `json:"request_X-Forwarded-For"`
 	CFConnectingIP   string `json:"request_Cf-Connecting-Ip"`
 
-	// Caddy (log directive, JSON encoder).
+	// Caddy (log directive, JSON encoder). remote_addr (host:port) before
+	// Caddy 2.5, remote_ip after.
 	Logger  string `json:"logger"`
 	Request *struct {
-		RemoteIP string              `json:"remote_ip"`
-		ClientIP string              `json:"client_ip"`
-		Host     string              `json:"host"`
-		Method   string              `json:"method"`
-		URI      string              `json:"uri"`
-		Headers  map[string][]string `json:"headers"`
+		RemoteIP   string              `json:"remote_ip"`
+		RemoteAddr string              `json:"remote_addr"`
+		ClientIP   string              `json:"client_ip"`
+		Host       string              `json:"host"`
+		Method     string              `json:"method"`
+		URI        string              `json:"uri"`
+		Headers    map[string][]string `json:"headers"`
 	} `json:"request"`
 	UserID string `json:"user_id"`
 	Status int    `json:"status"`
@@ -129,10 +132,10 @@ func parseJSONAccessLog(line string) (accessLogEntry, parseResult) {
 	switch {
 	case j.RequestPath != "" || j.ClientHost != "" || j.ClientAddr != "":
 		e.format = formatTraefikJSON
-		e.ip = j.ClientHost
-		if e.ip == "" {
-			e.ip = hostOnly(j.ClientAddr)
-		}
+		// ClientAddr is the TCP peer. ClientHost is the X-Forwarded-For
+		// header when Traefik trusted it, as the request had it: only
+		// its rightmost address was added by the peer.
+		e.ip = forwardedClient(hostOnly(j.ClientAddr), j.ClientHost, j.ClientHost)
 		if j.ClientUsername != "-" {
 			e.user = j.ClientUsername
 		}
@@ -149,11 +152,20 @@ func parseJSONAccessLog(line string) (accessLogEntry, parseResult) {
 	case j.Request != nil && strings.HasPrefix(j.Logger, "http.log.access"):
 		r := j.Request
 		e.format = formatCaddyJSON
-		// client_ip is the client after Caddy's own trusted_proxies.
-		e.ip = r.ClientIP
-		if e.ip == "" {
-			e.ip = r.RemoteIP
+		xff := strings.Join(r.Headers[http.CanonicalHeaderKey("X-Forwarded-For")], ",")
+		// remote_ip is the TCP peer. client_ip is the client Caddy took
+		// from a trusted proxy's header, by default the leftmost
+		// X-Forwarded-For address, which the request itself can set;
+		// from that header, only the rightmost address is the peer's.
+		peer := r.RemoteIP
+		if peer == "" {
+			peer = hostOnly(r.RemoteAddr)
 		}
+		chain := r.ClientIP
+		if xff != "" && slices.Contains(forwardedAddrs(xff), normIP(r.ClientIP)) {
+			chain = xff
+		}
+		e.ip = forwardedClient(peer, r.ClientIP, chain)
 		e.user = j.UserID
 		e.method = r.Method
 		e.uri = r.URI
@@ -162,7 +174,7 @@ func parseJSONAccessLog(line string) (accessLogEntry, parseResult) {
 		e.domain = hostOnly(r.Host)
 		e.userAgent = firstHeader(r.Headers, "User-Agent")
 		e.referer = firstHeader(r.Headers, "Referer")
-		e.forwardedFor = strings.Join(r.Headers[http.CanonicalHeaderKey("X-Forwarded-For")], ",")
+		e.forwardedFor = xff
 		e.cfConnectingIP = firstHeader(r.Headers, "Cf-Connecting-Ip")
 	default:
 		return e, parseSkip // the proxy's own log lines
@@ -172,6 +184,57 @@ func parseJSONAccessLog(line string) (accessLogEntry, parseResult) {
 		return e, parseSkip
 	}
 	return e, parseOK
+}
+
+// forwardedClient is the client of a request a proxy (Traefik, Caddy) logged
+// with its TCP peer, the client it reported (claimed, from a header it
+// trusted) and the forwarded chain that came from (comma-separated, the
+// nearest hop last). The peer is the client, unless the proxy reported
+// another one and the peer is an address of a private network (a load
+// balancer, a proxy in front) or a Cloudflare edge: then the address that
+// peer added, the rightmost of the chain. Any other public peer that relays
+// requests is a CDN (cdnProvider) or a proxy container (Proxies), and dealt
+// with there: what a request says of itself never names its client.
+// Without a peer (a field not logged), the rightmost of the chain; with
+// one that is not an address, nothing.
+func forwardedClient(peer, claimed, chain string) string {
+	if peer == "" {
+		return lastForwardedFor(chain)
+	}
+	if peer = normIP(peer); peer == "" {
+		return "" // logged, but not an address: skipped
+	}
+	c := normIP(strings.TrimSpace(claimed))
+	if strings.TrimSpace(claimed) == "" || c == peer || !(privateRelay(peer) || isCloudflareIP(peer)) {
+		return peer
+	}
+	return lastForwardedFor(chain)
+}
+
+// privateRelay: ip is loopback or of a private network (RFC 1918, ULA,
+// link-local, shared address space 100.64.0.0/10): no client on the
+// Internet connects from it.
+func privateRelay(ip string) bool {
+	a := net.ParseIP(ip)
+	if a == nil {
+		return false
+	}
+	if v4 := a.To4(); v4 != nil && v4[0] == 100 && v4[1]&0xC0 == 64 {
+		return true
+	}
+	return a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast()
+}
+
+// forwardedAddrs returns the addresses of an X-Forwarded-For value, in
+// their canonical form.
+func forwardedAddrs(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if ip := normIP(strings.TrimSpace(p)); ip != "" {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 func firstHeader(h map[string][]string, name string) string {
