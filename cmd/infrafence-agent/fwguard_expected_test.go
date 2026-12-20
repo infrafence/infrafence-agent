@@ -112,7 +112,8 @@ func TestGuardExpectedRestoreWithoutEarlyDrop(t *testing.T) {
 }
 
 // A restore not explained by a periodic tool's jump being first is logged
-// and reported at once, as before: something else was repaired too, the
+// and reported at once, as before (until the same one has come 3 times in
+// a row, see fwguard_recurring_test.go): something else was repaired too, the
 // chain ahead belongs to no such tool, or the tool is not installed.
 func TestGuardUnexplainedRestoresStayLoud(t *testing.T) {
 	for name, tweak := range map[string]func(*fakeGuard){
@@ -128,8 +129,10 @@ func TestGuardUnexplainedRestoresStayLoud(t *testing.T) {
 			f := imunifyGuard(true)
 			tweak(f)
 			f.everyMinute(5 * time.Minute)
-			if n := strings.Count(buf.String(), "guard: restored"); n != f.repaired || n < 4 {
-				t.Errorf("%d restore lines for %d restores", n, f.repaired)
+			// The first ones one by one; the same one again every minute
+			// is a run (recurring), logged once more.
+			if n := strings.Count(buf.String(), "guard: restored"); f.repaired <= guardRecurAfter || n != guardRecurAfter+1 || !strings.Contains(buf.String(), "in a row") {
+				t.Errorf("%d restore lines for %d restores:\n%s", n, f.repaired, buf.String())
 			}
 			if strings.Contains(buf.String(), "expected") {
 				t.Errorf("called expected:\n%s", buf.String())

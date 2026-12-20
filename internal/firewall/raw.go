@@ -163,11 +163,13 @@ func removeRawOf(bin string) (done []string) {
 	if bin != "iptables" {
 		prefix = bin + ":" + prefix
 	}
-	for {
-		if _, err := run(bin, append([]string{"-t", rawTable, "-D", rawHook}, jumpArgs(rawComment, rawChainName)...)...); err != nil {
-			break
+	for _, comment := range jumpComments(rawComment) {
+		for range maxJumpDeletes {
+			if _, err := run(bin, append([]string{"-t", rawTable, "-D", rawHook}, jumpArgs(comment, rawChainName)...)...); err != nil {
+				break
+			}
+			done = append(done, "jump:"+prefix+rawHook+"->"+rawChainName)
 		}
-		done = append(done, "jump:"+prefix+rawHook+"->"+rawChainName)
 	}
 	if _, err := run(bin, "-t", rawTable, "-F", rawChainName); err == nil {
 		_, _ = run(bin, "-t", rawTable, "-X", rawChainName)

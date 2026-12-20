@@ -70,6 +70,9 @@ func withFakeFirewall(t *testing.T) *fakeFirewall {
 		if p := net.ParseIP(ip); p != nil && p.IsPrivate() {
 			return "private_target"
 		}
+		if ip == "2001:db8::1" { // as on a server without IPv6
+			return "ipv6_unsupported"
+		}
 		return ""
 	}
 	fwResolvers = func() map[string]bool { return map[string]bool{"1.1.1.1": true} }
@@ -302,6 +305,13 @@ func TestEgress(t *testing.T) {
 		if typ != "firewall_action_failed" || d["reason"] != reason {
 			t.Errorf("%s: %s %v, want %s", ip, typ, d, reason)
 		}
+	}
+	// An IPv6 address is blocked like an IPv4 one, in its canonical form.
+	f.flagged["2001:db8::7"] = true
+	v6 := api.FirewallAction{ID: 34, Kind: "block_egress", IP: "2001:DB8:0::7"}
+	applyFirewallState(nil, []api.FirewallAction{v6}, false)
+	if typ, _, d := runFirewallAction(v6); typ != "firewall_action_done" || d["ip"] != "2001:db8::7" {
+		t.Fatalf("IPv6 egress block: %s %v", typ, d)
 	}
 	// A connection to SSH that has not logged in protects nobody.
 	pre := api.FirewallAction{ID: 33, Kind: "block_egress", IP: "198.51.100.51"}
@@ -581,7 +591,7 @@ func TestNoteEgressEvent(t *testing.T) {
 	noteEgressEvent(api.EventRequest{Type: "egress_threat_match", SourceIP: "185.1.2.3"})
 	noteEgressEvent(api.EventRequest{Type: "dns_threat_answer", SourceIP: "2001:db8::5"})
 	noteEgressEvent(api.EventRequest{Type: "port_scan", SourceIP: "185.9.9.9"})
-	if !seenWithin(flagged, "185.1.2.3", flaggedFor) || seenWithin(flagged, "185.9.9.9", flaggedFor) || len(flagged) != 1 {
+	if !seenWithin(flagged, "185.1.2.3", flaggedFor) || !seenWithin(flagged, "2001:db8::5", flaggedFor) || seenWithin(flagged, "185.9.9.9", flaggedFor) || len(flagged) != 2 {
 		t.Fatalf("flagged %v", flagged)
 	}
 	now := fwNow

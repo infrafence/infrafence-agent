@@ -161,8 +161,10 @@ func autoUpdateChosen(cfg *api.MonitorConfig) bool {
 
 // maybeUpdate installs a new agent version when the customer chose automatic
 // updates, otherwise only reports it once (customers who schedule their own
-// changes, and everyone who never chose).
-func maybeUpdate(client *api.Client, latest, baseURL string, report updater.EventReporter) {
+// changes, and everyone who never chose). Automatic updates wait for the
+// update window (updatewindow.go) unless immediate: one a person asked for,
+// or a security release.
+func maybeUpdate(client *api.Client, latest, baseURL string, immediate bool, report updater.EventReporter) {
 	if latest == "" || latest == version {
 		return
 	}
@@ -173,7 +175,27 @@ func maybeUpdate(client *api.Client, latest, baseURL string, report updater.Even
 		}
 		return
 	}
-	updater.CheckAndUpdate(version, latest, baseURL, report)
+	if !immediate {
+		if w, wait := outsideUpdateWindow(time.Now()); wait {
+			if !updater.IsNewer(version, latest) {
+				return
+			}
+			if _, seen := waitingUpdate.LoadOrStore(latest, struct{}{}); !seen {
+				log.Printf("[updater] v%s available — installed in the update window %s", latest, w)
+			}
+			return
+		}
+	}
+	installUpdate(version, latest, baseURL, report)
+}
+
+// installUpdate installs an agent version (replaced in tests).
+var installUpdate = updater.CheckAndUpdate
+
+// agentUpdateImmediate: the sync offers an update a person asked for or a
+// security release, installed outside the update window.
+func agentUpdateImmediate(u *api.AgentUpdateInfo) bool {
+	return u != nil && (u.InstallNow || u.Security)
 }
 
 // runPreflightScan scans the host, keeps the result for policy decisions and

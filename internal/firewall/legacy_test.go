@@ -94,7 +94,7 @@ func (h *legacyHost) changes() []string {
 func TestRemoveStaleLegacyAfterSwitchToNft(t *testing.T) {
 	h := &legacyHost{v4: nftV, v6: nftV, loaded: true, ours: true, nftDocker: true}
 	fakeLegacy(t, h)
-	if done := removeStaleLegacy(true, true, false); len(done) == 0 {
+	if done := removeStaleLegacy(true, true, true, false); len(done) == 0 {
 		t.Fatal("stale legacy chains not removed")
 	}
 	removed4, removed6 := false, false
@@ -133,7 +133,7 @@ func TestRemoveStaleLegacyKeepsLiveRules(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := c.host
 			fakeLegacy(t, &h)
-			if done := removeStaleLegacy(c.v4, c.v6, false); len(done) > 0 {
+			if done := removeStaleLegacy(c.v4, c.v6, c.v6, false); len(done) > 0 {
 				t.Errorf("removed %v", done)
 			}
 			if ch := h.changes(); len(ch) > 0 {
@@ -151,7 +151,7 @@ func TestRemoveStaleLegacyKeepsLiveRules(t *testing.T) {
 func TestRemoveStaleLegacyPerFamilyAndUninstall(t *testing.T) {
 	h := &legacyHost{v4: nftV, v6: nftV, loaded: true, ours: true, nftDocker: true}
 	fakeLegacy(t, h)
-	removeStaleLegacy(false, true, false)
+	removeStaleLegacy(false, true, true, false)
 	for _, c := range h.changes() {
 		if strings.HasPrefix(c, "iptables-legacy ") {
 			t.Errorf("v4 legacy changed while its nf_tables rules are not in force: %q", c)
@@ -159,7 +159,7 @@ func TestRemoveStaleLegacyPerFamilyAndUninstall(t *testing.T) {
 	}
 	h2 := &legacyHost{v4: nftV, v6: nftV, loaded: true, ours: true, docker: true}
 	fakeLegacy(t, h2)
-	if done := removeStaleLegacy(true, true, true); len(done) == 0 {
+	if done := removeStaleLegacy(true, true, true, true); len(done) == 0 {
 		t.Error("uninstall left the legacy copy")
 	}
 }

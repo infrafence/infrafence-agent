@@ -42,6 +42,13 @@ const (
 	// Ports and addresses kept per network: enough to cross the thresholds
 	// (an IPv6 /64 has more addresses than memory).
 	maxNetworkPorts = 256
+	// BanHandshakePorts: a scanning address may be banned only once it has
+	// completed connections to this many distinct open ports. A probe of a
+	// closed port is one packet, and its source address can be forged; a
+	// completed connection cannot. More than one, so that a client that
+	// really talks to the server (a monitor, a webhook, a crawler on
+	// 80 and 443) cannot be framed by forged probes in its name.
+	BanHandshakePorts = 3
 )
 
 // Scan is a detected port scan.
@@ -55,6 +62,15 @@ type Scan struct {
 	Addresses int
 	Ports     int      // distinct destination ports in the window
 	Sample    []uint16 // up to 20, sorted
+	// HandshakePorts, for address scans: distinct open ports the address
+	// completed a connection to (Local.HandshakePorts). Below
+	// BanHandshakePorts its source is unverified.
+	HandshakePorts int
+}
+
+// Verified: the scanning address is proven not forged (address scans).
+func (s Scan) Verified() bool {
+	return s.Scope == "address" && s.HandshakePorts >= BanHandshakePorts
 }
 
 // Details for the event.
@@ -73,6 +89,8 @@ func (s Scan) Details() map[string]string {
 	if s.Scope == "network" {
 		d["network"] = s.Network
 		d["addresses"] = strconv.Itoa(s.Addresses)
+	} else {
+		d["handshake_ports"] = strconv.Itoa(s.HandshakePorts)
 	}
 	return d
 }

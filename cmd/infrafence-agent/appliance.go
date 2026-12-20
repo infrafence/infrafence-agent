@@ -616,7 +616,8 @@ func (a *appliance) banAndReport(ip, reason, service string, count int, details 
 		}
 		return
 	}
-	expires := a.now().Add(applianceBanFor)
+	banFor, tookStep, _ := sharedExitBanFor("appliance", ip, reason, applianceBanFor, a.now(), a.store.IsBanned)
+	expires := a.now().Add(banFor)
 	added, why, err := a.store.Ban(ip, expires, reason, "local")
 	if err != nil {
 		log.Printf("[pf] ban %s: %v", ip, err)
@@ -628,6 +629,7 @@ func (a *appliance) banAndReport(ip, reason, service string, count int, details 
 		}
 		return
 	}
+	tookStep()
 	log.Printf("[pf] banned %s: %s (count=%d)", ip, reason, count)
 	d["action"] = "banned"
 	if !quiet {
@@ -760,8 +762,9 @@ func (a *appliance) onFilter(r opnsense.FilterRecord) {
 		// bans, AutoMode and aggregates.
 		d["unauthenticated_source"] = "true"
 		// Blocked packets never completed a handshake: the source can be
-		// forged, so a scan is reported, never banned here (unlike the
-		// server agent's port_scan_ban, which sees accepted SYNs only).
+		// forged, so a scan is reported, never banned here (as the server
+		// agent's port_scan_ban, which bans only an address that also
+		// completed connections).
 		if scanBan {
 			d["not_banned"] = "blocked packets: the source address can be forged"
 		}

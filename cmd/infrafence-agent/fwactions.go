@@ -337,7 +337,7 @@ func effectiveFirewall() (ports []int, egress []string) {
 			}
 		}
 		for _, ip := range fwBase.EgressBlocked {
-			if n := normIPv4(ip); n != "" {
+			if n := normIP(ip); n != "" {
 				eset[n] = true
 			}
 		}
@@ -350,7 +350,7 @@ func effectiveFirewall() (ports []int, egress []string) {
 		case "close_port":
 			delete(pset, a.Port)
 		case "block_egress":
-			delete(eset, normIPv4(a.IP))
+			delete(eset, normIP(a.IP))
 		}
 	}
 	ids := make([]int64, 0, len(fwOverlay))
@@ -382,13 +382,17 @@ func effectiveFirewall() (ports []int, egress []string) {
 	return ports, egress
 }
 
-// normIPv4 returns ip in canonical IPv4 form, or "" (egress blocks are IPv4
-// only).
-func normIPv4(ip string) string {
-	if p := net.ParseIP(strings.TrimSpace(ip)); p != nil && p.To4() != nil {
-		return p.To4().String()
+// normIP returns ip in canonical form (an IPv4 address written as IPv6 in
+// its IPv4 form), or "" for no address.
+func normIP(ip string) string {
+	p := net.ParseIP(strings.TrimSpace(ip))
+	if p == nil {
+		return ""
 	}
-	return ""
+	if v4 := p.To4(); v4 != nil {
+		return v4.String()
+	}
+	return p.String()
 }
 
 // fwChecks is what the refusals look at, read once per render: sshd -T,
@@ -462,7 +466,10 @@ func egressRefusal(c *fwChecks, ip string, live bool) (reason, message string) {
 	if r := fwEgressRefusal(ip); r != "" {
 		return r, fmt.Sprintf("%s may not be blocked (%s)", ip, r)
 	}
-	p := net.ParseIP(ip).To4()
+	p := net.ParseIP(ip)
+	if v4 := p.To4(); v4 != nil {
+		p = v4
+	}
 	s := p.String()
 	if c.dashboard == nil {
 		c.dashboard = fwDashboardIPs()
@@ -634,10 +641,9 @@ func runFirewallAction(a api.FirewallAction) (typ, severity string, details map[
 		if p == nil {
 			return result("failed", "invalid", "invalid address", nil)
 		}
-		if p.To4() == nil {
-			return result("failed", "ipv6_unsupported", "egress blocks are IPv4 only", nil)
-		}
-		a.IP = p.To4().String()
+		// An IPv6 address on a server where nothing can be blocked over
+		// IPv6 is refused below (firewall.EgressRefusal: ipv6_unsupported).
+		a.IP = normIP(a.IP)
 		details["ip"] = a.IP
 	default:
 		return result("failed", "unsupported_kind", "unknown firewall action "+a.Kind, nil)

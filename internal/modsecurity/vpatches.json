@@ -70,5 +70,23 @@
       "apache"
     ],
     "rule": "SecRule REQUEST_FILENAME \"@rx (?i)/api/index\\.php/v1/\" \"id:9920008,phase:1,deny,status:403,log,t:none,t:urlDecodeUni,t:normalizePath,chain,msg:'InfraFence virtual patch: CVE-2023-23752 Joomla API information disclosure',tag:'infrafence/vpatch',tag:'CVE-2023-23752',severity:'CRITICAL'\"\n    SecRule &ARGS_GET:public \"@gt 0\" \"t:none\""
+  },
+  {
+    "rule_id": "vp-cve-2024-34102",
+    "cve": "CVE-2024-34102",
+    "title": "Magento / Adobe Commerce XXE through nested deserialization in the REST and SOAP API (CosmicSting)",
+    "webservers": [
+      "apache"
+    ],
+    "rule": "SecRule REQUEST_FILENAME \"@rx (?i)/(?:rest/(?:[^/]+/)?v\\d+/|soap(?:/|$))\" \"id:9920011,phase:1,pass,nolog,noauditlog,t:none,t:urlDecodeUni,t:normalizePath,ctl:forceRequestBodyVariable=On\"\nSecRule REQUEST_FILENAME \"@rx (?i)/(?:rest/(?:[^/]+/)?v\\d+/|soap(?:/|$))\" \"id:9920009,phase:2,deny,status:403,log,t:none,t:urlDecodeUni,t:normalizePath,chain,msg:'InfraFence virtual patch: CVE-2024-34102 Magento CosmicSting XXE',tag:'infrafence/vpatch',tag:'CVE-2024-34102',severity:'CRITICAL'\"\n    SecRule REQUEST_BODY|ARGS_NAMES|ARGS|XML:/* \"@rx (?i)(?:(?:^|[.\\\"<])(?:sourceData|dataIsURL)(?:\\\"\\s*:|[.>\\s/]|$)|<!ENTITY\\b|<!DOCTYPE\\s+[^\\s>\\[]+\\s*(?:\\[|SYSTEM\\s*[\\\"'](?:[^a\\\"']|a[^b])))\" \"t:none,t:jsDecode,t:htmlEntityDecode\""
+  },
+  {
+    "rule_id": "vp-cve-2025-54236",
+    "cve": "CVE-2025-54236",
+    "title": "Magento / Adobe Commerce session hijack and RCE through nested deserialization in the REST API (SessionReaper)",
+    "webservers": [
+      "apache"
+    ],
+    "rule": "SecRule REQUEST_FILENAME \"@rx (?i)/(?:rest/(?:[^/]+/)?v\\d+/|soap(?:/|$)|customer/address_file/)\" \"id:9920012,phase:1,pass,nolog,noauditlog,t:none,t:urlDecodeUni,t:normalizePath,ctl:forceRequestBodyVariable=On\"\nSecRule REQUEST_FILENAME \"@rx (?i)/(?:rest/(?:[^/]+/)?v\\d+/|soap(?:/|$)|customer/address_file/)\" \"id:9920010,phase:2,deny,status:403,log,t:none,t:urlDecodeUni,t:normalizePath,chain,msg:'InfraFence virtual patch: CVE-2025-54236 Magento SessionReaper session deserialization',tag:'infrafence/vpatch',tag:'CVE-2025-54236',severity:'CRITICAL'\"\n    SecRule REQUEST_BODY|ARGS_NAMES|FILES|XML:/* \"@rx (?i)(?:(?:^|[.\\\"<])(?:sessionConfig|savePath|urlBuilder|delegatedStorage)(?:\\\"\\s*:|[.>\\s/]|$)|sess[^a-z0-9.\\-]+[a-z0-9,\\-]{1,256}$)\" \"t:none,t:jsDecode\""
   }
 ]

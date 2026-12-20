@@ -79,6 +79,9 @@ type Local struct {
 	ftpAt      time.Time
 	ftpLogged  string
 	ftpClients map[netip.Addr]time.Time // seen with an FTP control connection
+	// Addresses seen with a completed connection to an open port, by port
+	// (HandshakePorts).
+	handshakes map[netip.Addr]map[uint16]time.Time
 }
 
 // NewLocal reads the sockets and FTP configuration under root.
@@ -87,6 +90,7 @@ func NewLocal(root string) *Local {
 	return &Local{
 		root: root, ftp: ftp, ftpAt: time.Now(), control: ftp.Control,
 		ftpClients: map[netip.Addr]time.Time{}, ftpSYN: map[netip.Addr]time.Time{},
+		handshakes: map[netip.Addr]map[uint16]time.Time{},
 	}
 }
 
@@ -182,6 +186,12 @@ func (l *Local) Due(now time.Time) []attempt {
 		l.ftpClients = map[netip.Addr]time.Time{}
 	}
 
+	for ap := range snap.handshake {
+		if snap.listening[ap.port] {
+			l.noteHandshake(ap.addr, ap.port, now)
+		}
+	}
+
 	out := ready[:0]
 	for _, a := range ready {
 		if snap.listening[a.port] || snap.accepted[addrPort{a.src, a.port}] {
@@ -193,6 +203,49 @@ func (l *Local) Due(now time.Time) []attempt {
 		out = append(out, a)
 	}
 	return out
+}
+
+func (l *Local) noteHandshake(addr netip.Addr, port uint16, now time.Time) {
+	ports := l.handshakes[addr]
+	if ports == nil {
+		if len(l.handshakes) >= maxTracked {
+			return // until the next PruneHandshakes
+		}
+		ports = map[uint16]time.Time{}
+		l.handshakes[addr] = ports
+	}
+	if _, ok := ports[port]; ok || len(ports) < maxNetworkPorts {
+		ports[port] = now
+	}
+}
+
+// HandshakePorts is how many distinct open ports of this server addr
+// completed a connection to within Window, as far as the TCP table read
+// while it was probing showed (a connection that opened and closed between
+// two reads is not seen). Call it from the goroutine that calls Due.
+func (l *Local) HandshakePorts(addr netip.Addr, now time.Time) int {
+	n := 0
+	for _, t := range l.handshakes[addr.Unmap()] {
+		if now.Sub(t) <= Window {
+			n++
+		}
+	}
+	return n
+}
+
+// PruneHandshakes forgets the connections older than Window; call it from
+// the goroutine that calls Due.
+func (l *Local) PruneHandshakes(now time.Time) {
+	for addr, ports := range l.handshakes {
+		for p, t := range ports {
+			if now.Sub(t) > Window {
+				delete(ports, p)
+			}
+		}
+		if len(ports) == 0 {
+			delete(l.handshakes, addr)
+		}
+	}
 }
 
 // ftpListening: an FTP control port has a listening socket.

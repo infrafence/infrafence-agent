@@ -176,3 +176,39 @@ func BenchmarkExtractCIDRsUS(b *testing.B) {
 		}
 	}
 }
+
+func TestExtractCIDRs6(t *testing.T) {
+	data, err := mmdbtest.BuildV6("DBIP-Country-Lite", append([]mmdbtest.Network{
+		{CIDR: "198.51.100.0/24", Country: "XX"},
+		{CIDR: "2001:db8::/33", Country: "XX"},
+		{CIDR: "2001:db8:8000::/33", Country: "XX"},
+		{CIDR: "2001:db9:1::/48", Country: "XX"},
+		{CIDR: "2001:db9:2::/48", Country: "YY"},
+	}, mmdbtest.Anchors...), time.Unix(1760000000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "v6.mmdb")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := New(path)
+	// The IPv4 networks, reached through ::/96 and its aliases, are not
+	// IPv6 networks; the two halves of 2001:db8::/32 are one.
+	got, err := l.ExtractCIDRs6("xx")
+	if want := []string{"2001:db8::/32", "2001:db9:1::/48"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("XX = %v, %v; want %v", got, err, want)
+	}
+	if got, err := l.ExtractCIDRs("XX"); err != nil || !reflect.DeepEqual(got, []string{"198.51.100.0/24"}) {
+		t.Fatalf("IPv4 of XX = %v, %v", got, err)
+	}
+	if got, err := l.ExtractCIDRs6("US"); err != nil || len(got) != 0 {
+		t.Fatalf("US has only IPv4 networks: %v, %v", got, err)
+	}
+
+	// An IPv4 database has no IPv6 networks.
+	v4 := New(testDB(t, t.TempDir(), "v4.mmdb", "DBIP-Country-Lite", mmdbtest.Network{CIDR: "192.0.2.0/24", Country: "XX"}))
+	if got, err := v4.ExtractCIDRs6("XX"); err != nil || len(got) != 0 {
+		t.Fatalf("IPv4 database: %v, %v", got, err)
+	}
+}

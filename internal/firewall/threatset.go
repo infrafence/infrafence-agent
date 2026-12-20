@@ -12,14 +12,16 @@ const (
 	// Refuse anything broader than a /8: no legitimate blocklist entry should
 	// be, and a malformed one must not take out a large part of the internet.
 	minThreatPrefix = 8
+	// For IPv6, where registries hand whole providers a /19 to a /32.
+	minThreatPrefix6 = 19
 )
 
 // ErrNoIpset means inbound threat-feed blocking needs ipset, which is missing.
 // Individual iptables rules don't scale to thousands of feed entries.
 var ErrNoIpset = errors.New("ipset not available")
 
-// ApplyThreatSet replaces the inbound threat-feed blocklist (IPv4 IPs and
-// CIDRs) atomically. Entries that cover an IP the agent must never block —
+// ApplyThreatSet replaces the inbound threat-feed blocklist (addresses and
+// CIDRs, IPv4 and IPv6) atomically. Entries that cover an IP the agent must never block —
 // reserved, local, protected (API server) or in keep (the org whitelist) —
 // are skipped and counted.
 func ApplyThreatSet(entries []string, keep []string) (applied, skipped int, err error) {
@@ -30,25 +32,34 @@ func ApplyThreatSet(entries []string, keep []string) (applied, skipped int, err 
 		return 0, 0, ErrDisabled
 	}
 
-	cidrs, skipped := filterThreatNets(entries, keep)
+	cidrs, cidrs6, skipped := filterThreatNets(entries, keep)
 	if err := replaceNetSet(threatSetName, cidrs); err != nil {
 		return 0, skipped, err
 	}
+	if len(cidrs6) > 0 && !perIPBans6() {
+		if err := replaceNetSet(threatSet6Name, cidrs6); err != nil {
+			log.Printf("[threat-feed] IPv6 entries not blocked: %v", err)
+			cidrs6 = nil
+		}
+	}
 	fw.Lock()
-	fw.threat = cidrs
+	fw.threat, fw.threat6 = cidrs, cidrs6
 	fw.Unlock()
 	if _, err := Ensure(); err != nil {
 		return 0, skipped, err
 	}
-	return len(cidrs), skipped, nil
+	if !IPv6InForce() || perIPBans6() {
+		return len(cidrs), skipped, nil
+	}
+	return len(cidrs) + len(cidrs6), skipped, nil
 }
 
 // ClearThreatSet stops inbound threat-feed blocking (e.g. in monitor mode)
 // without touching the rest of the firewall.
 func ClearThreatSet() {
 	fw.Lock()
-	active := fw.threat != nil
-	fw.threat = nil
+	active := fw.threat != nil || fw.threat6 != nil
+	fw.threat, fw.threat6 = nil, nil
 	fw.Unlock()
 	if !active || !HasIpset() {
 		return
@@ -57,6 +68,7 @@ func ClearThreatSet() {
 		log.Printf("[threat-feed] remove blocklist rule: %v", err)
 	}
 	_ = flushIpset(threatSetName)
+	_ = flushIpset(threatSet6Name)
 }
 
 // InThreatSet reports whether ip is in the inbound threat-feed blocklist
@@ -68,7 +80,11 @@ func InThreatSet(ip string) bool {
 	}
 	fw.Lock()
 	defer fw.Unlock()
-	for _, c := range fw.threat {
+	nets := fw.threat
+	if p.To4() == nil {
+		nets = fw.threat6
+	}
+	for _, c := range nets {
 		if n := parseNet(c); n != nil && n.Contains(p) {
 			return true
 		}
@@ -76,8 +92,8 @@ func InThreatSet(ip string) bool {
 	return false
 }
 
-// filterThreatNets keeps the IPv4 entries that are safe to block.
-func filterThreatNets(entries []string, keep []string) (cidrs []string, skipped int) {
+// filterThreatNets keeps the entries that are safe to block, by family.
+func filterThreatNets(entries []string, keep []string) (cidrs, cidrs6 []string, skipped int) {
 	var keepNets []*net.IPNet
 	for _, k := range keep {
 		if n := parseNet(k); n != nil {
@@ -86,16 +102,25 @@ func filterThreatNets(entries []string, keep []string) (cidrs []string, skipped 
 	}
 	for _, e := range entries {
 		n := parseNet(e)
-		if n == nil || n.IP.To4() == nil {
+		if n == nil {
 			continue
 		}
-		if ones, _ := n.Mask.Size(); ones < minThreatPrefix || coversSafeIP(n, keepNets) {
+		ones, bits := n.Mask.Size()
+		least := minThreatPrefix
+		if bits == 128 {
+			least = minThreatPrefix6
+		}
+		if ones < least || coversSafeIP(n, keepNets) {
 			skipped++
 			continue
 		}
-		cidrs = append(cidrs, n.String())
+		if bits == 128 {
+			cidrs6 = append(cidrs6, n.String())
+		} else {
+			cidrs = append(cidrs, n.String())
+		}
 	}
-	return cidrs, skipped
+	return cidrs, cidrs6, skipped
 }
 
 func parseNet(s string) *net.IPNet {

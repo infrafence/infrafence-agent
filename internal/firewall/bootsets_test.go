@@ -41,8 +41,8 @@ func TestSavedSets(t *testing.T) {
 		"/etc/iptables/rules.v4": savedV4,
 		// HestiaCP's copy of the same ruleset: no duplicates.
 		"/etc/iptables.rules": savedV4,
-		// IPv6 files are not read for sets: every set the agent makes is inet.
-		"/etc/iptables/rules.v6": "-A INPUT -m set --match-set infrafence-v6 src -j DROP\n",
+		// The IPv6 sets are of family inet6, or ip6tables-restore refuses them.
+		"/etc/iptables/rules.v6": "-A INFRAFENCE -m set --match-set infrafence-allow6 src -j RETURN\n-A INFRAFENCE -m set --match-set infrafence-bans6 src -j DROP\n",
 	})
 	var got []string
 	for _, b := range savedSets() {
@@ -50,7 +50,9 @@ func TestSavedSets(t *testing.T) {
 	}
 	want := []string{
 		"create infrafence-allow hash:net family inet maxelem 131072 -exist",
+		"create infrafence-allow6 hash:net family inet6 maxelem 131072 -exist",
 		"create infrafence-bans hash:ip family inet maxelem 65536 -exist",
+		"create infrafence-bans6 hash:ip family inet6 maxelem 65536 -exist",
 		"create infrafence-egress hash:ip family inet maxelem 65536 -exist",
 		"create infrafence-geo-cn hash:net family inet maxelem 131072 -exist",
 	}

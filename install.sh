@@ -163,7 +163,7 @@ check_os() {
 detect_init() {
     if command -v systemctl &>/dev/null && systemctl --version &>/dev/null; then
         INIT_SYSTEM="systemd"
-    elif command -v initctl &>/dev/null && initctl --version 2>/dev/null | grep -q upstart; then
+    elif command -v initctl &>/dev/null && [[ "$(initctl --version 2>/dev/null)" == *upstart* ]]; then
         INIT_SYSTEM="upstart"
     elif [[ -d /etc/init.d ]]; then
         INIT_SYSTEM="sysvinit"
@@ -335,7 +335,7 @@ install_packages() {
         # apt-get update may fail on servers with broken/EOL repos — try anyway
         err_output="$(apt-get update -qq 2>&1)" || true
         if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-upgrade "$@" 2>&1; then
-            PKG_ERROR="apt-get install failed — $(echo "$err_output" | grep -E '^(E:|W:)' | head -3 | tr '\n' ' ') (if dpkg was interrupted, run 'dpkg --configure -a' yourself first)"
+            PKG_ERROR="apt-get install failed — $(echo "$err_output" | awk '/^(E:|W:)/ && n < 3 { print; n++ }' | tr '\n' ' ') (if dpkg was interrupted, run 'dpkg --configure -a' yourself first)"
             return 1
         fi
     elif command -v dnf &>/dev/null; then
@@ -599,7 +599,9 @@ maybe_install_ipset() {
         warn "Skipping ipset (--no-ipset): bans use individual iptables rules, feed/country blocking is detection-only."
         return 0
     fi
-    if ! echo "$PREFLIGHT_JSON" | grep -q '"ipset_install_safe": true'; then
+    # A string match, not "echo | grep -q": under pipefail grep -q quits at
+    # the first match and echo can then die of SIGPIPE, failing the test.
+    if [[ "$PREFLIGHT_JSON" != *'"ipset_install_safe": true'* ]]; then
         warn "Not installing ipset now (no package manager, or a package operation is running). Install it later for full blocking."
         return 0
     fi
@@ -1025,7 +1027,8 @@ check_service() {
                 success "Agent is running!"
                 report_status "service_started"
                 echo ""
-                systemctl status "${SERVICE_NAME}" --no-pager -l | head -15
+                # head may stop reading early (SIGPIPE under pipefail): only a display.
+                systemctl status "${SERVICE_NAME}" --no-pager -l | head -15 || true
             else
                 warn "Service may not have started correctly. Check logs:"
                 echo "  journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
@@ -1033,7 +1036,7 @@ check_service() {
             fi
             ;;
         upstart)
-            if initctl status "${SERVICE_NAME}" 2>/dev/null | grep -q "running"; then
+            if [[ "$(initctl status "${SERVICE_NAME}" 2>/dev/null)" == *running* ]]; then
                 success "Agent is running!"
                 report_status "service_started"
                 initctl status "${SERVICE_NAME}"
@@ -1237,8 +1240,9 @@ main() {
     local config
     config="$(prompt_config)"
     local server_url agent_name
-    server_url="$(echo "$config" | head -1)"
-    agent_name="$(echo "$config" | tail -1)"
+    # First and last line, without a pipe (pipefail and SIGPIPE).
+    server_url="${config%%$'\n'*}"
+    agent_name="${config##*$'\n'}"
 
     # Register with install token
     INSTALL_PHASE="register"

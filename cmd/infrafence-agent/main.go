@@ -360,12 +360,25 @@ func runAgent() {
 
 	// Initialize proactive country geoblocker (ipset hash:net)
 	// Panel URL is protected so geoblocking never cuts off agent ↔ panel communication.
+	// IPv4 and IPv6 networks: the IPv4 ones are blocked even when the
+	// IPv6 ones cannot be read.
 	geoBlocker := firewall.NewGeoBlocker(func(cc string) ([]string, error) {
-		return geo.ExtractCIDRs(cc)
+		v4, err := geo.ExtractCIDRs(cc)
+		if err != nil {
+			return nil, err
+		}
+		v6, err := geo.ExtractCIDRs6(cc)
+		if err != nil {
+			log.Printf("[geoblock] %s: IPv6 networks not blocked: %v", cc, err)
+		}
+		return slices.Concat(v4, v6), nil
 	}, cfg.ServerURL)
 	// Left out of every country set: the SSH sessions open now and the
 	// addresses with an SSH login in the last 30 days (sshlogins.go).
 	geoBlocker.SetExempt(func() []string { return append(sshSessionAddrs(), sshLoginExempt()...) })
+	// The same addresses are spared over IPv6 by a dashboard rule that
+	// blocks everyone (it was made thinking of IPv4).
+	firewall.SetRuleExempt(func() []string { return append(sshSessionAddrs(), sshLoginExempt()...) })
 	rebuild := func() {
 		if active := geoBlocker.ActiveCountries(); len(active) > 0 {
 			geoBlocker.Reload()
@@ -889,8 +902,9 @@ func runAgent() {
 				log.Printf("[updater] heartbeat failed: %v", err)
 				return
 			}
+			// Asked for from the dashboard: not held back by the update window.
 			if resp.LatestAgentVersion != nil && resp.AgentDownloadBaseURL != nil {
-				maybeUpdate(apiClient, *resp.LatestAgentVersion, *resp.AgentDownloadBaseURL, reportUpdateEvent)
+				maybeUpdate(apiClient, *resp.LatestAgentVersion, *resp.AgentDownloadBaseURL, true, reportUpdateEvent)
 			}
 		},
 		OnMalwareScanRequested: func(p ws.MalwareScanRequestedPayload) {
@@ -990,6 +1004,7 @@ func runAgent() {
 				FirewallMode:      fwStatus.Mode,
 				BanCapacity:       fwStatus.Capacity,
 				ActiveBans:        fwStatus.ActiveBans,
+				IPv6Enforced:      firewall.IPv6InForce(),
 				KubernetesInfo:    collectK8sInfo(k8sClient),
 				YaraInstalled: func() bool {
 					if yaraScanner != nil {
@@ -1056,7 +1071,7 @@ func runAgent() {
 
 			// Check for agent update
 			if resp.LatestAgentVersion != nil && resp.AgentDownloadBaseURL != nil {
-				go maybeUpdate(apiClient, *resp.LatestAgentVersion, *resp.AgentDownloadBaseURL, reportUpdateEvent)
+				go maybeUpdate(apiClient, *resp.LatestAgentVersion, *resp.AgentDownloadBaseURL, false, reportUpdateEvent)
 			}
 
 			// Pick up real-time push once the server reports it, without
@@ -1164,9 +1179,12 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		// Still check for agent updates so the agent can be updated while
 		// suspended (host settings aren't applied in this state, so read the
 		// customer's update choice here).
+		// The window first: a heartbeat in between must not see automatic
+		// updates on without it.
+		applyUpdateWindow(sync.Config.UpdateWindow)
 		autoUpdate.Store(autoUpdateChosen(sync.Config.MonitorConfig))
 		if sync.AgentUpdate != nil && sync.AgentUpdate.LatestVersion != "" {
-			go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, reportUpdateEvent)
+			go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, agentUpdateImmediate(sync.AgentUpdate), reportUpdateEvent)
 		}
 		return nil
 	}
@@ -1331,6 +1349,7 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 
 	// Threat intel: lists the agent downloads itself (internal/intel) plus any
 	// the dashboard sends. Re-applied only when one of its inputs changes.
+	applyUpdateWindow(sync.Config.UpdateWindow) // before applyHostSettings turns automatic updates on
 	applyHostSettings(sync.Config.MonitorConfig)
 	intelState.Lock()
 	intelState.monitorMode = sync.Config.MonitorMode
@@ -1675,7 +1694,7 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 
 	// Check for agent update from sync response
 	if sync.AgentUpdate != nil && sync.AgentUpdate.LatestVersion != "" {
-		go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, reportUpdateEvent)
+		go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, agentUpdateImmediate(sync.AgentUpdate), reportUpdateEvent)
 	}
 
 	// Panel changes the dashboard could not be told about yet.
@@ -2878,6 +2897,8 @@ func banAndReport(client *api.Client, source, ip, reason string, count int) {
 // banAndReportFor is banAndReport with the ban's own duration (http_flood's
 // escalation): the firewall ban and the reported ban end after d. With
 // d = 0 the ban lasts localBanFor here and the dashboard picks its expiry.
+// An exit many users share (Cloudflare WARP...) is banned for a short,
+// slowly growing time, reported with its expiry (sharedexit.go).
 func banAndReportFor(client *api.Client, source, ip, reason string, count int, d time.Duration) {
 	if protectionDisabled() {
 		return // switched off after a long refusal (refusal.go)
@@ -2898,6 +2919,10 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 		log.Printf("[%s] %s is a %s edge address — not banned (%s)", source, ip, cdn, reason)
 		return
 	}
+	capped, tookStep, shared := sharedExitBanFor(source, ip, reason, d, time.Now(), firewall.IsBanned)
+	if shared {
+		d = capped // reported with its expiry: the dashboard does not escalate it
+	}
 	until, expiresAt := time.Now().Add(localBanFor), (*string)(nil)
 	if d > 0 {
 		until = time.Now().Add(d)
@@ -2913,6 +2938,7 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 		}
 		return
 	}
+	tookStep()
 	log.Printf("[%s] banning %s: %s (count=%d)", source, ip, reason, count)
 	panelNoteLocalBan(ip, reason)
 	if err != nil {

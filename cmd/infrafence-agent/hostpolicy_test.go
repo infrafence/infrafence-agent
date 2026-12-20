@@ -72,7 +72,7 @@ func TestNoChoiceMeansNotifyOnly(t *testing.T) {
 			reports++
 		}
 	}
-	maybeUpdate(nil, "98.0.0", "https://example.invalid", report)
+	maybeUpdate(nil, "98.0.0", "https://example.invalid", false, report)
 	if reports != 1 {
 		t.Errorf("update_available reported %d times, want 1 (and no install)", reports)
 	}
@@ -86,8 +86,8 @@ func TestNotifyOnlyUpdateReportsOnceAndDoesNotInstall(t *testing.T) {
 			reports++
 		}
 	}
-	maybeUpdate(nil, "99.0.0", "https://example.invalid", report)
-	maybeUpdate(nil, "99.0.0", "https://example.invalid", report)
+	maybeUpdate(nil, "99.0.0", "https://example.invalid", false, report)
+	maybeUpdate(nil, "99.0.0", "https://example.invalid", false, report)
 	if reports != 1 {
 		t.Errorf("update_available reported %d times, want 1", reports)
 	}
