@@ -27,9 +27,10 @@ allow list. The agent has no notion of resellers or account owners. Restricting 
 account sees is the plugin's job. In v1 the plugins are for root/administrators only (WHM `acls=all`, the
 Plesk administrator), and must not expose any of this to resellers or customers.
 
-## Paid plans only
+## Paid plans and the free trial
 
-The plugins are included in the **Basic, Pro and AutoMode** plans (a comped plan counts as its plan). `status`
+The plugins are included in the **Basic, Pro and AutoMode** plans and in the free trial, which runs on
+AutoMode (a comped plan counts as its plan). `status`
 always answers and says whether the organization is entitled (`entitled`, `entitlement`). Every other command
 answers only an error when it is not, with no data at all, and changes nothing (an unban, allow, disallow or scan
 is refused):
@@ -64,7 +65,7 @@ only: it never changes the server's protection. Agents up to 1.0.33 don't gate: 
   everything you display.**
 - `agent_running` is `true` when the running agent answered, and `false` when it is not running (only
   `status`, `coexistence` and `sites` then still answer `ok`, the last two only when
-  [entitled](#paid-plans-only)). It is absent only from replies to arguments
+  [entitled](#paid-plans-and-the-free-trial)). It is absent only from replies to arguments
   the command refused before asking the agent (see [Errors](#errors)).
 
 Column "Always": `yes` = the key is in every reply (or every array element); `no` = only in some replies.
@@ -173,7 +174,7 @@ An organization on a plan without the plugins (Starter): `entitled` is `false` a
 | `last_sync` | string \| null | timestamp | yes | Last configuration sync from the dashboard. |
 | `connected` | boolean | | yes | `true` when the last accepted heartbeat is less than 3 minutes old. |
 | `plan` | string \| null | e.g. `starter`, `basic`, `pro`, `automode` | yes | The organization's plan, as the dashboard sent it in the last successful sync (kept across restarts and while the dashboard is unreachable; without a running agent, the saved one). `null` when it is not known or the dashboard doesn't send it. |
-| `entitled` | boolean | | yes | `true` when the plugin may show data: `entitlement` is `ok`. See [Paid plans only](#paid-plans-only). |
+| `entitled` | boolean | | yes | `true` when the plugin may show data: `entitlement` is `ok`. See [Paid plans and the free trial](#paid-plans-and-the-free-trial). |
 | `entitlement` | string | `ok`, `plan_required`, `unpaid`, `unknown` | yes | Why the plugin may or may not show data; the other commands answer the same code as their error. |
 | `automode` | object \| null | | yes | AutoMode state, read only: the object the dashboard sends, passed through unchanged. `null` when the dashboard doesn't send it (today's dashboards). |
 | `monitor_mode` | boolean \| null | | yes | `true`: detections are reported but nothing is banned. |
@@ -1309,7 +1310,7 @@ that doesn't offer them yet). An agent older than these commands answers `unknow
 ```
 <!-- /example:error_not_connected -->
 
-Not entitled to the plugins (see [Paid plans only](#paid-plans-only)): every command but `status`, with no data.
+Not entitled to the plugins (see [Paid plans and the free trial](#paid-plans-and-the-free-trial)): every command but `status`, with no data.
 The code says why: `plan_required`, `unpaid` or `unknown`.
 
 <!-- example:error_plan_required -->
