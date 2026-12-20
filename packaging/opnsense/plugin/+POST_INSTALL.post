@@ -3,3 +3,9 @@
 # then reload the filter so OPNsense declares their tables.
 /usr/local/opnsense/scripts/OPNsense/InfraFence/setup.php install
 /usr/local/sbin/configctl filter reload > /dev/null
+# An upgrade (the old package's deinstall scripts skipped the stop) runs a
+# registered, enabled agent on the new plugin.
+if [ "${PKG_UPGRADE}" = "true" ] && [ -s /usr/local/etc/infrafence/config.json ] &&
+	/usr/sbin/service infrafence enabled > /dev/null 2>&1; then
+	/usr/sbin/service infrafence restart > /dev/null 2>&1 || true
+fi
