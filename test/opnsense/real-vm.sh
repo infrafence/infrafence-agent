@@ -97,6 +97,10 @@ foreach (["/opnsense/revision", "/opnsense/OPNsense/infrafence",
 }
 // Every model save stamps its container (e.g. Firewall/Alias) with the save time.
 foreach (iterator_to_array($x->query("//@persisted_at")) as $a) { $a->ownerElement->removeAttribute("persisted_at"); }
+// The firmware's own list of installed plugins (reinstalled after a config restore).
+foreach (iterator_to_array($x->query("/opnsense/system/firmware/plugins")) as $n) {
+  $n->textContent = implode(",", array_diff(array_filter(explode(",", $n->textContent)), ["os-infrafence"]));
+}
 echo hash("sha256", $d->C14N()), "\n";
 PHP
 EOF
@@ -135,10 +139,10 @@ stage)
     (cd "$repo" && CGO_ENABLED=0 GOOS=freebsd GOARCH=$goarch go build -trimpath -ldflags "-s -w -X main.version=$v" \
       -o "$w/infrafence-agent-$v" ./cmd/infrafence-agent)
   done
-  COPYFILE_DISABLE=1 tar -C "$repo/packaging" -cf "$w/packaging.tar" opnsense
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$repo/packaging" -cf "$w/packaging.tar" opnsense
   cp "$repo/packaging/opnsense/opnsense-install.sh" "$w/"
   cp "$here/real-vm-https.py" "$w/https.py"
-  vm "rm -rf $STAGE && mkdir -p $STAGE"
+  vm "[ -f $STAGE/https.pid ] && pkill -F $STAGE/https.pid; rm -rf $STAGE && mkdir -p $STAGE"
   scp -q "${SSHOPT[@]}" "$w"/* "$T:$STAGE/"
   vmsh <<EOF | tee "$ART/stage.log"
 set -e
@@ -296,6 +300,8 @@ reboot)
   until_vm "bans restored" 300 "test \$(pfctl -t infrafence_bans -T show | wc -l) -ge $(head -1 "$ART/tables-before-reboot.txt")"
   check "rules loaded after reboot" "grep -q 'InfraFence: block' /tmp/rules.debug"
   check "Suricata running after reboot" "pgrep -q suricata"
+  # The staging HTTPS server (for upgrade) does not survive a reboot.
+  vm "[ -d $STAGE/www ] && daemon -p $STAGE/https.pid -o $STAGE/https.log /usr/local/bin/python3 $STAGE/https.py $STAGE/www $STAGE/tls.key $STAGE/ca.pem </dev/null >/dev/null 2>&1; true"
   "$0" "$T" guard || true
   ;;
 
