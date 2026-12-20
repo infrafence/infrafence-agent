@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
@@ -135,15 +136,16 @@ func versionFileStamp(path string) string {
 
 // readVersionFile: the first line of a small regular file (not a link).
 func readVersionFile(path string) string {
-	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() {
-		return ""
-	}
-	f, err := os.Open(path)
+	// No link followed, and a FIFO put there never blocks the open: the
+	// type is checked on what was opened.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
 	b, _ := io.ReadAll(io.LimitReader(f, 64))
 	line, _, _ := strings.Cut(string(b), "\n")
 	return strings.TrimSpace(line)

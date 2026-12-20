@@ -176,8 +176,16 @@ func daMyCnfSafe(path string) bool {
 	}
 	// No one else can rename a directory above it either: owned by root
 	// or DirectAdmin and not writable by others (a group-writable one,
-	// such as Debian's /usr/local, root:staff 2775, is accepted).
-	for d := filepath.Dir(dir); ; d = filepath.Dir(d) {
+	// such as Debian's /usr/local, root:staff 2775, is accepted: its group
+	// can already put programs in root's PATH). Checked along the real
+	// path, so a linked directory's own parents count. The file's content
+	// (and any !include in it) is DirectAdmin's: whoever can change it
+	// already controls DirectAdmin.
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	for d := filepath.Dir(real); ; d = filepath.Dir(d) {
 		fi, err := os.Stat(d)
 		if err != nil || !fi.IsDir() {
 			return false
