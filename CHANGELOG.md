@@ -3,6 +3,7 @@
 All notable changes to the InfraFence Agent.
 
 ## v1.0.51 (unreleased)
+- **fix: threat feeds are blocked on OPNsense.** The dashboard no longer sends the public threat feeds (servers download them themselves since an earlier release), so on OPNsense the threat table stayed empty with "Block threat feeds" on. The OPNsense agent now downloads the same feeds once a day, as servers do, keeps them in `/var/db/infrafence/intel` across restarts, and fills `infrafence_threat` with them; private, reserved and protected addresses and over-broad networks are still left out.
 - **build: OPNsense and the routers are published separately.** The release workflow's single `EDGE_PUBLISH` switch is replaced by two repository variables: `PUBLISH_OPNSENSE` publishes the OPNsense repository on `pkg.infrafence.com`, `PUBLISH_ROUTERS` the OpenWrt / GL.iNet feed. The index page, keys and installers on `pkg.infrafence.com` and the installers attached to the GitHub release follow them: with OPNsense alone there is no router feed, key, installer or section, and no router secret or file is needed, so none can make the release fail. They are published only after the product jobs succeeded, and the site refuses an installer whose key pin is missing or is not the key's. `EDGE_PUBLISH` is no longer read. `deploy/pkg-keygen.sh` can make the OPNsense key alone (`PRODUCTS=opnsense`), and the publisher no longer links an installer the site does not have. Nothing changes for a release while neither variable is set.
 
 ## v1.0.50 (unreleased)
