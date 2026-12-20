@@ -226,6 +226,26 @@ echo '#!/bin/sh' >"$work/s4/site/opnsense-install.sh"
 pack "$work/s4" site "$work/fx/site-extra.tgz"
 expect_reject "site with an unpinned installer" site 1.0.4 "$work/fx/site-extra.tgz" "is not pinned"
 
+# OPNsense only (PUBLISH_ROUTERS off), on a fresh server: the site has no
+# router key or installer, and no router-install.sh link is made.
+saved_www=$PKG_WWW saved_rel=$PKG_RELEASES saved_keys=$PKG_KEYS_DIR
+export PKG_WWW="$work/web-opn" PKG_KEYS_DIR="$work/pinned-opn"
+case $LAYOUT in outside) export PKG_RELEASES="$work/releases-opn" ;; inside) export PKG_RELEASES="$PKG_WWW/.releases" ;; esac
+mkdir -p "$PKG_WWW" "$PKG_RELEASES" "$PKG_KEYS_DIR" "$work/so/site/keys"
+cp "$saved_keys/infrafence-repo.pub" "$PKG_KEYS_DIR/"
+echo '<!doctype html><title>opnsense</title>' >"$work/so/site/index.html"
+echo '#!/bin/sh' >"$work/so/site/opnsense-install.sh"
+cp "$PKG_KEYS_DIR/infrafence-repo.pub" "$work/so/site/keys/"
+(cd "$work/so/site" && sha256sum index.html opnsense-install.sh) >"$PKG_KEYS_DIR/site.sha256"
+pack "$work/so" site "$work/fx/site-opn.tgz"
+expect_ok "OPNsense-only site published (no router key pinned on the server)" site 1.0.3 "$work/fx/site-opn.tgz"
+expect_ok "OPNsense-only repository published" opnsense 1.0.3 "$work/fx/opn.tgz"
+[ -f "$PKG_WWW/opnsense-install.sh" ] && [ -f "$PKG_WWW/keys/infrafence-repo.pub" ] &&
+  [ -f "$PKG_WWW/opnsense/FreeBSD:14:amd64/latest/meta.conf" ] && ok "OPNsense installer, key and repository served" || ko "OPNsense-only site"
+[ ! -e "$PKG_WWW/router-install.sh" ] && [ ! -L "$PKG_WWW/router-install.sh" ] && [ ! -e "$PKG_WWW/openwrt" ] &&
+  [ ! -e "$PKG_WWW/keys/usign.pub" ] && ok "no router installer, key or feed when routers are off" || ko "router files on an OPNsense-only site"
+export PKG_WWW=$saved_www PKG_RELEASES=$saved_rel PKG_KEYS_DIR=$saved_keys
+
 mv "$PKG_KEYS_DIR/apk.pem" "$work/apk.pem.away"
 expect_reject "no pinned key on the server" openwrt 1.0.5 "$work/fx/p1.0.5.tgz" "no pinned key"
 mv "$work/apk.pem.away" "$PKG_KEYS_DIR/apk.pem"
