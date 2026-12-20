@@ -3,6 +3,7 @@ package preflight
 import (
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -58,6 +59,7 @@ var coexistActions = map[string]string{
 		"and also drops its bans in the raw table, before Imunify360's chains, so they hold meanwhile.",
 	"imunifyav":      "Both scan files. InfraFence never deletes or moves a file on its own: quarantine only on request.",
 	"cphulk":         "cPHulk blocks panel and service logins; InfraFence reads the same logs and bans at the firewall. cPHulk is not changed.",
+	"bfm":            "DirectAdmin's Brute Force Monitor blocks addresses that fail to log in to DirectAdmin and its services; InfraFence reads the same logs and bans at the firewall in its own chain. BFM's block list and settings are not changed.",
 	"fail2ban":       "Compatible: both only drop traffic. InfraFence does not touch fail2ban's chains.",
 	"crowdsec":       "Compatible: both only drop traffic. InfraFence does not touch CrowdSec's rules.",
 	"plesk_firewall": "Plesk Firewall rewrites the rules when you apply changes; InfraFence never edits them and restores only its own chain within a minute.",
@@ -121,6 +123,9 @@ func DetectCoexistenceEnv(env Env) Coexistence {
 	}
 	if env.Exists("/usr/local/cpanel") && anyExists("/var/cpanel/hulkd", "/usr/local/cpanel/bin/hulkdsetup") {
 		add(Tool{ID: "cphulk", Name: "cPHulk", Kind: "brute_force", Active: env.Exists("/var/cpanel/hulkd/enabled") || active("cphulkd")})
+	}
+	if env.Exists(directAdminConf) {
+		add(Tool{ID: "bfm", Name: "DirectAdmin Brute Force Monitor", Kind: "brute_force", Active: bfmActive(env)})
 	}
 	if active("fail2ban") || env.Exists("/etc/fail2ban/jail.conf") {
 		add(Tool{ID: "fail2ban", Name: "fail2ban", Kind: "brute_force", Firewall: true, Active: active("fail2ban")})
@@ -238,6 +243,52 @@ func vendorName(id string) string {
 		id = id[:64]
 	}
 	return id
+}
+
+// directAdminConf is DirectAdmin's main configuration (key=value lines).
+const directAdminConf = "/usr/local/directadmin/conf/directadmin.conf"
+
+// bfmActive: DirectAdmin's Brute Force Monitor is on when directadmin.conf
+// says bruteforce=1. DirectAdmin's documentation gives no default for an
+// absent key; installs since DirectAdmin 1.61 turn BFM on, so an absent key
+// counts as on unless DirectAdmin says it is older than 1.61. Read only:
+// BFM's files and csf.deny are never touched.
+func bfmActive(env Env) bool {
+	conf, err := env.ReadFile(directAdminConf)
+	if err != nil {
+		return false
+	}
+	if v, ok := directAdminValue(conf, "bruteforce"); ok {
+		return v == "1"
+	}
+	return !directAdminOlderThan(directAdminVersion(env), 1, 61)
+}
+
+// directAdminValue reads key=value from directadmin.conf; the last line
+// with the key wins.
+func directAdminValue(conf, key string) (v string, found bool) {
+	for _, l := range strings.Split(conf, "\n") {
+		k, val, ok := strings.Cut(l, "=")
+		if ok && strings.TrimSpace(k) == key {
+			v, found = strings.TrimSpace(val), true
+		}
+	}
+	return v, found
+}
+
+// directAdminOlderThan: version ("1.662", "1.61.0") is known and before
+// major.minor. An unknown version is not older.
+func directAdminOlderThan(version string, major, minor int) bool {
+	parts := strings.Split(version, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	ma, err1 := strconv.Atoi(parts[0])
+	mi, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return ma < major || (ma == major && mi < minor)
 }
 
 // csfValue reads KEY = "value" from csf.conf.

@@ -17,15 +17,19 @@ import (
 // (heartbeat "panel_plugin") and "panel status" ("plugin_installed"): the
 // plugin is updated from the dashboard, not with the agent, so both show
 // its own version. Read only: the VERSION file the plugin installs, else
-// one query of the package database. Detected at most once per
+// one query of the package database (a plugin that has a package).
+// Detected at most once per
 // panelPluginEvery, and again as soon as the VERSION file changes (an
 // update from WHM or the dashboard), never by running the panel.
 
-// panelPluginByPanel: where each panel's plugin says its version.
+// panelPluginByPanel: where each panel's plugin says its version. The
+// DirectAdmin plugin is installed by DirectAdmin's plugin manager, not as
+// a package: only its VERSION file.
 var panelPluginByPanel = map[string]struct {
 	name, versionFile, pkg string
 }{
-	"cpanel": {"whm", "/usr/local/share/infrafence-whm/VERSION", "infrafence-whm"},
+	"cpanel":      {"whm", "/usr/local/share/infrafence-whm/VERSION", "infrafence-whm"},
+	"directadmin": {"directadmin", "/usr/local/directadmin/plugins/infrafence/VERSION", ""},
 }
 
 const panelPluginEvery = time.Hour
@@ -103,14 +107,14 @@ func pluginVersionOf(p *api.PanelPlugin) any {
 }
 
 // detectPanelPlugin reads the plugin's VERSION file, or asks the package
-// database when there is none.
+// database when there is none (and the plugin has a package).
 func detectPanelPlugin(panelID string) *api.PanelPlugin {
 	p, ok := panelPluginByPanel[panelID]
 	if !ok {
 		return nil
 	}
 	v := readVersionFile(p.versionFile)
-	if v == "" {
+	if v == "" && p.pkg != "" {
 		v = panelPluginQuery(p.pkg)
 	}
 	if !api.ValidPluginVersion(v) {

@@ -1110,3 +1110,36 @@ func TestPanelAllowLoopbackAndOwnAddress(t *testing.T) {
 		t.Errorf("other address: %v", r)
 	}
 }
+
+// DirectAdmin: status names the panel, sites lists each domain's
+// /home/<user>/domains/<domain>/public_html (kind "site"), and that
+// document root can be scanned.
+func TestPanelDirectAdmin(t *testing.T) {
+	f := withFakePanel(t)
+	panelInfo.panelID = "directadmin"
+	panelDetectPanelID = func() string { return "directadmin" }
+	base := t.TempDir()
+	home := filepath.Join(base, "home/carol")
+	docroot := filepath.Join(home, "domains/carol.io/public_html")
+	if err := os.MkdirAll(docroot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.homes["carol"] = home
+	f.sites = []preflight.Site{{Account: "carol", Domain: "carol.io", Kind: "site", DocumentRoot: docroot}}
+	f.roots = []malware.WebRoot{{Path: home}}
+	on := true
+	panelState.view.malwareScan = &on
+
+	if r := handlePanel(panel.Request{Command: "status"}); r["control_panel"] != "directadmin" {
+		t.Errorf("status: %v", r["control_panel"])
+	}
+	r := handlePanel(panel.Request{Command: "sites"})
+	sites := r["sites"].([]panelSite)
+	if r["control_panel"] != "directadmin" || len(sites) != 1 || sites[0].Domain != "carol.io" || sites[0].Kind != "site" ||
+		sites[0].DocumentRoot != docroot || !sites[0].Covered || !sites[0].Scannable {
+		t.Errorf("sites: %v %+v", r["control_panel"], sites)
+	}
+	if r := handlePanel(panel.Request{Command: "scan", Path: docroot, Actor: "admin"}); !r.Succeeded() {
+		t.Errorf("scan: %v", r)
+	}
+}

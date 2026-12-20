@@ -182,8 +182,8 @@ An organization on a plan without the plugins (Starter): `entitled` is `false` a
 | `refused_since` | string \| null | timestamp | yes | When the dashboard started refusing the agent (no accepted request since); `null` when it is not refusing. |
 | `disabled_at` | string \| null | timestamp | yes | When protection was switched off; `null` while it is on. |
 | `control_panel` | string \| null | `cpanel`, `plesk`, `directadmin`, `cyberpanel`, `hestiacp`, `vestacp`, `ispconfig`, `cloudpanel`, `cwp`, `aapanel`, `keyhelp`, `froxlor`, `enhance`, `virtualmin`, `webmin`, `coolify`, `dokploy`, `easypanel`, `caprover`, `runcloud`, `gridpane`, `forge`, `ploi`, `bitnami` | yes | Hosting panel detected on the server. |
-| `plugin_installed` | string \| null | e.g. `1.0.2` | yes | Version of the InfraFence plugin installed in the panel, read by the agent (WHM: `/usr/local/share/infrafence-whm/VERSION`, else the `infrafence-whm` rpm or deb package). Agent 1.0.35+. `null` when no plugin is found, and on Plesk for now. The plugin is updated from the dashboard (Panel plugins), not with the agent: `version` is the agent's, this is the plugin's. |
-| `plugin_latest` | string \| null | e.g. `1.0.3` | yes | Latest release of this panel's plugin, as the dashboard sent it in the last sync (`panel_plugin_latest`). Agent 1.0.35+. `null` when the dashboard doesn't send it, on Plesk for now, and without a running agent. When it is newer than the plugin's own version (compare as versions, not as text), the plugin can say that an update is available from Dashboard › Panel plugins. Older agents leave both fields out: show nothing. |
+| `plugin_installed` | string \| null | e.g. `1.0.2` | yes | Version of the InfraFence plugin installed in the panel, read by the agent (WHM: `/usr/local/share/infrafence-whm/VERSION`, else the `infrafence-whm` rpm or deb package; DirectAdmin, agent 1.0.50+: `/usr/local/directadmin/plugins/infrafence/VERSION`, there is no package). Agent 1.0.35+. `null` when no plugin is found, and on Plesk for now. The plugin is updated from the dashboard (Panel plugins), not with the agent: `version` is the agent's, this is the plugin's. |
+| `plugin_latest` | string \| null | e.g. `1.0.3` | yes | Latest release of this panel's plugin, as the dashboard sent it in the last sync (`panel_plugin_latest`). Agent 1.0.35+. `null` when the dashboard doesn't send it, on Plesk for now, and without a running agent. DirectAdmin from agent 1.0.50 (the dashboard's `{"directadmin": ...}`; older agents ignore it). When it is newer than the plugin's own version (compare as versions, not as text), the plugin can say that an update is available from Dashboard › Panel plugins. Older agents leave both fields out: show nothing. |
 
 ### `bans`
 
@@ -747,10 +747,10 @@ the dashboard's event) or the firewall no longer closes it.
 | `agent_running` | boolean | | yes | |
 | `mode` | string | `coexist`, `primary` | yes | `coexist`: another active tool writes firewall rules; InfraFence keeps to its own chains and never edits theirs. `primary`: InfraFence is the only one. |
 | `tools` | array | | yes | Empty array when no other tool is found. |
-| `tools[].id` | string | `csf`, `lfd`, `imunify`, `imunifyav`, `cphulk`, `fail2ban`, `crowdsec`, `plesk_firewall`, `bitninja`, `monarx`, `firewalld`, `ufw`, `modsecurity` | yes | |
+| `tools[].id` | string | `csf`, `lfd`, `imunify`, `imunifyav`, `cphulk`, `bfm` (DirectAdmin's Brute Force Monitor, agent 1.0.50+), `fail2ban`, `crowdsec`, `plesk_firewall`, `bitninja`, `monarx`, `firewalld`, `ufw`, `modsecurity` | yes | |
 | `tools[].name` | string | | yes | Display name (product names, not translated). |
 | `tools[].kind` | string | `firewall`, `brute_force`, `waf`, `malware` | yes | |
-| `tools[].active` | boolean | | yes | Running (or, for CSF, not in testing mode). |
+| `tools[].active` | boolean | | yes | Running (or, for CSF, not in testing mode; for `bfm`, `bruteforce=1` in DirectAdmin's `directadmin.conf`, or the key absent on DirectAdmin 1.61 and later). |
 | `tools[].manages_firewall` | boolean | | yes | The tool writes its own iptables/nftables rules. |
 | `tools[].version` | string \| null | | yes | Known for CSF only. |
 | `tools[].rulesets` | array of string | `OWASP CRS`, `Comodo WAF`, `Imunify360 WAF`, `Atomicorp`, or the vendor's own id | yes | ModSecurity vendors and rule sets in use; empty array for other tools. |
@@ -1253,7 +1253,7 @@ dashboard.
 | `clients` | array | | yes | Empty array when there are none. |
 | `clients[].port` | integer | e.g. `3306`, `5432`, `6379` | yes | |
 | `clients[].ip` | string | address, or CIDR range for a declared client | yes | |
-| `clients[].source` | string | `observed`, `cpanel_access_hosts`, `mysql_grants`, `pg_hba` | yes | `observed`: a regular client; otherwise where it is declared: the WHM access hosts, the hosts of MySQL's accounts or `pg_hba.conf` (the last two from agent 1.0.43). Show an unknown value as it is. |
+| `clients[].source` | string | `observed`, `cpanel_access_hosts`, `mysql_grants`, `pg_hba` | yes | `observed`: a regular client; otherwise where it is declared: the WHM access hosts, the hosts of MySQL's accounts or `pg_hba.conf` (the last two from agent 1.0.43). On DirectAdmin the hosts of MySQL's accounts are its access hosts, `mysql_grants` too (agent 1.0.50+, read with DirectAdmin's own `da_admin` option file when `/root/.my.cnf` is missing). Show an unknown value as it is. |
 | `clients[].host` | string \| null | e.g. `198.51.100.%`, a host name | yes | The entry as written where it is declared (WHM, the MySQL account's host, the `pg_hba.conf` address); `null` for an observed one. |
 | `clients[].days` | integer \| null | 3–7 | yes | Days seen in the last 7; `null` for a declared client. |
 | `clients[].first_seen` | string \| null | timestamp | yes | First seen in the last 7 days; `null` for a declared client. |

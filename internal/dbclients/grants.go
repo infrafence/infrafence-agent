@@ -8,10 +8,12 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -22,7 +24,8 @@ import (
 // and the host lines of PostgreSQL's pg_hba.conf. Only what an
 // administrator wrote counts, so a client cannot add itself. Read only: one
 // SELECT through the local socket as root with root's own option file
-// (/root/.my.cnf, as cPanel and Debian keep it) or the socket's own
+// (/root/.my.cnf, as cPanel and Debian keep it; without it, on DirectAdmin,
+// DirectAdmin's own da_admin option file) or the socket's own
 // authentication, never a prompt; for PostgreSQL the file pg_hba.conf.
 // Kept: addresses, CIDR ranges, address/netmask and a.b.c.% patterns of
 // public networks (hostEntry), never "%", local addresses or host names
@@ -57,6 +60,12 @@ var (
 	// binDirs: where the database clients are looked for, never $PATH.
 	binDirs   = []string{"/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/mysql/bin"}
 	rootMyCnf = "/root/.my.cnf"
+	// daMyCnf: DirectAdmin's da_admin credentials, used only without
+	// rootMyCnf and only when DirectAdmin alone can change it (daMyCnfSafe).
+	daMyCnf = "/usr/local/directadmin/conf/my.cnf"
+	// daAccount is DirectAdmin's own account: its uid and gid, ok false
+	// when there is none.
+	daAccount = lookupDiradmin
 )
 
 // clientEnv is the whole environment of the database clients: nothing of
@@ -113,11 +122,88 @@ func runMySQLQuery() ([]byte, error) {
 		return nil, errors.New("no mysql or mariadb client")
 	}
 	var args []string
-	if _, err := os.Stat(rootMyCnf); err == nil {
-		args = append(args, "--defaults-file="+rootMyCnf)
+	if f := mysqlOptionFile(); f != "" {
+		args = append(args, "--defaults-file="+f)
 	}
 	args = append(args, "--protocol=socket", "--connect-timeout=5", "-N", "-B", "-e", grantHostsQuery)
 	return runClient(maxAccessFile, bin, args...)
+}
+
+// mysqlOptionFile is the option file the grants query runs with: root's,
+// else DirectAdmin's when it is safe to use, else none (the socket's own
+// authentication). Only its path is passed to the client: the credentials
+// are never read, logged or printed by the agent.
+func mysqlOptionFile() string {
+	if _, err := os.Stat(rootMyCnf); err == nil {
+		return rootMyCnf
+	}
+	if daMyCnfSafe(daMyCnf) {
+		return daMyCnf
+	}
+	return ""
+}
+
+// daMyCnfSafe: path is a regular file (not a link) in a real directory,
+// both owned by root or DirectAdmin's account and writable by no one
+// else, as is every directory above, so a local account cannot put its
+// own options there (the client runs as root; an option file can load
+// client plugins). DirectAdmin's account is trusted like root: it owns the
+// file by design.
+func daMyCnfSafe(path string) bool {
+	uid, gid, ok := daAccount()
+	trusted := func(fi os.FileInfo) bool {
+		st, isUnix := fi.Sys().(*syscall.Stat_t)
+		if !isUnix {
+			return false
+		}
+		if st.Uid != 0 && (!ok || st.Uid != uid) {
+			return false
+		}
+		perm := fi.Mode().Perm()
+		if perm&0o002 != 0 {
+			return false
+		}
+		return perm&0o020 == 0 || st.Gid == 0 || (ok && st.Gid == gid)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || !trusted(fi) {
+		return false
+	}
+	dir := filepath.Dir(path)
+	di, err := os.Lstat(dir)
+	if err != nil || !di.IsDir() || !trusted(di) {
+		return false
+	}
+	// No one else can rename a directory above it either: owned by root
+	// or DirectAdmin and not writable by others (a group-writable one,
+	// such as Debian's /usr/local, root:staff 2775, is accepted).
+	for d := filepath.Dir(dir); ; d = filepath.Dir(d) {
+		fi, err := os.Stat(d)
+		if err != nil || !fi.IsDir() {
+			return false
+		}
+		st, isUnix := fi.Sys().(*syscall.Stat_t)
+		if !isUnix || (st.Uid != 0 && (!ok || st.Uid != uid)) || (fi.Mode().Perm()&0o002 != 0 && fi.Mode()&os.ModeSticky == 0) {
+			return false
+		}
+		if d == filepath.Dir(d) {
+			return true
+		}
+	}
+}
+
+// lookupDiradmin: DirectAdmin's account from the system's account files.
+func lookupDiradmin() (uid, gid uint32, ok bool) {
+	u, err := user.Lookup("diradmin")
+	if err != nil {
+		return 0, 0, false
+	}
+	ui, err1 := strconv.ParseUint(u.Uid, 10, 32)
+	gi, err2 := strconv.ParseUint(u.Gid, 10, 32)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return uint32(ui), uint32(gi), true
 }
 
 func askHBAFile() (string, int) {

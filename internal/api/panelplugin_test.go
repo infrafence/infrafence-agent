@@ -14,6 +14,9 @@ func TestSyncPluginLatest(t *testing.T) {
 	}{
 		{`{"panel_plugin_latest":{"whm":"1.0.3"}}`, map[string]string{"whm": "1.0.3"}},
 		{`{"panel_plugin_latest":{"whm":"1.0.3","plesk":"2.0.0"}}`, map[string]string{"whm": "1.0.3"}}, // not a reported plugin yet
+		{`{"panel_plugin_latest":{"directadmin":"1.0.0"}}`, map[string]string{"directadmin": "1.0.0"}},
+		{`{"panel_plugin_latest":{"whm":"1.0.3","directadmin":"1.0.0"}}`, map[string]string{"whm": "1.0.3", "directadmin": "1.0.0"}},
+		{`{"panel_plugin_latest":{"directadmin":"1.0.0;id"}}`, nil},
 		{`{}`, nil}, // older dashboards
 		{`{"panel_plugin_latest":null}`, nil},
 		{`{"panel_plugin_latest":{"whm":null}}`, nil},
@@ -51,6 +54,10 @@ func TestHeartbeatPanelPlugin(t *testing.T) {
 	b, _ := json.Marshal(HeartbeatRequest{PanelPlugin: &PanelPlugin{Panel: "whm", Version: "1.0.2"}})
 	if !strings.Contains(string(b), `"panel_plugin":{"panel":"whm","version":"1.0.2"}`) {
 		t.Errorf("with a plugin: %s", b)
+	}
+	b, _ = json.Marshal(HeartbeatRequest{PanelPlugin: &PanelPlugin{Panel: "directadmin", Version: "1.0.0"}})
+	if !strings.Contains(string(b), `"panel_plugin":{"panel":"directadmin","version":"1.0.0"}`) {
+		t.Errorf("directadmin: %s", b)
 	}
 	b, _ = json.Marshal(HeartbeatRequest{})
 	if !strings.Contains(string(b), `"panel_plugin":null`) {
