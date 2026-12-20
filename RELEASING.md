@@ -30,3 +30,24 @@ One release a month, plus security fixes as soon as they are ready. Every change
 ## Security fixes
 
 Dependabot alerts and security updates are on for this repository: a vulnerable dependency gets its own pull request as soon as an advisory is published, outside the monthly schedule. Same steps, without waiting for the end of the month: a pull request with the fix and its test, the matrix on all distributions, a patch release.
+
+## OPNsense launch
+
+Once, for the first release that publishes the OPNsense agent and plugin to `https://pkg.infrafence.com`. The OpenWrt / GL.iNet router packages are not part of it: `PUBLISH_ROUTERS` stays unset, and nothing of theirs is published, listed or needed. Step-by-step server and GitHub setup: `deploy/README.md` (OPNsense launch); the packages: `packaging/opnsense/README.md`.
+
+1. **Dashboard first.** The dashboard handles OPNsense agents (enrolment, sync, events, the appliance checks) with the "Add server → OPNsense" tab still hidden; the site's OPNsense docs page is ready to go public.
+2. **Keys.** On a trusted machine, from an up-to-date checkout of `main`: `PRODUCTS=opnsense deploy/pkg-keygen.sh OUTDIR` (OUTDIR new, outside the repository). It writes the private key to OUTDIR only, copies the public key to `packaging/opnsense/infrafence-repo.pub` and sets `KEY_SHA256` in `opnsense-install.sh`. Commit both in the launch pull request, with this `CHANGELOG.md` entry and the READMEs.
+3. **GitHub.** The `release` environment (required reviewers, `v*` tags only) with the secrets `OPNSENSE_REPO_KEY` (the `gh secret set` line `pkg-keygen.sh` prints) and `PKG_DEPLOY_SSH_KEY`; repository variables `PKG_DEPLOY_HOST`, `PKG_DEPLOY_USER` (`pkgpub`), `PKG_DEPLOY_KNOWN_HOSTS`. Leave `PUBLISH_OPNSENSE` unset for now.
+4. **Server.** User `pkgpub` with the forced command, `pkg-publish.sh`, `/etc/infrafence/pkg-keys/infrafence-repo.pub` and `site.sha256` (from `PKG_PRODUCTS=opnsense deploy/pkg-site.sh OUTDIR X.Y.Z` on the merged launch commit, after reviewing `opnsense-install.sh`), the nginx rules. Then delete the keygen OUTDIR. Check the forced command as `deploy/README.md` says.
+5. **Turn it on.** Set the repository variable `PUBLISH_OPNSENSE` to `true`.
+6. **First tag.** Release as in the monthly release (steps 4 and 5): the plain `vX.Y.Z` tag runs `edge-opnsense`, then `edge-site` and `edge-assets`, next to the usual jobs (pre-release tags never publish). Approve the `release` environment when asked.
+7. **Verify.**
+   - The usual checks of the GitHub release, plus `opnsense-install.sh` against its `.sha256` and cosign `.sig`; no `router-install.sh` on the release.
+   - `https://pkg.infrafence.com/` shows only the OPNsense section and key, with the same SHA-256 as the committed `infrafence-repo.pub`; `/router-install.sh` and `/openwrt/` answer 404; `pkg-publish.sh status` lists `opnsense` and `site` at the new version.
+   - A real install on an OPNsense 26.1 and a 26.7 firewall (the plugin then shows in *System → Firmware → Plugins*): each one enrols, appears in the dashboard within a minute, and reports a test event (the test plan of the launch).
+   - Then publish the dashboard tab and the site page.
+8. **Rollback.**
+   - A bad release: on the server, as `pkgpub`, `/usr/local/lib/infrafence/pkg-publish.sh rollback opnsense` (or `site`) serves the previous release on the next request (the last 3 are kept). The fix is a new, higher version: the server refuses to publish an older one.
+   - Stop publishing: unset `PUBLISH_OPNSENSE`; Linux releases go on unchanged. Firewalls already installed keep the packages they have.
+   - A leaked signing key: rotate as in `deploy/README.md` (new public key next to the old one first, on the server and in the installer's pin, then switch the secret).
+9. **After launch.** Raise the plugin version (`build-pkgs.sh -p`) whenever the plugin changes, or firewalls will not upgrade it. Watch the OPNsense roadmap for FreeBSD 16. Consider submitting `os-infrafence` to the official OPNsense plugins once it has been stable for a while.

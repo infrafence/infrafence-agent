@@ -22,7 +22,7 @@
   <a href="https://github.com/infrafence/infrafence-agent/releases"><img src="https://img.shields.io/github/v/release/infrafence/infrafence-agent?label=version&color=brightgreen" alt="Version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSL%201.1-blue.svg" alt="License: BSL 1.1"></a>
   <a href="https://go.dev"><img src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white" alt="Go"></a>
-  <a href="https://github.com/infrafence/infrafence-agent"><img src="https://img.shields.io/badge/Platform-Linux-orange?logo=linux&logoColor=white" alt="Platform"></a>
+  <a href="https://github.com/infrafence/infrafence-agent"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20OPNsense-orange?logo=linux&logoColor=white" alt="Platform"></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/infrafence/infrafence-agent"><img src="https://api.securityscorecards.dev/projects/github.com/infrafence/infrafence-agent/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
@@ -54,6 +54,8 @@ curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/downlo
 ```
 
 Vous voulez d'abord voir ce qu'il ferait ? Ajoutez `--dry-run` (sans token) : il télécharge l'agent, vérifie le serveur en lecture seule, affiche le plan et ne modifie rien.
+
+Un pare-feu OPNsense ? Voir [Pare-feu OPNsense](#pare-feu-opnsense).
 
 > **[Obtenez votre jeton sur infrafence.com](https://infrafence.com/add-server)** — l'offre Starter est gratuite et inclut 1 serveur avec protection complète.
 
@@ -274,6 +276,24 @@ Chaque nœud s'enregistre comme un serveur. Toutes les valeurs, les mises à jou
 ```bash
 curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/download/install.sh | sudo bash -s -- --uninstall
 ```
+
+---
+
+## Pare-feu OPNsense
+
+Le même tableau de bord protège aussi un réseau depuis le pare-feu OPNsense placé devant lui. Le pare-feu se connecte comme un serveur, avec son propre jeton d'installation.
+
+Le plugin `os-infrafence` installe l'agent sur le pare-feu. Il ne remplit que ses propres tables pf (bannissements, flux de menaces, pays bloqués), derrière des règles qui ne font que bloquer, sur les interfaces de votre choix ; il n'ajoute jamais de règle pass et ne modifie jamais vos règles ni `config.xml`. Il lit le journal du pare-feu, Suricata, les connexions SSH, à la GUI et VPN, et vérifie la configuration du pare-feu en lecture seule. En Apprentissage il signale et ne bloque rien ; il ne bloque jamais les adresses privées, les adresses et réseaux du pare-feu lui-même, les passerelles, les serveurs DNS, les pairs VPN, le tableau de bord, les adresses depuis lesquelles les administrateurs se sont connectés ni la liste autorisée.
+
+**Pris en charge :** OPNsense 26.1 et 26.7, amd64 et aarch64.
+
+Dans le tableau de bord, ouvrez **Serveurs → Ajouter un serveur → OPNsense** pour obtenir un jeton, puis sur le pare-feu, en root (via SSH ou depuis *Diagnostics → Command Prompt*) :
+
+```sh
+fetch -o - https://pkg.infrafence.com/opnsense-install.sh | sh
+```
+
+Il vérifie la clé du dépôt avec l'empreinte intégrée au script, ajoute le dépôt signé d'InfraFence et installe le plugin ; les mises à jour arrivent ensuite par *System → Firmware*, comme pour tout plugin. Ouvrez *Services → InfraFence*, choisissez les interfaces, collez le jeton et connectez. La désinstallation du plugin vide ses tables et supprime ses alias. Détails : [OPNsense](https://infrafence.com/fr/documentation/opnsense).
 
 ---
 

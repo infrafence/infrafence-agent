@@ -22,7 +22,7 @@
   <a href="https://github.com/infrafence/infrafence-agent/releases"><img src="https://img.shields.io/github/v/release/infrafence/infrafence-agent?label=version&color=brightgreen" alt="Version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSL%201.1-blue.svg" alt="License: BSL 1.1"></a>
   <a href="https://go.dev"><img src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white" alt="Go"></a>
-  <a href="https://github.com/infrafence/infrafence-agent"><img src="https://img.shields.io/badge/Platform-Linux-orange?logo=linux&logoColor=white" alt="Platform"></a>
+  <a href="https://github.com/infrafence/infrafence-agent"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20OPNsense-orange?logo=linux&logoColor=white" alt="Platform"></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/infrafence/infrafence-agent"><img src="https://api.securityscorecards.dev/projects/github.com/infrafence/infrafence-agent/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
@@ -54,6 +54,8 @@ curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/downlo
 ```
 
 ¿Quieres ver antes lo que haría? Añade `--dry-run` (no hace falta token): descarga el agente, revisa el servidor en solo lectura, muestra el plan y no cambia nada.
+
+¿Un firewall OPNsense? Consulta [Firewalls OPNsense](#firewalls-opnsense).
 
 > **[Consigue tu token en infrafence.com](https://infrafence.com/add-server)** — el plan Starter es gratuito e incluye 1 servidor con protección completa.
 
@@ -274,6 +276,24 @@ Cada nodo se registra como un servidor. Todos los valores, las actualizaciones y
 ```bash
 curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/download/install.sh | sudo bash -s -- --uninstall
 ```
+
+---
+
+## Firewalls OPNsense
+
+El mismo panel protege también una red desde el firewall OPNsense que está delante. El firewall se conecta como un servidor, con su propio token de instalación.
+
+El plugin `os-infrafence` instala el agente en el firewall. Solo llena sus propias tablas pf (bans, feed de amenazas, países bloqueados) detrás de reglas que solo bloquean, en las interfaces que elijas; nunca añade una regla pass ni cambia tus reglas o `config.xml`. Lee el log del firewall, Suricata, los accesos por SSH, a la GUI y por VPN, y revisa la configuración del firewall en solo lectura. En Aprendizaje informa y no bloquea nada; nunca bloquea direcciones privadas, las direcciones y redes del propio firewall, gateways, servidores DNS, peers de VPN, el panel, las direcciones desde las que entraron los administradores ni la lista de permitidos.
+
+**Compatibles:** OPNsense 26.1 y 26.7, amd64 y aarch64.
+
+En el panel abre **Servidores → Añadir servidor → OPNsense** para obtener el token y después, en el firewall, como root (por SSH o desde *Diagnostics → Command Prompt*):
+
+```sh
+fetch -o - https://pkg.infrafence.com/opnsense-install.sh | sh
+```
+
+Comprueba la clave del repositorio con la huella incluida en el script, añade el repositorio firmado de InfraFence e instala el plugin; las actualizaciones llegan después desde *System → Firmware*, como las de cualquier plugin. Abre *Services → InfraFence*, elige las interfaces, pega el token y conecta. Al desinstalar el plugin se vacían sus tablas y se eliminan sus alias. Detalles: [OPNsense](https://infrafence.com/es/documentacion/opnsense).
 
 ---
 
