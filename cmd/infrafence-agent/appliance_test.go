@@ -511,6 +511,30 @@ func TestApplianceMode429(t *testing.T) {
 	}
 }
 
+func TestApplianceDownloadedThreatFeeds(t *testing.T) {
+	a, f, dash := testAppliance(t)
+	cidr, ip := "185.220.101.0/24", "45.155.205.99"
+	a.setThreatFeeds([]api.ThreatEntry{{CIDR: &cidr}, {IP: &ip}})
+	// The dashboard sends no feed: the downloaded one fills the table.
+	dash.sync["threat_feed"] = []any{}
+	dash.sync["config"] = map[string]any{"bf_threshold": 3, "bf_window": 60, "monitor_config": map[string]any{"block_threat_feeds": true}}
+	if err := a.sync(); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(positiveEntries(f.Entries(pf.TableThreat)), " ")
+	if !strings.Contains(got, cidr) || !strings.Contains(got, ip) {
+		t.Fatalf("threat table %s", got)
+	}
+	// Switched off in the dashboard: emptied.
+	dash.sync["config"] = map[string]any{"bf_threshold": 3, "bf_window": 60, "monitor_config": map[string]any{"block_threat_feeds": false}}
+	if err := a.sync(); err != nil {
+		t.Fatal(err)
+	}
+	if got := positiveEntries(f.Entries(pf.TableThreat)); len(got) != 0 {
+		t.Fatalf("threat table %v", got)
+	}
+}
+
 func TestApplianceSlimSync(t *testing.T) {
 	a, f, dash := testAppliance(t)
 	// The dashboard's slim OPNsense sync: no "rules", threat_feed [].
