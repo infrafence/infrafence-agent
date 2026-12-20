@@ -558,7 +558,8 @@ type SyncResponse struct {
 	// "infrafence-agent panel events/findings". Absent from dashboards that
 	// don't send them.
 	Resolutions []Resolution `json:"resolutions,omitempty"`
-	// Latest release of each panel plugin ({"whm":"1.0.3"}), shown by
+	// Latest release of each panel plugin ({"whm":"1.0.3",
+	// "directadmin":"1.0.0"}), shown by
 	// "infrafence-agent panel status". Raw: a malformed value is ignored,
 	// it never fails the sync (PluginLatest).
 	PanelPluginLatest json.RawMessage `json:"panel_plugin_latest,omitempty"`
@@ -584,7 +585,7 @@ func (s *SyncResponse) PluginLatest() map[string]string {
 }
 
 // PanelPlugins are the plugins a version is reported and accepted for.
-var PanelPlugins = []string{"whm"}
+var PanelPlugins = []string{"whm", "directadmin"}
 
 var pluginVersionRe = regexp.MustCompile(`^[0-9]{1,6}(\.[0-9]{1,6}){1,3}([-+~][0-9A-Za-z.]{1,32})?$`)
 

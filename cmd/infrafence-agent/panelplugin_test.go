@@ -61,10 +61,54 @@ func TestDetectPanelPlugin(t *testing.T) {
 		t.Errorf("symlink followed: %+v", p)
 	}
 	// Other panels have no plugin version yet.
-	for _, id := range []string{"plesk", "directadmin", ""} {
+	for _, id := range []string{"plesk", ""} {
 		if p := detectPanelPlugin(id); p != nil {
 			t.Errorf("%s: %+v", id, p)
 		}
+	}
+}
+
+// The DirectAdmin plugin has only its VERSION file: the package database
+// is never asked (not even with an empty package name).
+func TestDetectPanelPluginDirectAdmin(t *testing.T) {
+	saved, savedQuery := panelPluginByPanel["directadmin"], panelPluginQuery
+	p := saved
+	if p.name != "directadmin" || p.versionFile != "/usr/local/directadmin/plugins/infrafence/VERSION" || p.pkg != "" {
+		t.Fatalf("directadmin plugin: %+v", p)
+	}
+	p.versionFile = filepath.Join(t.TempDir(), "VERSION")
+	panelPluginByPanel["directadmin"] = p
+	panelPluginQuery = func(pkg string) string {
+		t.Errorf("package database asked for %q", pkg)
+		return "9.9.9"
+	}
+	t.Cleanup(func() { panelPluginByPanel["directadmin"], panelPluginQuery = saved, savedQuery })
+
+	if v := detectPanelPlugin("directadmin"); v != nil {
+		t.Errorf("not installed: %+v", v)
+	}
+	os.WriteFile(p.versionFile, []byte("1.0.0\n"), 0o644)
+	if v := detectPanelPlugin("directadmin"); v == nil || *v != (api.PanelPlugin{Panel: "directadmin", Version: "1.0.0"}) {
+		t.Errorf("VERSION file: %+v", v)
+	}
+	for _, bad := range []string{"", "1.0.0 beta\n", "$(id)\n", "1.0.0-" + string(make([]byte, 100))} {
+		os.WriteFile(p.versionFile, []byte(bad), 0o644)
+		if v := detectPanelPlugin("directadmin"); v != nil {
+			t.Errorf("%q: %+v", bad, v)
+		}
+	}
+	// Too big: only the first 64 bytes are read.
+	os.WriteFile(p.versionFile, append([]byte("1.0.0"), make([]byte, 1<<20)...), 0o644)
+	if v := detectPanelPlugin("directadmin"); v != nil {
+		t.Errorf("big file: %+v", v)
+	}
+	// A link is not followed.
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	os.WriteFile(target, []byte("1.0.0\n"), 0o644)
+	os.Remove(p.versionFile)
+	os.Symlink(target, p.versionFile)
+	if v := detectPanelPlugin("directadmin"); v != nil {
+		t.Errorf("symlink followed: %+v", v)
 	}
 }
 
@@ -176,6 +220,19 @@ func TestPanelStatusPluginVersions(t *testing.T) {
 	panelNoteSync(&api.SyncResponse{PanelPluginLatest: []byte(`{"whm":"<b>"}`)})
 	if r := handlePanel(panel.Request{Command: "status"}); r["plugin_latest"] != nil {
 		t.Errorf("garbage: %v", r["plugin_latest"])
+	}
+	// DirectAdmin: its own plugin and latest release.
+	panelInfo.panelID = "directadmin"
+	panelPluginDetect = func(id string) *api.PanelPlugin {
+		if id != "directadmin" {
+			return nil
+		}
+		return &api.PanelPlugin{Panel: "directadmin", Version: "1.0.0"}
+	}
+	resetPanelPluginCache()
+	panelNoteSync(&api.SyncResponse{PanelPluginLatest: []byte(`{"whm":"1.0.3","directadmin":"1.0.1"}`)})
+	if r := handlePanel(panel.Request{Command: "status"}); r["plugin_installed"] != "1.0.0" || r["plugin_latest"] != "1.0.1" {
+		t.Errorf("directadmin: %v %v", r["plugin_installed"], r["plugin_latest"])
 	}
 	// Plesk: no plugin version yet, both null but present.
 	panelInfo.panelID = "plesk"

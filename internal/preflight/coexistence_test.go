@@ -148,3 +148,42 @@ func TestPeriodicRuleOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestCoexistenceDirectAdminBFM(t *testing.T) {
+	const want = "DirectAdmin's Brute Force Monitor blocks addresses that fail to log in to DirectAdmin and its services; InfraFence reads the same logs and bans at the firewall in its own chain. BFM's block list and settings are not changed."
+	for _, c := range []struct {
+		name, conf, version string
+		active              bool
+	}{
+		{"on", "port=2222\nbruteforce=1\n", "", true},
+		{"off", "bruteforce=0\nport=2222\n", "DirectAdmin v.1.662 abc", false},
+		{"spaces and last wins", "bruteforce=1\n bruteforce = 0 \n", "", false},
+		{"absent, current", "port=2222\n", "DirectAdmin v.1.662 abc", true},
+		{"absent, 1.61", "port=2222\n", "DirectAdmin v.1.61.0", true},
+		{"absent, old", "port=2222\n", "DirectAdmin v.1.60.4", false},
+		{"absent, unknown version", "port=2222\n", "", true},
+		{"other key", "bruteforce_log=1\nbrute_force_log_scanner=1\n", "DirectAdmin v.1.50.1", false},
+	} {
+		env := ubuntu()
+		env.files["/usr/local/directadmin"] = ""
+		env.files[directAdminConf] = c.conf
+		if c.version != "" {
+			env.runs["/usr/local/directadmin/directadmin v"] = c.version
+		}
+		co := DetectCoexistenceEnv(env)
+		b := tool(co, "bfm")
+		if b == nil || b.Active != c.active || b.Name != "DirectAdmin Brute Force Monitor" || b.Kind != "brute_force" ||
+			b.Firewall || b.ActionID != "coexist_bfm" || b.Action != want {
+			t.Errorf("%s: %+v", c.name, b)
+		}
+		// BFM does not make InfraFence coexist: it writes no firewall rules
+		// of its own (with CSF it goes through CSF, found as csf).
+		if co.Mode != ModePrimary {
+			t.Errorf("%s: mode %q", c.name, co.Mode)
+		}
+	}
+	// Not DirectAdmin: no BFM.
+	if b := tool(DetectCoexistenceEnv(ubuntu()), "bfm"); b != nil {
+		t.Errorf("plain host: %+v", b)
+	}
+}
