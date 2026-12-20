@@ -95,6 +95,8 @@ foreach (["/opnsense/revision", "/opnsense/OPNsense/infrafence",
           "/opnsense/OPNsense/Firewall/Alias/aliases/alias[starts-with(name, 'infrafence_')]"] as $q) {
   foreach (iterator_to_array($x->query($q)) as $n) { $n->parentNode->removeChild($n); }
 }
+// Every model save stamps its container (e.g. Firewall/Alias) with the save time.
+foreach (iterator_to_array($x->query("//@persisted_at")) as $a) { $a->ownerElement->removeAttribute("persisted_at"); }
 echo hash("sha256", $d->C14N()), "\n";
 PHP
 EOF
@@ -113,7 +115,7 @@ baseline)
   vm 'configctl ids status 2>/dev/null; grep -o "<mode>[a-z]*</mode>\|<ips>[01]</ips>" /conf/config.xml | head -3; ls -l /var/log/suricata/eve.json' >"$ART/ids.txt" 2>&1 || true
   check "Suricata writes eve.json" "test -s /var/log/suricata/eve.json"
   check "no InfraFence installed yet" "! pkg info -e os-infrafence && ! pkg info -e infrafence-agent"
-  check "anti-lockout rule present (or disabled on purpose: see pf-rules)" "pfctl -sr | grep -qi 'anti-lockout'"
+  check "anti-lockout rule present (or disabled on purpose: see pf-rules)" "grep -qi 'anti-lockout' /tmp/rules.debug"
   ip=$(admin_ip); echo "admin address seen by the VM: $ip" | tee "$ART/admin-ip.txt"
   fingerprint >"$ART/config.fingerprint"
   pf_snapshot >"$ART/pf-baseline.txt"
@@ -133,7 +135,7 @@ stage)
     (cd "$repo" && CGO_ENABLED=0 GOOS=freebsd GOARCH=$goarch go build -trimpath -ldflags "-s -w -X main.version=$v" \
       -o "$w/infrafence-agent-$v" ./cmd/infrafence-agent)
   done
-  tar -C "$repo/packaging" -cf "$w/packaging.tar" opnsense
+  COPYFILE_DISABLE=1 tar -C "$repo/packaging" -cf "$w/packaging.tar" opnsense
   cp "$repo/packaging/opnsense/opnsense-install.sh" "$w/"
   cp "$here/real-vm-https.py" "$w/https.py"
   vm "rm -rf $STAGE && mkdir -p $STAGE"
@@ -155,7 +157,7 @@ done
 ln -sfn www-v1 www
 sha256 -q repo.pub > repo.pub.sha256
 # The HTTPS server of the staging repository (127.0.0.1 only).
-daemon -p $STAGE/https.pid -o $STAGE/https.log /usr/local/bin/python3 $STAGE/https.py $STAGE/www $STAGE/tls.key $STAGE/ca.pem
+daemon -p $STAGE/https.pid -o $STAGE/https.log /usr/local/bin/python3 $STAGE/https.py $STAGE/www $STAGE/tls.key $STAGE/ca.pem </dev/null >/dev/null 2>&1
 sleep 2
 EOF
   check "staging repository served over HTTPS" "$CURL_CA fetch -q -o /dev/null https://127.0.0.1:8443/keys/infrafence-repo.pub"
@@ -227,7 +229,7 @@ deadman)
   arm)
     m=${2:-15}
     info "dead man's switch: rescue in $m minutes unless disarmed"
-    vm "rm -f /tmp/if-deadman-disarm; daemon -p /tmp/if-deadman.pid sh -c 'sleep $((m * 60)); [ -e /tmp/if-deadman-disarm ] && exit 0; for t in infrafence_bans infrafence_threat infrafence_geo; do pfctl -t \$t -T flush; done; configctl infrafence stop; logger -t infrafence-test \"dead man switch fired\"'"
+    vm "rm -f /tmp/if-deadman-disarm; daemon -p /tmp/if-deadman.pid sh -c 'sleep $((m * 60)); [ -e /tmp/if-deadman-disarm ] && exit 0; for t in infrafence_bans infrafence_threat infrafence_geo; do pfctl -t \$t -T flush; done; configctl infrafence stop; logger -t infrafence-test \"dead man switch fired\"' </dev/null >/dev/null 2>&1"
     ok "armed ($m min)"
     ;;
   disarm) vm 'touch /tmp/if-deadman-disarm; pkill -F /tmp/if-deadman.pid 2>/dev/null; true'; ok "disarmed" ;;

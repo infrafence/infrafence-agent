@@ -9,7 +9,7 @@
             <Required>Y</Required>
         </enabled>
         <server_url type="UrlField">
-            <Default>https://app.infrafence.com</Default>
+            <Default>https://infrafence.com</Default>
             <Required>Y</Required>
         </server_url>
         <!-- The mode sent at registration; afterwards the dashboard is the
