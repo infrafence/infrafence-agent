@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/infrafence/infrafence-agent/internal/malware"
 	"github.com/infrafence/infrafence-agent/internal/monitor"
 	"github.com/infrafence/infrafence-agent/internal/phpconf"
 )
@@ -50,6 +51,11 @@ type Package struct {
 	// Ubuntu, RHEL-family advisories) are keyed by source package.
 	Source        string `json:"source,omitempty"`
 	SourceVersion string `json:"source_version,omitempty"`
+	// Ecosystem is set for a package that does not come from the OS
+	// package manager: its OSV ecosystem ("Packagist"), with the directory
+	// it is installed in. Without it, the package is the OS's.
+	Ecosystem string `json:"ecosystem,omitempty"`
+	Path      string `json:"path,omitempty"`
 }
 
 // Collect gathers the full software inventory from the system.
@@ -59,6 +65,7 @@ func Collect() AuditResult {
 	result.OSID, result.OSVersionID = osRelease()
 	result.Packages = collectInstalledPackages()
 	result.Summary.TotalPackages = len(result.Packages)
+	result.Packages = append(result.Packages, webAppPackages()...)
 	result.Summary.UpdatesAvailable = countUpdatesAvailable()
 	result.Summary.SecurityUpdates = countSecurityUpdates()
 	result.Summary.LastSystemUpdate = getLastUpdateTime()
@@ -90,6 +97,24 @@ func collectInstalledPackages() []Package {
 	}
 
 	return nil
+}
+
+// webAppPackages lists the web applications in the detected web roots that
+// vulnerability databases know as packages: Magento for now. They are not
+// counted in Summary.TotalPackages, which is the OS's. Replaced in tests.
+var webAppPackages = func() []Package {
+	return magentoPackages(malware.MagentoInstalls(malware.DetectWebRoots(nil)))
+}
+
+// magentoPackages reports each Magento installation as the Packagist package
+// the advisories (GitHub, OSV) are filed under, magento/community-edition,
+// Adobe Commerce included: it runs the same release numbers.
+func magentoPackages(installs []malware.MagentoInstall) []Package {
+	var out []Package
+	for _, m := range installs {
+		out = append(out, Package{Name: "magento/community-edition", Version: m.Version, Ecosystem: "Packagist", Path: m.Root})
+	}
+	return out
 }
 
 // parseDpkg keeps installed packages only ("ii"; removed packages whose
