@@ -1179,8 +1179,10 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		// Still check for agent updates so the agent can be updated while
 		// suspended (host settings aren't applied in this state, so read the
 		// customer's update choice here).
-		autoUpdate.Store(autoUpdateChosen(sync.Config.MonitorConfig))
+		// The window first: a heartbeat in between must not see automatic
+		// updates on without it.
 		applyUpdateWindow(sync.Config.UpdateWindow)
+		autoUpdate.Store(autoUpdateChosen(sync.Config.MonitorConfig))
 		if sync.AgentUpdate != nil && sync.AgentUpdate.LatestVersion != "" {
 			go maybeUpdate(client, sync.AgentUpdate.LatestVersion, sync.AgentUpdate.DownloadBaseURL, agentUpdateImmediate(sync.AgentUpdate), reportUpdateEvent)
 		}
@@ -1347,8 +1349,8 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 
 	// Threat intel: lists the agent downloads itself (internal/intel) plus any
 	// the dashboard sends. Re-applied only when one of its inputs changes.
+	applyUpdateWindow(sync.Config.UpdateWindow) // before applyHostSettings turns automatic updates on
 	applyHostSettings(sync.Config.MonitorConfig)
-	applyUpdateWindow(sync.Config.UpdateWindow)
 	intelState.Lock()
 	intelState.monitorMode = sync.Config.MonitorMode
 	intelState.whitelist = append(append([]string{}, wlIPs...), wlCIDRs...)
