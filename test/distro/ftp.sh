@@ -3,7 +3,8 @@
 # listing and upload (here 40 of them, ports 40000-40100); with port-scan
 # bans on, it must get no port_scan event and no ban. The same address
 # sweeping 20 closed ports while it holds a connection to port 21 is still a
-# port scan, and banned. Pure-FTPd (cPanel's FTP server) on Debian/Ubuntu,
+# port scan, reported but not banned (one completed connection: a ban needs
+# 3, see below). Pure-FTPd (cPanel's FTP server) on Debian/Ubuntu,
 # vsftpd on the RHEL family; the client is namespace c7 (198.18.8.2: an
 # address the agent may ban, not one of the reserved or shared ranges, such
 # as 100.64.0.0/10, that it never reports or bans).
@@ -102,14 +103,17 @@ if [ -n "$ftpd" ] && [ "$curl_ftp" = yes ]; then
   fi
   log "ftp: $ftp_log"
 
-  # Still an FTP client (connected to 21), now trying 20 closed ports.
+  # Still an FTP client (connected to 21), now trying 20 closed ports: the
+  # sweep is reported, but not banned, since the address completed a
+  # connection to one open port only (from 1.0.49 a port scan ban needs 3:
+  # a probe of a closed port is one packet, its source can be forged).
   in_c7 bash -c "exec 3<>/dev/tcp/$FTP_HOST/21; sleep 40" &
   holder=$!
   sleep 2
   for p in $(seq 2000 2019); do in_c7 timeout 1 bash -c "</dev/tcp/$FTP_HOST/$p" 2>/dev/null; done
   for _ in $(seq 1 20); do
     scan=$(ftp_scan_event)
-    [ -n "$scan" ] && ftp_banned && { R_FTP_SCAN=ok; break; }
+    grep -qF '"not_banned":"unverified_source"' <<<"$scan" && ! ftp_banned && { R_FTP_SCAN=ok; break; }
     sleep 1
   done
   [ "$R_FTP_SCAN" = ok ] || { log "ftp: sweep from the FTP client: event=${scan:-none}"; journalctl -u infrafence-agent --no-pager | grep -i portscan | tail -5; }

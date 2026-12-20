@@ -37,6 +37,11 @@ type sockets struct {
 	// Wanted addresses with a connection to an FTP control port (handshake
 	// done, open or closing).
 	ftpControl map[netip.Addr]bool
+	// Connections of the wanted addresses past the handshake (open or
+	// closing), by remote address and local port: the address answered
+	// this server's SYN-ACK, so it is not a forged source. Those to a
+	// listening port are inbound (Local.Due).
+	handshake map[addrPort]bool
 }
 
 // readSockets reads /proc/net/tcp and /proc/net/tcp6 under root, read-only.
@@ -45,6 +50,7 @@ func readSockets(root string, want map[netip.Addr]bool, control map[uint16]bool)
 		listening:  map[uint16]bool{},
 		accepted:   map[addrPort]bool{},
 		ftpControl: map[netip.Addr]bool{},
+		handshake:  map[addrPort]bool{},
 	}
 	// Without IPv6 there is no tcp6; any other error, even halfway through
 	// a file, fails the whole read (missing listeners would count).
@@ -98,8 +104,11 @@ func (s *sockets) readFile(path string, want map[netip.Addr]bool, control map[ui
 		case state == tcpSynSent: // outgoing, not accepted by a listener
 		case want[remote]:
 			s.accepted[addrPort{remote, lport}] = true
-			if control[lport] && state != tcpSynRecv && state != tcpNewSynRecv {
-				s.ftpControl[remote] = true
+			if state != tcpSynRecv && state != tcpNewSynRecv {
+				s.handshake[addrPort{remote, lport}] = true
+				if control[lport] {
+					s.ftpControl[remote] = true
+				}
 			}
 		}
 	}

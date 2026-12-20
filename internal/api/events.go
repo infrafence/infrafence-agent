@@ -28,13 +28,22 @@ import (
 //     next one waits eventUrgentGap, so a burst shares one request;
 //   - the others wait at most eventFlushEvery, or until eventBatchMax are
 //     queued;
-//   - events are never merged: each one keeps its own type, details and time
-//     (the dashboard counts them);
+//   - events are not merged: each one keeps its own type, details and time
+//     (the dashboard counts them), except attack events when their quota is
+//     full (below);
 //   - a failed send is retried with backoff, the batch first; a batch the
 //     server refuses is split in halves until the refused event is found;
-//   - at most eventQueueMax events and eventQueueBytes wait: past that the
-//     oldest non-urgent ones are dropped and one warning event reports how
-//     many;
+//   - at most eventQueueMax events and eventQueueBytes wait, of them at
+//     most eventAttackMax attack events (see attackEvent: those an address
+//     outside causes) and eventAttackBytes. When the attack events fill
+//     their quota, those of one type, address and severity queued in the
+//     same eventAggregateWindow are merged into one (the newest, with
+//     aggregated_count and aggregated_since in its details); if that is not
+//     enough the oldest attack events are dropped, non-urgent ones first.
+//     A full queue drops attack events first: an attack event never makes
+//     room by dropping another event, so a flood never drops the malware,
+//     quarantine, update and agent events. One warning event reports what
+//     was dropped and merged;
 //   - on shutdown, the urgent events not delivered are kept in a file and
 //     sent at the next start.
 //
@@ -50,6 +59,13 @@ const (
 	// once when the queue is full, so a flood against a dashboard that is
 	// down does not compact the queue for every new event.
 	eventDropChunk = eventQueueMax / 10
+	// The attack events' share of the queue: the rest is kept for the
+	// others (malware, quarantine, updates, the agent's own events).
+	eventAttackMax   = eventQueueMax * 4 / 5
+	eventAttackBytes = eventQueueBytes * 3 / 4
+	// eventAggregateWindow: attack events of one type, address and severity
+	// queued within the same window may be merged when their quota is full.
+	eventAggregateWindow = time.Minute
 
 	eventRetryMin = time.Second
 	eventRetryMax = 30 * time.Second
@@ -92,6 +108,7 @@ func (realClock) At(t time.Time) <-chan time.Time { return time.After(time.Until
 type queuedEvent struct {
 	ev     EventRequest
 	urgent bool
+	attack bool // attackEvent
 	size   int
 	at     time.Time
 }
@@ -110,18 +127,27 @@ type eventSender struct {
 	queue     []queuedEvent
 	urgent    int // urgent events in queue
 	bytes     int // estimated size of queue
-	sending   int // events taken from queue and not delivered yet
-	stopped   bool
+	// attack and attackBytes: the attack events in queue, their size.
+	attack      int
+	attackBytes int
+	sending     int // events taken from queue and not delivered yet
+	stopped     bool
 	// lastUrgent is when the last batch with an urgent event was taken.
 	lastUrgent time.Time
 	// dropped counts the events dropped (refused: of them, refused by the
-	// server) since the last warning event, droppedTotal since the start.
-	dropped      int
-	refused      int
-	firstDrop    time.Time
-	droppedTotal uint64
-	dropLogAt    time.Time
-	dropLogN     int
+	// server; system: of them, not attack events) since the last warning
+	// event, droppedTotal since the start; aggregated the attack events
+	// merged into others since the last warning event.
+	dropped       int
+	refused       int
+	droppedSystem int
+	aggregated    int
+	firstDrop     time.Time
+	droppedTotal  uint64
+	dropLogAt     time.Time
+	dropLogN      int
+	mergeLogAt    time.Time
+	mergeLogN     int
 
 	// ctx ends when the sender stops: a send in progress is abandoned.
 	ctx    context.Context
@@ -157,12 +183,19 @@ func (s *eventSender) add(events []EventRequest) error {
 	wake := false
 	for _, e := range events {
 		size := eventSize(e)
-		s.makeRoom(now, size)
+		a := attackEvent(e)
+		if !s.makeRoom(now, size, a) {
+			continue
+		}
 		u := urgentEvent(e)
 		if u {
 			s.urgent++
 		}
-		s.queue = append(s.queue, queuedEvent{ev: e, urgent: u, size: size, at: now})
+		if a {
+			s.attack++
+			s.attackBytes += size
+		}
+		s.queue = append(s.queue, queuedEvent{ev: e, urgent: u, attack: a, size: size, at: now})
 		s.bytes += size
 		wake = wake || u || len(s.queue) == 1 || len(s.queue) >= eventBatchMax
 	}
@@ -180,43 +213,200 @@ func (s *eventSender) poke() {
 	}
 }
 
-// makeRoom drops the oldest events when one of size more would not fit:
-// non-urgent ones first, until eventDropChunk events and a tenth of the byte
-// budget are free. Called with mu held.
-func (s *eventSender) makeRoom(now time.Time, size int) {
+// Which queued events a pass of drop may take.
+var (
+	attackNotUrgent = func(q queuedEvent) bool { return q.attack && !q.urgent }
+	attackAny       = func(q queuedEvent) bool { return q.attack }
+	systemNotUrgent = func(q queuedEvent) bool { return !q.attack && !q.urgent }
+	anyEvent        = func(queuedEvent) bool { return true }
+)
+
+// makeRoom makes room for one more event of size, an attack event if
+// attack, and reports whether it may be queued. When the attack events fill
+// their quota, they are merged (aggregate), then the oldest dropped until
+// eventDropChunk events and a tenth of the byte budget are free in it. When
+// the queue is full, the oldest events are dropped until as much is free in
+// it: attack events first (non-urgent ones first), then for an event that is
+// not an attack the other non-urgent ones, then the others. An attack event
+// never drops another kind: when only those fill the queue, it is dropped
+// itself. Called with mu held.
+func (s *eventSender) makeRoom(now time.Time, size int, attack bool) bool {
+	merged := false
+	if attack && (s.attack >= eventAttackMax || s.attackBytes+size > eventAttackBytes) {
+		s.aggregate(now)
+		merged = true
+		s.drop(now, func(_, _, an, ab int) bool {
+			return an <= eventAttackMax-eventDropChunk && ab+size <= eventAttackBytes-eventQueueBytes/10
+		}, attackNotUrgent, attackAny)
+	}
 	if len(s.queue) < eventQueueMax && s.bytes+size <= eventQueueBytes {
+		return true
+	}
+	roomy := func(n, b, _, _ int) bool {
+		return n <= eventQueueMax-eventDropChunk && b+size <= eventQueueBytes-eventQueueBytes/10
+	}
+	if !attack {
+		s.drop(now, roomy, attackNotUrgent, attackAny, systemNotUrgent, anyEvent)
+		return true
+	}
+	if s.attack > 0 {
+		// None to merge or drop: the event is dropped at once, without a
+		// pass over the queue for each event of a flood.
+		if !merged {
+			s.aggregate(now)
+		}
+		s.drop(now, roomy, attackNotUrgent, attackAny)
+	}
+	if len(s.queue) < eventQueueMax && s.bytes+size <= eventQueueBytes {
+		return true
+	}
+	s.noteDropped(now, 1, 0)
+	return false
+}
+
+// drop drops the oldest queued events until roomy (given the events, bytes,
+// attack events and their bytes that would remain) is true: those the first
+// pass takes, then those of the next pass. Called with mu held.
+func (s *eventSender) drop(now time.Time, roomy func(n, b, an, ab int) bool, passes ...func(queuedEvent) bool) {
+	n, b, an, ab := len(s.queue), s.bytes, s.attack, s.attackBytes
+	if roomy(n, b, an, ab) {
 		return
 	}
-	n, b := len(s.queue), s.bytes
-	full := func() bool {
-		return n > eventQueueMax-eventDropChunk || b+size > eventQueueBytes-eventQueueBytes/10
-	}
 	drop := make([]bool, len(s.queue))
-	for pass := 0; pass < 2 && full(); pass++ {
+	for _, take := range passes {
 		for i, q := range s.queue {
-			if !full() {
+			if roomy(n, b, an, ab) {
 				break
 			}
-			if drop[i] || pass == 0 && q.urgent {
+			if drop[i] || !take(q) {
 				continue
 			}
 			drop[i] = true
 			n--
 			b -= q.size
+			if q.attack {
+				an--
+				ab -= q.size
+			}
 		}
 	}
 	kept := s.queue[:0]
+	system := 0
 	for i, q := range s.queue {
-		if !drop[i] {
+		switch {
+		case !drop[i]:
 			kept = append(kept, q)
-		} else if q.urgent {
+			continue
+		case q.urgent:
 			s.urgent--
+		}
+		if !q.attack {
+			system++
 		}
 	}
 	clear(s.queue[len(kept):])
 	dropped := len(s.queue) - len(kept)
-	s.queue, s.bytes = kept, b
+	s.queue, s.bytes, s.attack, s.attackBytes = kept, b, an, ab
+	s.droppedSystem += system
 	s.noteDropped(now, dropped, 0)
+}
+
+// aggregate merges the queued attack events of one type, address, severity
+// and urgency, queued within the same eventAggregateWindow: the group keeps
+// the place of its oldest event and the newest event (its details are the
+// most recent, such as a brute force's attempts), with aggregated_count, the
+// events it stands for, and aggregated_since, the time of the oldest. Called
+// with mu held.
+func (s *eventSender) aggregate(now time.Time) {
+	type key struct {
+		typ, ip, severity string
+		urgent            bool
+		window            int64
+	}
+	group := map[key]int{} // index in kept
+	merged := 0
+	kept := s.queue[:0]
+	for _, q := range s.queue {
+		if !q.attack {
+			kept = append(kept, q)
+			continue
+		}
+		k := key{q.ev.Type, q.ev.SourceIP, q.ev.Severity, q.urgent, q.at.Truncate(eventAggregateWindow).Unix()}
+		i, ok := group[k]
+		if !ok {
+			group[k] = len(kept)
+			kept = append(kept, q)
+			continue
+		}
+		g := &kept[i]
+		ev := mergeEvents(g.ev, q.ev)
+		size := eventSize(ev)
+		s.bytes += size - g.size - q.size
+		s.attackBytes += size - g.size - q.size
+		s.attack--
+		if q.urgent {
+			s.urgent--
+		}
+		g.ev, g.size = ev, size
+		merged++
+	}
+	clear(s.queue[len(kept):])
+	s.queue = kept
+	if merged == 0 {
+		return
+	}
+	if s.dropped == 0 && s.aggregated == 0 {
+		s.firstDrop = now
+	}
+	s.aggregated += merged
+	s.mergeLogN += merged
+	if now.Sub(s.mergeLogAt) >= eventDropLogEvery {
+		log.Printf("[api] attack events fill their share of the event queue: merged %d of one type and address", s.mergeLogN)
+		s.mergeLogAt, s.mergeLogN = now, 0
+	}
+}
+
+// mergeEvents returns newer standing for older too (see aggregate). The
+// details of newer belong to the queue and are changed.
+func mergeEvents(older, newer EventRequest) EventRequest {
+	count := aggregatedCount(older) + aggregatedCount(newer)
+	since := aggregatedSince(older)
+	if t := aggregatedSince(newer); t != "" && (since == "" || earlier(t, since)) {
+		since = t
+	}
+	if newer.Details == nil {
+		newer.Details = map[string]string{}
+	}
+	newer.Details["aggregated_count"] = strconv.Itoa(count)
+	if since != "" {
+		newer.Details["aggregated_since"] = since
+	}
+	limitEvent(&newer)
+	return newer
+}
+
+// aggregatedCount: the events e stands for.
+func aggregatedCount(e EventRequest) int {
+	if n, err := strconv.Atoi(e.Details["aggregated_count"]); err == nil && n > 1 {
+		return n
+	}
+	return 1
+}
+
+// aggregatedSince: the time of the oldest event e stands for.
+func aggregatedSince(e EventRequest) string {
+	if t := e.Details["aggregated_since"]; t != "" {
+		return t
+	}
+	return e.OccurredAt
+}
+
+// earlier reports whether the RFC 3339 time a is before b (false when one
+// does not parse).
+func earlier(a, b string) bool {
+	ta, err1 := time.Parse(time.RFC3339, a)
+	tb, err2 := time.Parse(time.RFC3339, b)
+	return err1 == nil && err2 == nil && ta.Before(tb)
 }
 
 // noteDropped counts events lost, refused of them by the server. Called with
@@ -225,7 +415,7 @@ func (s *eventSender) noteDropped(now time.Time, n, refused int) {
 	if n == 0 {
 		return
 	}
-	if s.dropped == 0 {
+	if s.dropped == 0 && s.aggregated == 0 {
 		s.firstDrop = now
 	}
 	s.dropped += n
@@ -249,7 +439,7 @@ func (s *eventSender) refusedOne(now time.Time) {
 func (s *eventSender) take(now time.Time, force bool) ([]EventRequest, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.dropped > 0 {
+	if s.dropped > 0 || s.aggregated > 0 {
 		details := map[string]string{
 			"dropped":     strconv.Itoa(s.dropped),
 			"since":       s.firstDrop.UTC().Format(time.RFC3339),
@@ -257,6 +447,12 @@ func (s *eventSender) take(now time.Time, force bool) ([]EventRequest, time.Time
 		}
 		if s.refused > 0 {
 			details["refused"] = strconv.Itoa(s.refused)
+		}
+		if s.droppedSystem > 0 {
+			details["dropped_system"] = strconv.Itoa(s.droppedSystem)
+		}
+		if s.aggregated > 0 {
+			details["aggregated"] = strconv.Itoa(s.aggregated)
 		}
 		warn := EventRequest{
 			Type:       "event_queue_overflow",
@@ -267,7 +463,7 @@ func (s *eventSender) take(now time.Time, force bool) ([]EventRequest, time.Time
 		size := eventSize(warn)
 		s.queue = append(s.queue, queuedEvent{ev: warn, size: size, at: s.firstDrop})
 		s.bytes += size
-		s.dropped, s.refused = 0, 0
+		s.dropped, s.refused, s.droppedSystem, s.aggregated = 0, 0, 0, 0
 	}
 	if len(s.queue) == 0 {
 		s.queue = nil
@@ -288,6 +484,10 @@ func (s *eventSender) take(now time.Time, force bool) ([]EventRequest, time.Time
 		if q.urgent {
 			s.urgent--
 			s.lastUrgent = now
+		}
+		if q.attack {
+			s.attack--
+			s.attackBytes -= q.size
 		}
 	}
 	m := copy(s.queue, s.queue[n:])
@@ -486,8 +686,8 @@ func (s *eventSender) Close(ctx context.Context) error {
 }
 
 // spool writes the urgent events of pending and of the queue to spoolPath
-// (0600, replaced atomically), for replay at the next start. Called by run
-// as it stops.
+// (0600, replaced atomically), for replay at the next start: at most
+// eventQueueMax (spoolLimit). Called by run as it stops.
 func (s *eventSender) spool(pending []EventRequest) {
 	var keep []EventRequest
 	for _, e := range pending {
@@ -506,14 +706,41 @@ func (s *eventSender) spool(pending []EventRequest) {
 	if len(keep) == 0 || path == "" {
 		return
 	}
-	if len(keep) > eventQueueMax {
-		keep = keep[len(keep)-eventQueueMax:]
-	}
+	keep = spoolLimit(keep)
 	if err := writeSpool(path, keep); err != nil {
 		log.Printf("[api] %d urgent events not delivered and not saved: %v", len(keep), err)
 		return
 	}
 	log.Printf("[api] %d urgent events not delivered: saved to %s, sent at the next start", len(keep), path)
+}
+
+// spoolLimit keeps at most eventQueueMax of events, in order: the oldest
+// attack events are dropped first, then the oldest others.
+func spoolLimit(events []EventRequest) []EventRequest {
+	over := len(events) - eventQueueMax
+	if over <= 0 {
+		return events
+	}
+	attacks := 0
+	for _, e := range events {
+		if attackEvent(e) {
+			attacks++
+		}
+	}
+	dropAttacks := min(over, attacks)
+	dropOthers := over - dropAttacks
+	kept := make([]EventRequest, 0, eventQueueMax)
+	for _, e := range events {
+		switch {
+		case attackEvent(e) && dropAttacks > 0:
+			dropAttacks--
+		case !attackEvent(e) && dropOthers > 0:
+			dropOthers--
+		default:
+			kept = append(kept, e)
+		}
+	}
+	return kept
 }
 
 func writeSpool(path string, events []EventRequest) error {
@@ -670,6 +897,47 @@ func urgentEvent(e EventRequest) bool {
 	case e.Severity == "high" && e.SourceIP != "":
 		// Web attacks: reported by ModSecurity or the access log watcher.
 		return e.Details["source"] == "modsecurity" || e.Details["domain"] != "" || e.Details["uri"] != ""
+	}
+	return false
+}
+
+// attackEvent reports the events an address outside causes, which an
+// attacker can make as many of as they like: those with a source address,
+// except the agent's own results and system events (integrityEvent). They
+// share eventAttackMax of the queue.
+func attackEvent(e EventRequest) bool {
+	return e.SourceIP != "" && !integrityEvent(e)
+}
+
+// integrityEvent reports the events about the host and the agent
+// themselves, never merged nor dropped to make room for attack events:
+// malware and quarantine, file integrity, agent updates and recoveries,
+// protection state, successful logins, and the results of the actions the
+// dashboard asked for (firewall, virtual patches, hardening, package
+// updates).
+func integrityEvent(e EventRequest) bool {
+	t := e.Type
+	switch {
+	case strings.HasPrefix(t, "malware_"),
+		strings.HasPrefix(t, "quarantine_"),
+		strings.HasPrefix(t, "update_"),
+		strings.HasSuffix(t, "_after_update"),
+		strings.HasPrefix(t, "yara_"),
+		strings.HasPrefix(t, "protection_"),
+		strings.HasPrefix(t, "firewall_"),
+		strings.HasPrefix(t, "virtual_patch_"),
+		strings.HasPrefix(t, "hardening_"),
+		strings.HasPrefix(t, "package_update_"),
+		strings.HasPrefix(t, "trust_token_"),
+		strings.HasPrefix(t, "agent_"):
+		return true
+	}
+	switch t {
+	case "integrity_change", "binary_recovered", "rootkit", "crypto_miner",
+		"event_queue_overflow", "ban_capacity_reached", "db_exposed",
+		// Successful logins: each one matters (who, from where).
+		"ssh_session", "system_audit", "admin_login":
+		return true
 	}
 	return false
 }

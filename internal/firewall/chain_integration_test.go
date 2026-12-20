@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	hostIP   = "203.0.113.1"
-	clientIP = "203.0.113.2"
-	custIP   = "198.51.100.77" // a rule the "customer" owns
+	hostIP    = "203.0.113.1"
+	clientIP  = "203.0.113.2"
+	hostIP6   = "2a00:77::1"
+	clientIP6 = "2a00:77::2"
+	custIP    = "198.51.100.77" // a rule the "customer" owns
 )
 
 func sh(t *testing.T, cmd string) string {
@@ -35,6 +37,12 @@ func sh(t *testing.T, cmd string) string {
 func canConnect() bool {
 	return exec.Command("bash", "-c",
 		fmt.Sprintf("ip netns exec cl timeout 2 bash -c 'exec 3<>/dev/tcp/%s/8080'", hostIP)).Run() == nil
+}
+
+// canConnect6 is canConnect over IPv6.
+func canConnect6() bool {
+	return exec.Command("bash", "-c",
+		fmt.Sprintf("ip netns exec cl timeout 2 bash -c 'exec 3<>/dev/tcp/%s/8080'", hostIP6)).Run() == nil
 }
 
 func mustEnsure(t *testing.T) EnsureResult {
@@ -63,15 +71,22 @@ func TestFirewallIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
+	ln6, err := net.Listen("tcp", "["+hostIP6+"]:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln6.Close()
+	for _, l := range []net.Listener{ln, ln6} {
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
 			}
-			c.Close()
-		}
-	}()
+		}()
+	}
 
 	// Pre-existing host state: a customer DROP rule, and an ufw-style chain
 	// that ACCEPTs the service port, jumped to from INPUT.
@@ -106,7 +121,7 @@ func TestFirewallIntegration(t *testing.T) {
 
 	t.Run("jump sits before the ufw ACCEPT and blocks the banned client", func(t *testing.T) {
 		lines := inputRules(t)
-		if len(lines) == 0 || lines[0] != jumpLine("INPUT", jumpComment, chainName) {
+		if len(lines) == 0 || base(lines)[0] != jumpLine("INPUT", jumpComment, chainName) {
 			t.Fatalf("INFRAFENCE jump is not first:\n%s", strings.Join(lines, "\n"))
 		}
 		if canConnect() {
@@ -122,7 +137,7 @@ func TestFirewallIntegration(t *testing.T) {
 			}
 			return
 		}
-		if !strings.Contains(raw, jumpLine("PREROUTING", rawComment, rawChainName)) ||
+		if !strings.Contains(altCommentRe.ReplaceAllString(raw, "--comment $1 "), jumpLine("PREROUTING", rawComment, rawChainName)) ||
 			!strings.Contains(raw, "-A "+rawChainName+" -m set --match-set "+banSetName+" src -j DROP") {
 			t.Fatalf("no raw early drop:\n%s", raw)
 		}
@@ -268,13 +283,40 @@ func TestFirewallIntegration(t *testing.T) {
 
 	t.Run("DOCKER-USER gets the jump and keeps it", func(t *testing.T) {
 		lines, _ := currentRules(dockerChain)
-		if len(lines) == 0 || lines[0] != jumpLine(dockerChain, jumpComment, chainName) {
+		if len(lines) == 0 || base(lines)[0] != jumpLine(dockerChain, jumpComment, chainName) {
 			t.Fatalf("DOCKER-USER jump missing:\n%s", strings.Join(lines, "\n"))
 		}
 		sh(t, "iptables -F DOCKER-USER && iptables -A DOCKER-USER -j RETURN")
 		if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "jump:"+dockerChain) {
 			t.Errorf("DOCKER-USER jump not restored: %v", res.Repairs)
 		}
+	})
+
+	t.Run("copies of the INPUT jump left by earlier versions are removed", func(t *testing.T) {
+		sh(t, "for i in $(seq 40); do iptables -A INPUT -m comment --comment "+jumpComment+" -j "+chainName+"; done")
+		if res := mustEnsure(t); len(res.Repairs) != 0 {
+			t.Errorf("a clean-up reported as a repair: %v", res.Repairs)
+		}
+		lines := inputRules(t)
+		if n := countLines(lines, jumpLines("INPUT", jumpComment, chainName)); n != 1 || base(lines)[0] != jumpLine("INPUT", jumpComment, chainName) {
+			t.Errorf("%d copies of the jump:\n%s", n, strings.Join(lines, "\n"))
+		}
+	})
+
+	t.Run("DOCKER-USER: another tool's DROP first is left alone, an ACCEPT is not", func(t *testing.T) {
+		sh(t, "iptables -I DOCKER-USER 1 -s 192.0.2.66/32 -j DROP")
+		if res := mustEnsure(t); len(res.Repairs) != 0 {
+			t.Errorf("moved behind a DROP: %v", res.Repairs)
+		}
+		sh(t, "iptables -I DOCKER-USER 1 -p tcp --dport 2222 -j ACCEPT")
+		if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "jump-order:"+dockerChain) {
+			t.Errorf("not moved ahead of an ACCEPT: %v", res.Repairs)
+		}
+		lines, _ := currentRules(dockerChain)
+		if len(lines) == 0 || base(lines)[0] != jumpLine(dockerChain, jumpComment, chainName) {
+			t.Errorf("DOCKER-USER:\n%s", strings.Join(lines, "\n"))
+		}
+		sh(t, "iptables -D DOCKER-USER -p tcp --dport 2222 -j ACCEPT && iptables -D DOCKER-USER -s 192.0.2.66/32 -j DROP")
 	})
 
 	t.Run("whitelist exempts from bans without opening anything", func(t *testing.T) {
@@ -467,14 +509,15 @@ func TestFirewallIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(skipped) != 2 {
-			t.Errorf("skipped = %v, want the private and the IPv6 address", skipped)
+		// An IPv6 address is blocked where the agent blocks over IPv6.
+		if want := 2 - btoi(IPv6InForce()); len(skipped) != want {
+			t.Errorf("skipped = %v, want %d (the private address, and the IPv6 one without IPv6)", skipped, want)
 		}
 		// The handshake's answer goes out through OUTPUT: blocked.
 		if canConnect() {
 			t.Fatal("egress to the client is not blocked")
 		}
-		sh(t, "iptables -D OUTPUT -m comment --comment "+egressComment+" -j "+egressChainName)
+		sh(t, "iptables -D OUTPUT -m comment --comment "+egressComment+" -j "+egressChainName+" || iptables -D OUTPUT -m comment --comment "+egressComment+altSuffix+" -j "+egressChainName)
 		if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "jump:OUTPUT") || canConnect() {
 			t.Fatalf("OUTPUT jump not restored: %v", res.Repairs)
 		}
@@ -547,6 +590,241 @@ func TestFirewallIntegration(t *testing.T) {
 		})
 	}
 
+	t.Run("IPv6: bans, rules, whitelist and threat feed", func(t *testing.T) {
+		if _, err := SetPortsEgress(nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !IPv6InForce() {
+			t.Fatal("IPv6 not in force")
+		}
+		if !canConnect6() {
+			t.Fatalf("setup: client should connect:\n%s", sh(t, "ip6tables -S"))
+		}
+		ban := func() {
+			t.Helper()
+			if added, err := BanIPOnce(clientIP6); err != nil || !added {
+				t.Fatalf("ban: added=%v err=%v", added, err)
+			}
+			if canConnect6() {
+				t.Fatalf("banned client could connect:\n%s", sh(t, "ip6tables -S"))
+			}
+		}
+		ban()
+		// Its neighbour discovery still works, from an empty cache.
+		sh(t, "ip -6 neigh flush dev veth0; ip netns exec cl ip -6 neigh flush dev veth1")
+		_ = exec.Command("bash", "-c", "ip netns exec cl ping -6 -c1 -W1 "+hostIP6).Run()
+		if n := sh(t, "ip netns exec cl ip -6 neigh show "+hostIP6); !strings.Contains(n, "lladdr") {
+			t.Errorf("a banned host cannot resolve the server's address: %q", n)
+		}
+
+		// ufw ACCEPTs the port ahead of the jump, after a flush.
+		sh(t, "ip6tables -F INPUT && ip6tables -A INPUT -p tcp --dport 8080 -j ACCEPT")
+		if !canConnect6() {
+			t.Fatal("setup: after the flush the client should get through")
+		}
+		if missing, err := NeedsRepair(); err != nil || !missing {
+			t.Errorf("NeedsRepair = %v %v after the IPv6 flush", missing, err)
+		}
+		if res := mustEnsure(t); len(res.Repairs) == 0 || canConnect6() {
+			t.Fatalf("not repaired: %v", res.Repairs)
+		}
+		if res := mustEnsure(t); len(res.Repairs) != 0 {
+			t.Errorf("repaired again with nothing changed: %v", res.Repairs)
+		}
+
+		// A script's chain inserted first, and copies of the agent's jumps
+		// left by earlier versions: moved ahead, one copy of each kept,
+		// the rules jump after the other two, still blocking.
+		sh(t, "ip6tables -N SCRIPT-IN 2>/dev/null; ip6tables -F SCRIPT-IN && ip6tables -A SCRIPT-IN -j RETURN && ip6tables -I INPUT 1 -j SCRIPT-IN")
+		for _, j := range []struct{ comment, target string }{{jumpComment, chainName}, {rulesComment, rulesChainName}} {
+			sh(t, "for i in $(seq 30); do ip6tables -A INPUT -m comment --comment "+j.comment+" -j "+j.target+"; done")
+		}
+		mustEnsure(t)
+		in6, _ := currentRulesOf("ip6tables", "INPUT")
+		main, user := jumpLines("INPUT", jumpComment, chainName), jumpLines("INPUT", rulesComment, rulesChainName)
+		if countLines(in6, main) != 1 || countLines(in6, user) != 1 || firstIndexOf(in6, main) > firstIndexOf(in6, []string{"-A INPUT -j SCRIPT-IN"}) ||
+			firstIndexOf(in6, user) < firstIndexOf(in6, main) {
+			t.Errorf("ip6tables INPUT:\n%s", strings.Join(in6, "\n"))
+		}
+		if canConnect6() {
+			t.Fatal("banned client could connect after the move")
+		}
+		sh(t, "ip6tables -D INPUT -j SCRIPT-IN && ip6tables -F SCRIPT-IN && ip6tables -X SCRIPT-IN")
+
+		SetAllowList([]string{clientIP6})
+		if !canConnect6() {
+			t.Fatal("whitelisted client should connect")
+		}
+		SetAllowList(nil)
+		if canConnect6() {
+			t.Fatal("client should be blocked again")
+		}
+		if err := UnbanIP(clientIP6); err != nil || !canConnect6() {
+			t.Fatalf("client should connect once unbanned: %v", err)
+		}
+		ban()
+		CleanupStaleBans(map[string]bool{}, map[string]bool{})
+		if !canConnect6() {
+			t.Fatal("client should connect after its ban expired")
+		}
+		ApplyBans([]Ban{{IP: clientIP6}, {IP: "198.18.9.9"}})
+		if canConnect6() {
+			t.Fatal("client in the dashboard's bans could connect")
+		}
+		_ = UnbanIP(clientIP6)
+
+		// A rule with an IPv6 source and one without, next to an IPv4 one.
+		fw.Lock()
+		saved := fw.userRules
+		fw.userRules = [][]string{
+			strings.Fields("-s " + clientIP6 + " -p tcp --dport 8080 -j DROP"),
+			strings.Fields("-s 198.18.9.8 -j DROP"),
+			strings.Fields("-p tcp --dport 9999 -j DROP"),
+		}
+		fw.Unlock()
+		mustEnsure(t)
+		if canConnect6() {
+			t.Error("the rule with an IPv6 source does not block")
+		}
+		v4, v6 := sh(t, "iptables -S "+rulesChainName), sh(t, "ip6tables -S "+rulesChainName)
+		if !strings.Contains(v4, "198.18.9.8") || !strings.Contains(v4, "9999") || !strings.Contains(v6, "9999") || strings.Contains(v6, "198.18") {
+			t.Errorf("rules by family:\n%s\n%s", v4, v6)
+		}
+		fw.Lock()
+		fw.userRules = saved
+		fw.Unlock()
+		mustEnsure(t)
+		if !canConnect6() {
+			t.Fatal("client should connect without the rule")
+		}
+
+		if ipset {
+			if n, _, err := ApplyThreatSet([]string{"2a00:77::/64", "198.18.10.0/24"}, nil); err != nil || n != 1 {
+				// The server's own address is in 2a00:77::/64: left out.
+				t.Errorf("threat set: %d entries, %v", n, err)
+			}
+			if _, _, err := ApplyThreatSet([]string{clientIP6 + "/128", "198.18.10.0/24"}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if canConnect6() {
+				t.Fatal("client in the threat feed could connect")
+			}
+			ClearThreatSet()
+			if !canConnect6() {
+				t.Fatal("client should connect after the feed is cleared")
+			}
+			ban()
+			sh(t, "ip6tables -F "+chainName+" && ipset destroy "+banSet6Name)
+			if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "set:"+banSet6Name) || canConnect6() {
+				t.Errorf("destroyed IPv6 ban set not recreated: %v", res.Repairs)
+			}
+		}
+	})
+
+	t.Run("IPv6: web blocks, egress blocks, countries and the SSH exemption", func(t *testing.T) {
+		_ = UnbanIP(clientIP6)
+		if _, err := SetPortsEgress(nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !canConnect6() {
+			t.Fatalf("setup: client should connect:\n%s", sh(t, "ip6tables -S"))
+		}
+
+		// A blocked bot loses the web ports over IPv6, and only them.
+		web, err := net.Listen("tcp", "["+hostIP6+"]:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer web.Close()
+		canWeb6 := func() bool {
+			return exec.Command("bash", "-c",
+				fmt.Sprintf("ip netns exec cl timeout 2 bash -c 'exec 3<>/dev/tcp/%s/80'", hostIP6)).Run() == nil
+		}
+		if !canWeb6() {
+			t.Fatal("setup: the client should reach port 80 over IPv6")
+		}
+		if err := WebBlock(clientIP6, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if canWeb6() || !canConnect6() {
+			t.Fatalf("IPv6 web block: web %v, other port %v\n%s", canWeb6(), canConnect6(), sh(t, "ip6tables -S "+portsChainName))
+		}
+		if res := mustEnsure(t); len(res.Repairs) != 0 {
+			t.Errorf("repairs with nothing wrong: %v", res.Repairs)
+		}
+		if n := ExpireWebBlocks(time.Now().Add(2 * time.Hour)); n != 1 || !canWeb6() {
+			t.Errorf("IPv6 web block not lifted at its end (%d)", n)
+		}
+
+		// Egress: the handshake's answer goes out through OUTPUT.
+		if skipped, err := SetPortsEgress(nil, []string{clientIP6}); err != nil || len(skipped) != 0 {
+			t.Fatalf("IPv6 egress block: %v %v", skipped, err)
+		}
+		if _, egress := PortsEgress(); len(egress) != 1 || canConnect6() {
+			t.Fatalf("IPv6 egress not blocked (%v):\n%s", egress, sh(t, "ip6tables -S"))
+		}
+		sh(t, "ip6tables -D OUTPUT -m comment --comment "+egressComment+" -j "+egressChainName+" || ip6tables -D OUTPUT -m comment --comment "+egressComment+altSuffix+" -j "+egressChainName)
+		if res := mustEnsure(t); !strings.Contains(strings.Join(res.Repairs, ","), "jump:ip6tables:OUTPUT") || canConnect6() {
+			t.Fatalf("IPv6 OUTPUT jump not restored: %v", res.Repairs)
+		}
+		SetAllowList([]string{clientIP6})
+		if _, egress := PortsEgress(); len(egress) != 0 || !canConnect6() {
+			t.Fatalf("allow-listed IPv6 address still blocked: %v", egress)
+		}
+		SetAllowList(nil)
+		if _, err := SetPortsEgress(nil, nil); err != nil || !canConnect6() {
+			t.Fatalf("IPv6 egress block not lifted: %v", err)
+		}
+
+		// A block for everyone spares the SSH addresses the agent protects.
+		fw.Lock()
+		saved := fw.userRules
+		fw.userRules = [][]string{strings.Fields("-p tcp --dport 8080 -j DROP")}
+		fw.Unlock()
+		SetRuleExempt(func() []string { return []string{clientIP6} })
+		mustEnsure(t)
+		if !canConnect6() {
+			t.Error("a block for everyone cut an SSH address off over IPv6")
+		}
+		SetRuleExempt(nil)
+		mustEnsure(t)
+		if canConnect6() {
+			t.Error("a block for everyone does not block over IPv6")
+		}
+		fw.Lock()
+		fw.userRules = saved
+		fw.Unlock()
+		mustEnsure(t)
+
+		if !ipset {
+			return
+		}
+		gb := NewGeoBlocker(func(string) ([]string, error) { return []string{"198.18.0.0/24", "2a00:77::/64"}, nil }, "")
+		gb.SetExempt(func() []string { return []string{clientIP6} })
+		gb.ApplyCountryBlocks([]string{"YY"})
+		if !strings.Contains(sh(t, "ipset list -n"), ipsetSetName("YY")+"6") {
+			t.Fatal("no IPv6 country set")
+		}
+		if !canConnect6() {
+			t.Fatal("a client with a session open when the country was blocked lost it over IPv6")
+		}
+		gb.SetExempt(nil)
+		gb.Reload()
+		gb.ApplyCountryBlocks([]string{"YY"})
+		if canConnect6() {
+			t.Fatalf("IPv6 client of a blocked country could connect:\n%s", sh(t, "ip6tables -S "+chainName))
+		}
+		SetAllowList([]string{clientIP6})
+		if !canConnect6() {
+			t.Fatal("an allow-listed IPv6 client was blocked by its country")
+		}
+		SetAllowList(nil)
+		gb.ApplyCountryBlocks(nil)
+		if strings.Contains(sh(t, "ipset list -n"), ipsetSetName("YY")) || !canConnect6() {
+			t.Fatal("country sets left after the country was unblocked")
+		}
+	})
+
 	t.Run("uninstall removes everything InfraFence created, only that", func(t *testing.T) {
 		RemoveAll()
 		all := sh(t, "iptables -S")
@@ -570,4 +848,11 @@ func TestFirewallIntegration(t *testing.T) {
 			}
 		}
 	})
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

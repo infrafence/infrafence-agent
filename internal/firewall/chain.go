@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,17 +56,22 @@ type fwState struct {
 	// not in the ipset yet.
 	restored    bool
 	threat      []string // threat-feed CIDRs; nil when not blocking
+	threat6     []string // the IPv6 ones
 	geo         map[string][]string
 	userRules   [][]string // iptables args of dashboard rules, in order
 	closedPorts []int      // TCP ports closed to public sources
 	egress      []string   // IPv4 addresses the host may not reach
 	// Addresses kept off the web ports and until when (webblock.go): the
-	// rules are added with the first one, and the set made then.
-	webBlocks        map[string]time.Time
-	webBlockUsed     bool
-	webBlockSet      bool
-	webBlockFailedAt time.Time
-	legacyDone       bool
+	// rules are added with the first one, and the set made then; the same
+	// for IPv6 addresses (the fields ending in 6).
+	webBlocks         map[string]time.Time
+	webBlockUsed      bool
+	webBlockSet       bool
+	webBlockFailedAt  time.Time
+	webBlockUsed6     bool
+	webBlockSet6      bool
+	webBlock6FailedAt time.Time
+	legacyDone        bool
 
 	// What the chains looked like right after our last rebuild, as iptables
 	// prints them (it normalizes, e.g. adds /32 and -m tcp), and the desired
@@ -89,6 +95,12 @@ type fwState struct {
 	v6Applied   []string
 	v6FailedKey string
 	v6InForce   bool
+
+	// INFRAFENCE and INFRAFENCE-RULES over IPv6 (main6.go).
+	main6 main6State
+	// ruleExempt: the addresses of SetRuleExempt, read at the start of
+	// the current Ensure.
+	ruleExempt []string
 
 	// The raw-table early drop (raw.go): wanted (SetEarlyDrop), and the
 	// chain as last applied, like the filter chains. A desired state
@@ -208,12 +220,7 @@ func (s *fwState) desiredRules(ipset bool) (main []string, user []string) {
 		if s.threat != nil {
 			main = append(main, fmt.Sprintf("-A %s -m set --match-set %s src -j DROP", chainName, threatSetName))
 		}
-		var geo []string
-		for set := range s.geo {
-			geo = append(geo, set)
-		}
-		sort.Strings(geo)
-		for _, set := range geo {
+		for _, set := range s.geoSets("inet") {
 			main = append(main, fmt.Sprintf("-A %s -m set --match-set %s src -j DROP", chainName, set))
 		}
 	} else {
@@ -233,9 +240,23 @@ func (s *fwState) desiredRules(ipset bool) (main []string, user []string) {
 		}
 	}
 	for _, r := range s.userRules {
-		user = append(user, "-A "+rulesChainName+" "+strings.Join(r, " "))
+		if r = unmapped(r); ruleIs4(r) && safeArgs(r) {
+			user = append(user, "-A "+rulesChainName+" "+strings.Join(r, " "))
+		}
 	}
 	return main, user
+}
+
+// geoSets returns the country sets of family ("inet" or "inet6"), sorted.
+func (s *fwState) geoSets(family string) []string {
+	var geo []string
+	for set := range s.geo {
+		if setFamily(set) == family {
+			geo = append(geo, set)
+		}
+	}
+	sort.Strings(geo)
+	return geo
 }
 
 func subJumps() []string {
@@ -519,9 +540,11 @@ func (s *fwState) syncChains(ipset bool) (repaired []string, err error) {
 	return repaired, nil
 }
 
-func chainsKey(want map[string][]string) string {
+func chainsKey(want map[string][]string) string { return chainsKeyOf(ourChains, want) }
+
+func chainsKeyOf(chains []string, want map[string][]string) string {
 	var b strings.Builder
-	for _, c := range ourChains {
+	for _, c := range chains {
 		b.WriteString(strings.Join(want[c], "\n"))
 		b.WriteString("\n--\n")
 	}
@@ -530,19 +553,25 @@ func chainsKey(want map[string][]string) string {
 
 // restoreChains replaces the contents of our chains in one iptables-restore.
 func restoreChains(want map[string][]string) error {
+	return restoreChainsWith("iptables-restore", ourChains, want)
+}
+
+// restoreChainsWith is restoreChains for iptables-restore or
+// ip6tables-restore.
+func restoreChainsWith(bin string, chains []string, want map[string][]string) error {
 	var b strings.Builder
 	b.WriteString("*filter\n")
-	for _, c := range ourChains {
+	for _, c := range chains {
 		fmt.Fprintf(&b, ":%s - [0:0]\n", c)
 	}
-	for _, c := range ourChains {
+	for _, c := range chains {
 		for _, l := range want[c] {
 			b.WriteString(l + "\n")
 		}
 	}
 	b.WriteString("COMMIT\n")
-	if out, err := runStdin(b.String(), "iptables-restore", "--noflush"); err != nil {
-		return fmt.Errorf("iptables-restore: %s (%w)", out, err)
+	if out, err := runStdin(b.String(), bin, "--noflush"); err != nil {
+		return fmt.Errorf("%s: %s (%w)", bin, out, err)
 	}
 	return nil
 }
@@ -593,6 +622,117 @@ func jumpLine(chain, comment, target string) string {
 	return "-A " + chain + " " + strings.Join(jumpArgs(comment, target), " ")
 }
 
+// Each of the agent's jumps carries one of two comments, comment or
+// comment+altSuffix ("infrafence", "infrafence-b"): a jump is moved by
+// inserting it under the comment its copies do not have, then deleting the
+// copies under the other one by their exact rule (iptables -D with the
+// rule). Never by number: another tool inserting at position 1 between the
+// listing and the delete shifts the numbers, and a delete by number then
+// removed that tool's rule (or a customer's) and left the agent's old copy
+// in place, a copy more at each such race (40 to 58 copies of the jump in
+// INPUT were seen on hosts where a script re-inserts its chain every
+// minute).
+const altSuffix = "-b"
+
+// otherComment is the comment the jump moves to from comment.
+func otherComment(comment string) string {
+	if base, ok := strings.CutSuffix(comment, altSuffix); ok {
+		return base
+	}
+	return comment + altSuffix
+}
+
+// jumpComments are both comments of a jump whose base comment is comment.
+func jumpComments(comment string) []string {
+	return []string{comment, comment + altSuffix}
+}
+
+// jumpLines are the agent's jump from chain to target under each comment.
+func jumpLines(chain, comment, target string) []string {
+	var out []string
+	for _, c := range jumpComments(comment) {
+		out = append(out, jumpLine(chain, c, target))
+	}
+	return out
+}
+
+// maxJumpDeletes bounds the deletes of one comment's copies (a jump
+// duplicated by earlier versions is cleaned up in one go).
+const maxJumpDeletes = 500
+
+// placeJump puts the agent's jump from chain to target at the top of chain
+// and leaves exactly one copy of it there (placeJumpAt position 1).
+func placeJump(bin string, table []string, chain, comment, target string, lines []string) (deleted int, err error) {
+	return placeJumpAt(bin, table, chain, comment, target, lines, 1)
+}
+
+// placeJumpAt puts the agent's jump from chain to target at position pos
+// (counted from 1, as iptables -I does) and leaves exactly one copy of it.
+// lines is chain as just listed.
+// With no copy, it is inserted at position 1 under the base comment.
+// Otherwise it is inserted at position 1 under the comment of none of the
+// copies, then every copy under the other comment is deleted by its exact
+// rule: there is never a moment without the jump. When copies exist under
+// both comments (an interrupted move), those of the comment found lower
+// in the chain go first. Returns the copies deleted. pos is the only
+// number used, for the insert: another tool inserting meanwhile can put
+// the jump one place off, never delete a rule or leave a copy behind; the
+// next check moves it again if it must.
+func placeJumpAt(bin string, table []string, chain, comment, target string, lines []string, pos int) (deleted int, err error) {
+	count := map[string]int{}
+	first := map[string]int{}
+	for i, l := range lines {
+		for _, c := range jumpComments(comment) {
+			if l == jumpLine(chain, c, target) {
+				if count[c] == 0 {
+					first[c] = i
+				}
+				count[c]++
+			}
+		}
+	}
+	del := func(c string) {
+		args := append(append(append([]string{}, table...), "-D", chain), jumpArgs(c, target)...)
+		for range maxJumpDeletes {
+			if _, err := run(bin, args...); err != nil {
+				return // no copy left (or iptables refused: retried at the next Ensure)
+			}
+			deleted++
+		}
+	}
+	base, alt := comment, comment+altSuffix
+	cur := ""
+	switch {
+	case count[base] > 0 && count[alt] > 0:
+		lower := base
+		if first[alt] > first[base] {
+			lower = alt
+		}
+		del(lower)
+		cur = otherComment(lower)
+	case count[base] > 0:
+		cur = base
+	case count[alt] > 0:
+		cur = alt
+	}
+	use := base
+	if cur != "" {
+		use = otherComment(cur)
+	}
+	if count[base] > 0 && count[alt] > 0 {
+		// The copies deleted first may have been above pos.
+		pos = max(1, pos-count[otherComment(cur)])
+	}
+	insert := append(append(append([]string{}, table...), "-I", chain, strconv.Itoa(pos)), jumpArgs(use, target)...)
+	if out, err := run(bin, insert...); err != nil {
+		return deleted, fmt.Errorf("insert %s jump: %s (%w)", chain, out, err)
+	}
+	if cur != "" {
+		del(cur)
+	}
+	return deleted, nil
+}
+
 // ensureInputJumps keeps the INFRAFENCE jump ahead of the first rule that can
 // ACCEPT, and the INFRAFENCE-RULES jump right after it.
 func ensureInputJumps() (repaired []string, err error) {
@@ -600,13 +740,13 @@ func ensureInputJumps() (repaired []string, err error) {
 	if err != nil {
 		return nil, err
 	}
-	main := jumpLine("INPUT", jumpComment, chainName)
+	main := jumpLines("INPUT", jumpComment, chainName)
 
 	if _, err := run("iptables", append([]string{"-C", "INPUT"}, jumpArgs(rulesComment, rulesChainName)...)...); err != nil {
 		lines, _ := currentRules("INPUT")
 		pos := 1
 		for i, l := range lines {
-			if l == main {
+			if slices.Contains(main, l) {
 				pos = i + 2
 				break
 			}
@@ -645,27 +785,51 @@ func ensureJumpAheadIn(bin, table, chain, comment, target string) (repaired []st
 	if !ok {
 		return nil, fmt.Errorf("cannot list %s", chain)
 	}
-	insert := append(append(append([]string{}, t...), "-I", chain, "1"), jumpArgs(comment, target)...)
-	ours, firstAccept := jumpPosition(lines, jumpLine(chain, comment, target))
+	jumps := jumpLines(chain, comment, target)
+	ours, firstAccept := jumpPosition(lines, jumps...)
 	switch {
 	case ours < 0:
-		if out, err := run(bin, insert...); err != nil {
-			return nil, fmt.Errorf("insert %s jump: %s (%w)", chain, out, err)
+		if _, err := placeJump(bin, t, chain, comment, target, lines); err != nil {
+			return nil, err
 		}
 		repaired = append(repaired, "jump:"+prefix+chain)
 	case firstAccept >= 0 && ours > firstAccept:
-		// Insert the new jump first, then delete the old one by number, so
-		// there is never a moment without it.
-		if out, err := run(bin, insert...); err != nil {
-			return nil, fmt.Errorf("move %s jump: %s (%w)", chain, out, err)
+		deleted, err := placeJump(bin, t, chain, comment, target, lines)
+		if err != nil {
+			return nil, fmt.Errorf("move: %w", err)
 		}
-		if out, err := run(bin, append(append([]string{}, t...), "-D", chain, strconv.Itoa(ours+2))...); err != nil {
-			return nil, fmt.Errorf("remove old %s jump: %s (%w)", chain, out, err)
-		}
+		logExtraJumps(bin, table, chain, deleted-1)
 		repaired = append(repaired, "jump-order:"+prefix+chain)
 		noteAhead("jump-order:"+prefix+chain, acceptersAhead(lines[firstAccept:ours]))
+	case countLines(lines, jumps) > 1:
+		// In place, but with copies further down (left by earlier
+		// versions): one copy kept, not a repair of another tool's doing.
+		deleted, err := placeJump(bin, t, chain, comment, target, lines)
+		if err != nil {
+			return nil, err
+		}
+		logExtraJumps(bin, table, chain, deleted-1)
 	}
 	return repaired, nil
+}
+
+// countLines counts the lines that are one of want.
+func countLines(lines, want []string) int {
+	n := 0
+	for _, l := range lines {
+		if slices.Contains(want, l) {
+			n++
+		}
+	}
+	return n
+}
+
+// logExtraJumps logs the copies of the agent's jump removed beyond the one
+// a move replaces.
+func logExtraJumps(bin, table, chain string, extra int) {
+	if extra > 0 {
+		log.Printf("[firewall] removed %d extra copies of the agent's jump in %s %s %s", extra, bin, table, chain)
+	}
 }
 
 // jumpTarget returns the chain or target a rule jumps to ("" for none).
@@ -707,12 +871,13 @@ func noteAhead(repair, target string) {
 	fw.ahead[repair] = target
 }
 
-// jumpPosition returns the index of jump in lines and of the first rule
-// that can ACCEPT, -1 for none.
-func jumpPosition(lines []string, jump string) (ours, firstAccept int) {
+// jumpPosition returns the index in lines of the first of jumps (the
+// agent's jump under either comment) and of the first rule that can
+// ACCEPT, -1 for none.
+func jumpPosition(lines []string, jumps ...string) (ours, firstAccept int) {
 	ours, firstAccept = -1, -1
 	for i, l := range lines {
-		if l == jump && ours < 0 {
+		if ours < 0 && slices.Contains(jumps, l) {
 			ours = i
 		}
 		if firstAccept < 0 && mayAccept(l) {
@@ -728,31 +893,75 @@ func ensureDockerJump() (repaired []string) {
 	return ensureFirstJump("iptables", dockerChain, jumpComment, chainName)
 }
 
-// ensureFirstJump keeps a jump to target as the first rule of chain, when
-// chain exists.
+// ensureFirstJump keeps a jump to target in chain, when chain exists, ahead
+// of the first rule there that can let traffic past the agent: an ACCEPT,
+// a RETURN (DOCKER-USER is jumped to from FORWARD, whose next rules are
+// Docker's own, which accept it) or a jump to a chain not known to only
+// drop. Another tool's DROP rules (CrowdSec's or fail2ban's, a customer's)
+// may come first: the jump above them protects nothing more, and requiring
+// it first made the agent and a tool that keeps its own rule first move
+// them back and forth, a restore reported every minute. A move notes what
+// was ahead (noteAhead), as for INPUT.
 func ensureFirstJump(bin, chain, comment, target string) (repaired []string) {
 	lines, ok := currentRulesOf(bin, chain)
 	if !ok {
 		return nil // no Docker (yet)
 	}
-	jump := jumpLine(chain, comment, target)
-	if len(lines) > 0 && lines[0] == jump {
-		return nil
+	prefix := ""
+	if bin != "iptables" {
+		prefix = bin + ":"
 	}
-	// Present but not first: remove it before re-inserting at the top.
-	for i := len(lines) - 1; i >= 0; i-- {
-		if lines[i] == jump {
-			_, _ = run(bin, "-D", chain, strconv.Itoa(i+1))
+	jumps := jumpLines(chain, comment, target)
+	ours, firstPass := -1, -1
+	for i, l := range lines {
+		if ours < 0 && slices.Contains(jumps, l) {
+			ours = i
+		}
+		if firstPass < 0 && passesUserChain(l) {
+			firstPass = i
 		}
 	}
-	if out, err := run(bin, append([]string{"-I", chain, "1"}, jumpArgs(comment, target)...)...); err != nil {
-		log.Printf("[firewall] insert %s %s jump: %s (%v)", bin, chain, out, err)
-		return nil
+	switch {
+	case ours < 0:
+		if _, err := placeJump(bin, nil, chain, comment, target, lines); err != nil {
+			log.Printf("[firewall] %s %s: %v", bin, chain, err)
+			return nil
+		}
+		return []string{"jump:" + prefix + chain}
+	case firstPass >= 0 && ours > firstPass:
+		deleted, err := placeJump(bin, nil, chain, comment, target, lines)
+		if err != nil {
+			log.Printf("[firewall] %s %s: move: %v", bin, chain, err)
+			return nil
+		}
+		logExtraJumps(bin, "filter", chain, deleted-1)
+		var ahead []string
+		for _, l := range lines[firstPass:ours] {
+			if passesUserChain(l) {
+				t := jumpTarget(l)
+				if t == "" {
+					t = "?"
+				}
+				ahead = append(ahead, t)
+			}
+		}
+		noteAhead("jump-order:"+prefix+chain, strings.Join(ahead, ","))
+		return []string{"jump-order:" + prefix + chain}
+	case countLines(lines, jumps) > 1:
+		deleted, err := placeJump(bin, nil, chain, comment, target, lines)
+		if err != nil {
+			log.Printf("[firewall] %s %s: %v", bin, chain, err)
+			return nil
+		}
+		logExtraJumps(bin, "filter", chain, deleted-1)
 	}
-	if bin != "iptables" {
-		return []string{"jump:" + bin + ":" + chain}
-	}
-	return []string{"jump:" + chain}
+	return nil
+}
+
+// passesUserChain reports whether a rule of a chain jumped to from a
+// built-in one (DOCKER-USER) can let traffic past the rules after it.
+func passesUserChain(line string) bool {
+	return mayAccept(line) || jumpTarget(line) == "RETURN"
 }
 
 // migrateLegacy removes rules that earlier versions put straight into INPUT
@@ -766,8 +975,11 @@ func migrateLegacy() {
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := lines[i]
-		if strings.Contains(l, "--match-set infrafence-") && strings.HasSuffix(l, "-j DROP") {
-			if out, err := run("iptables", "-D", "INPUT", strconv.Itoa(i+1)); err != nil {
+		// Deleted by its exact rule, not its number (another tool may
+		// insert meanwhile); such a rule never has a quoted value.
+		spec, ok := strings.CutPrefix(l, "-A INPUT ")
+		if ok && !strings.ContainsAny(spec, `"'`) && strings.Contains(l, "--match-set infrafence-") && strings.HasSuffix(l, "-j DROP") {
+			if out, err := run("iptables", append([]string{"-D", "INPUT"}, strings.Fields(spec)...)...); err != nil {
 				log.Printf("[firewall] migrate: could not remove legacy rule %q: %s", l, out)
 			} else {
 				log.Printf("[firewall] migrate: moved legacy rule into %s chain: %s", chainName, l)
@@ -801,8 +1013,10 @@ type EnsureResult struct {
 // Ensure makes the host's firewall match the agent's state. Safe to call
 // often: it only changes what is missing or wrong.
 func Ensure() (res EnsureResult, err error) {
+	exempt := ruleExemptSnapshot()
 	fw.Lock()
 	defer fw.Unlock()
+	fw.ruleExempt = exempt
 	res = EnsureResult{First: !fw.initialized}
 	if fw.disabled {
 		return res, nil
@@ -850,9 +1064,10 @@ func Ensure() (res EnsureResult, err error) {
 	}
 	res.Repairs = append(res.Repairs, ensureDockerJump()...)
 	res.Repairs = append(res.Repairs, fw.ensureRaw(ipset)...)
-	res.Repairs = append(res.Repairs, fw.ensurePorts6()...)
+	res.Repairs = append(res.Repairs, fw.ensurePorts6(ipset && !fw.main6.perIP)...)
+	res.Repairs = append(res.Repairs, fw.ensureMain6(ipset)...)
 	// Only now, and only what is in force in nf_tables.
-	res.Repairs = append(res.Repairs, removeStaleLegacy(peErr == nil, fw.v6InForce, false)...)
+	res.Repairs = append(res.Repairs, removeStaleLegacy(peErr == nil, fw.v6InForce, fw.main6.inForce, false)...)
 	fw.initialized = true
 	return res, peErr
 }
@@ -862,7 +1077,8 @@ func Ensure() (res EnsureResult, err error) {
 //
 // NeedsRepair reports whether the INPUT jump to the INFRAFENCE chain is
 // gone or no longer ahead of the first rule that can ACCEPT (a banned
-// address would pass behind it), with a single "iptables -S INPUT": cheap
+// address would pass behind it), with one "iptables -S INPUT" (and one of
+// ip6tables where the agent blocks over IPv6): cheap
 // enough for the guard to ask every few seconds, so the bans are back within
 // seconds of a firewall rebuild (csf -r, a ufw or firewalld reload,
 // iptables-restore) instead of at the next full Ensure. An error (iptables
@@ -870,14 +1086,22 @@ func Ensure() (res EnsureResult, err error) {
 // while switched off.
 func NeedsRepair() (bool, error) {
 	fw.Lock()
-	skip := !fw.initialized || fw.disabled
+	skip, v6 := !fw.initialized || fw.disabled, fw.main6.inForce
 	fw.Unlock()
 	if skip {
 		return false, nil
 	}
-	out, err := run("iptables", "-S", "INPUT")
+	if missing, err := jumpBehind("iptables"); missing || err != nil || !v6 {
+		return missing, err
+	}
+	return jumpBehind("ip6tables")
+}
+
+// jumpBehind is NeedsRepair for iptables or ip6tables.
+func jumpBehind(bin string) (bool, error) {
+	out, err := run(bin, "-S", "INPUT")
 	if err != nil {
-		return false, fmt.Errorf("iptables -S INPUT: %s (%w)", out, err)
+		return false, fmt.Errorf("%s -S INPUT: %s (%w)", bin, out, err)
 	}
 	var lines []string
 	for _, l := range strings.Split(out, "\n") {
@@ -885,7 +1109,7 @@ func NeedsRepair() (bool, error) {
 			lines = append(lines, strings.TrimSpace(l))
 		}
 	}
-	ours, firstAccept := jumpPosition(lines, jumpLine("INPUT", jumpComment, chainName))
+	ours, firstAccept := jumpPosition(lines, jumpLines("INPUT", jumpComment, chainName)...)
 	return ours < 0 || (firstAccept >= 0 && ours > firstAccept), nil
 }
 
@@ -899,7 +1123,8 @@ func SetAllowList(entries []string) {
 	if changed {
 		kept := fw.egress[:0:0]
 		for _, ip := range fw.egress {
-			if reason := fw.egressRefusal(ip); reason != "" {
+			// (Not one refused only because IPv6 is not in force now.)
+			if reason := fw.egressRefusal(ip); reason != "" && reason != "ipv6_unsupported" {
 				log.Printf("[firewall] egress block to %s lifted: %s", ip, reason)
 				continue
 			}
@@ -963,10 +1188,12 @@ func (s *fwState) resetSnapshotsLocked() {
 	s.lastDesired, s.applied = "", nil
 	s.peFailedKey, s.peInForce = "", false
 	s.v6Desired, s.v6Applied, s.v6FailedKey, s.v6InForce = "", nil, "", false
+	s.main6 = main6State{}
 	s.rawDesired, s.rawApplied, s.rawFailedKey, s.rawInForce = "", nil, "", false
 	s.legacyDone = true
 	clear(s.webBlocks)
 	s.webBlockUsed, s.webBlockSet, s.webBlockFailedAt = false, false, time.Time{}
+	s.webBlockUsed6, s.webBlockSet6, s.webBlock6FailedAt = false, false, time.Time{}
 }
 
 // RestoreAllowList sets the allow list saved before a restart, before Init,
@@ -983,8 +1210,11 @@ func RestoreAllowList(entries []string) {
 func RemoveAll() []string {
 	done := removeChainsOf("iptables")
 	migrateLegacy()
+	if hasIp6tables() {
+		done = append(done, removeMain6Of("ip6tables")...)
+	}
 	done = append(done, removePorts6()...)
-	done = append(done, removeStaleLegacy(true, true, true)...)
+	done = append(done, removeStaleLegacy(true, true, true, true)...)
 	if HasIpset() {
 		if out, err := run("ipset", "list", "-n"); err == nil {
 			for _, n := range strings.Fields(out) {
@@ -1013,11 +1243,13 @@ func removeChainsOf(bin string) []string {
 		{dockerChain, jumpComment, chainName},
 		{"OUTPUT", egressComment, egressChainName},
 	} {
-		for {
-			if _, err := run(bin, append([]string{"-D", c.chain}, jumpArgs(c.comment, c.target)...)...); err != nil {
-				break
+		for _, comment := range jumpComments(c.comment) {
+			for range maxJumpDeletes {
+				if _, err := run(bin, append([]string{"-D", c.chain}, jumpArgs(comment, c.target)...)...); err != nil {
+					break
+				}
+				done = append(done, "jump:"+prefix+c.chain+"->"+c.target)
 			}
-			done = append(done, "jump:"+prefix+c.chain+"->"+c.target)
 		}
 	}
 	// Flush all first: INFRAFENCE jumps to the ports and egress chains.
@@ -1040,6 +1272,10 @@ var (
 	legacyTables6 = "/proc/net/ip6_tables_names"
 )
 
+// legacyKeptLogged: the rules kept in the legacy backend for Docker were
+// logged (once a run: Ensure looks every minute). Read with fw locked.
+var legacyKeptLogged bool
+
 // removeStaleLegacy removes the agent's chains from the legacy backend
 // when iptables (ip6tables for IPv6) is now the nf_tables one: on Fedora
 // "dnf install iptables" gives iptables-legacy, and CSF's installer
@@ -1048,15 +1284,15 @@ var (
 // stale: it keeps closed ports and dashboard rules that were changed since,
 // and its references keep the sets from being destroyed. Only ever the
 // agent's own jumps and chains, and only where the nf_tables copy is in
-// force (v4, v6: false while its rules were refused there, so the legacy
+// force (v4, ports6, main6: false while its rules were refused there, so the legacy
 // copy stays the one that works). Left alone while Docker's DOCKER-USER
 // chain is only in legacy (Docker still runs on that backend until it
 // restarts): there the legacy jump is what protects published ports;
 // uninstall removes them all the same. Nothing when the legacy filter table is not loaded (listing it would load
 // it).
-func removeStaleLegacy(v4, v6, uninstall bool) []string {
+func removeStaleLegacy(v4, ports6, main6, uninstall bool) []string {
 	v4 = v4 && tableLoaded(legacyTables4, "filter")
-	v6 = v6 && tableLoaded(legacyTables6, "filter")
+	v6 := (ports6 || main6) && tableLoaded(legacyTables6, "filter")
 	if !v4 && !v6 {
 		return nil
 	}
@@ -1078,21 +1314,37 @@ func removeStaleLegacy(v4, v6, uninstall bool) []string {
 			return false
 		}
 		_, nftDocker := currentRulesOf(bin, dockerChain)
-		return !nftDocker && strings.Contains(legacyRules, jumpLine(dockerChain, comment, target))
+		if nftDocker {
+			return false
+		}
+		for _, j := range jumpLines(dockerChain, comment, target) {
+			if strings.Contains(legacyRules, j) {
+				return true
+			}
+		}
+		return false
 	}
 	var done []string
 	if v4 && isNft("iptables") {
 		if out := legacy("iptables-legacy"); out != "" {
 			if dockerOnLegacy("iptables", out, jumpComment, chainName) {
-				log.Printf("[firewall] the agent's rules are also in the iptables-legacy backend, kept while Docker uses it")
+				if !legacyKeptLogged {
+					legacyKeptLogged = true
+					log.Printf("[firewall] the agent's rules are also in the iptables-legacy backend, kept while Docker uses it")
+				}
 			} else {
 				done = append(done, removeChainsOf("iptables-legacy")...)
 			}
 		}
 	}
 	if v6 && isNft("ip6tables") {
-		if out := legacy("ip6tables-legacy"); out != "" && !dockerOnLegacy("ip6tables", out, ports6Comment, portsChainName) {
-			done = append(done, removePorts6Of("ip6tables-legacy")...)
+		if out := legacy("ip6tables-legacy"); out != "" {
+			if main6 && !dockerOnLegacy("ip6tables", out, jumpComment, chainName) {
+				done = append(done, removeMain6Of("ip6tables-legacy")...)
+			}
+			if ports6 && !dockerOnLegacy("ip6tables", out, ports6Comment, portsChainName) {
+				done = append(done, removePorts6Of("ip6tables-legacy")...)
+			}
 		}
 	}
 	if len(done) > 0 {

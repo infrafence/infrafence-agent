@@ -72,7 +72,7 @@ var fwNow = time.Now
 func noteEgressEvent(e api.EventRequest) {
 	switch {
 	case e.Type == "egress_threat_match" || e.Type == "dns_threat_answer":
-		if ip := normIPv4(e.SourceIP); ip != "" {
+		if ip := normIP(e.SourceIP); ip != "" {
 			noteAddr(flagged, ip, maxFlagged)
 		}
 	case e.Type == "ssh_session" || e.Type == "system_audit" && e.Details["operation"] == "ssh_login":
@@ -221,7 +221,7 @@ func loadFirewallState() {
 	}
 	memoMu.Lock()
 	for ip, t := range st.Flagged {
-		if p := normIPv4(ip); p != "" {
+		if p := normIP(ip); p != "" {
 			flagged[p] = t
 		}
 	}
@@ -243,7 +243,7 @@ func loadFirewallState() {
 		fwAppliedPorts[p] = true
 	}
 	for _, ip := range st.EgressBlocked {
-		if n := normIPv4(ip); n != "" {
+		if n := normIP(ip); n != "" {
 			fwAppliedEgress[n] = true
 		}
 	}

@@ -505,6 +505,22 @@ func (w *MailWatcher) processLine(line string) {
 	w.recordAttempt(ip, reason, details)
 }
 
+// mailCriticalAttempts is the number of failed logins from one address, in
+// the watcher's window, from which a mail_brute_force event is critical:
+// below it a failure (a customer with a wrong password) is a warning. The
+// dashboard applies the same limit to the events it receives. Bans do not
+// depend on it: they follow the watcher's threshold.
+const mailCriticalAttempts = 5
+
+// mailSeverity is the severity of a mail event, attempts the failures from
+// its address in the window, this one included.
+func mailSeverity(reason string, attempts int) string {
+	if reason == "mail_brute_force" && attempts >= mailCriticalAttempts {
+		return "critical"
+	}
+	return "warning"
+}
+
 // recordAttempt counts a failure from ip and reports it with details (the
 // fields of the log line, plus attempts: the failures from ip in the
 // window, this one included).
@@ -536,7 +552,7 @@ func (w *MailWatcher) recordAttempt(ip, reason string, details map[string]string
 					d := maps.Clone(details)
 					d["reason"] = banReason
 					d["attempts"] = "1"
-					go w.onEvent(ip, reason, "critical", d)
+					go w.onEvent(ip, reason, mailSeverity(reason, 1), d)
 				}
 			} else {
 				go w.onBan(ip, banReason, 1)
@@ -561,10 +577,7 @@ func (w *MailWatcher) recordAttempt(ip, reason string, details map[string]string
 
 	// Report event for monitor mode or event tracking
 	if w.onEvent != nil {
-		severity := "warning"
-		if reason == "mail_brute_force" {
-			severity = "critical"
-		}
+		severity := mailSeverity(reason, count)
 		d := maps.Clone(details)
 		if d == nil {
 			d = map[string]string{}

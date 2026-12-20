@@ -60,26 +60,22 @@ func (b bootSet) args() []string {
 }
 
 // bootSetFor gives a set the type and size the agent creates it with: the
-// ban, egress and web block sets are hash:ip (createIpsetHashIP), every other one
+// ban, egress and web block sets (each family) are hash:ip (createIpsetHashIP), every other one
 // hash:net (createIpsetHashNet; replaceNetSet swaps in a larger one when
-// it needs more room), all of family inet like every set the agent makes.
+// it needs more room).
 func bootSetFor(name string) bootSet {
-	b := bootSet{name: name, typ: "hash:net", family: "inet", maxelem: netSetMax(0)}
-	if name == banSetName || name == egressSetName || name == webBlockSetName {
+	b := bootSet{name: name, typ: "hash:net", family: setFamily(name), maxelem: netSetMax(0)}
+	switch name {
+	case banSetName, banSet6Name, egressSetName, egressSet6Name, webBlockSetName, webBlockSet6Name:
 		b.typ, b.maxelem = "hash:ip", 65536
 	}
 	return b
 }
 
-// savedSets returns the agent's sets the saved IPv4 rulesets reference,
-// by name. The agent's IPv6 rules use no set (an inet set would not load
-// in ip6tables-restore anyway), so IPv6 files are not read for sets.
+// savedSets returns the agent's sets the saved rulesets reference, by name.
 func savedSets() []bootSet {
 	found := map[string]bootSet{}
 	for _, f := range SavedRulesets {
-		if f.IPv6 {
-			continue
-		}
 		data, err := readSaved(f.Path)
 		if err != nil {
 			continue

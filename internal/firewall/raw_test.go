@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,6 +31,10 @@ func fakeRaw(t *testing.T, h *rawHost) {
 		c := name + " " + strings.Join(args, " ")
 		h.cmds = append(h.cmds, c)
 		jump := strings.Join(jumpArgs(rawComment, rawChainName), " ")
+		// The jump moves to the other comment (placeJump): both are its.
+		if alt := strings.Join(jumpArgs(rawComment+altSuffix, rawChainName), " "); strings.HasSuffix(c, alt) {
+			jump = alt
+		}
 		switch {
 		case c == "iptables -V":
 			return nftV, nil
@@ -189,7 +194,7 @@ func TestEnsureRawCreatesAndRepairs(t *testing.T) {
 	if rs := ensureRawNow(true); strings.Join(rs, ",") != "jump-order:raw:PREROUTING" {
 		t.Errorf("jump behind: repairs %v", rs)
 	}
-	if h.prerouting[0] != jumpLine("PREROUTING", rawComment, rawChainName) || len(h.prerouting) != 3 {
+	if base(h.prerouting)[0] != jumpLine("PREROUTING", rawComment, rawChainName) || len(h.prerouting) != 3 {
 		t.Errorf("PREROUTING = %v", h.prerouting)
 	}
 	if fw.ahead["jump-order:raw:PREROUTING"] != "OTHER_raw" {
@@ -280,18 +285,10 @@ func TestEnsureRawLeftoverRemovedOnce(t *testing.T) {
 // The chain whose jump was ahead of ours is noted for the guard.
 func TestJumpOrderNotesAhead(t *testing.T) {
 	ours := jumpLine("INPUT", jumpComment, chainName)
-	input := []string{"-A INPUT -j INPUT_imunify360", ours, "-A INPUT -m state --state ESTABLISHED -j ACCEPT"}
-	oldRun := run
-	t.Cleanup(func() { run = oldRun; fw.ahead = nil })
-	var cmds []string
-	run = func(name string, args ...string) (string, error) {
-		c := name + " " + strings.Join(args, " ")
-		cmds = append(cmds, c)
-		if c == "iptables -S INPUT" {
-			return strings.Join(input, "\n"), nil
-		}
-		return "", nil
-	}
+	f := fakeIptables(t, map[string][]string{
+		"iptables INPUT": {"-A INPUT -j INPUT_imunify360", ours, "-A INPUT -m state --state ESTABLISHED -j ACCEPT"},
+	})
+	t.Cleanup(func() { fw.ahead = nil })
 	fw.Lock()
 	fw.ahead = nil
 	rs, err := ensureJumpAhead("INPUT", jumpComment, chainName)
@@ -303,8 +300,16 @@ func TestJumpOrderNotesAhead(t *testing.T) {
 	if ahead != "INPUT_imunify360" {
 		t.Errorf("ahead = %q", ahead)
 	}
-	if len(cmds) != 3 || !strings.HasPrefix(cmds[1], "iptables -I INPUT 1 ") || cmds[2] != "iptables -D INPUT 3" {
-		t.Errorf("commands %v", cmds)
+	// One insert under the other comment, then the old copy deleted by
+	// its rule (the second delete finds none left).
+	alt := strings.Join(jumpArgs(jumpComment+altSuffix, chainName), " ")
+	old := strings.Join(jumpArgs(jumpComment, chainName), " ")
+	want := []string{"iptables -S INPUT", "iptables -I INPUT 1 " + alt, "iptables -D INPUT " + old, "iptables -D INPUT " + old}
+	if !slices.Equal(f.cmds, want) {
+		t.Errorf("commands\n%s\nwant\n%s", strings.Join(f.cmds, "\n"), strings.Join(want, "\n"))
+	}
+	if got := f.chains["iptables INPUT"]; got[0] != jumpLine("INPUT", jumpComment+altSuffix, chainName) || len(got) != 3 {
+		t.Errorf("INPUT = %v", got)
 	}
 }
 

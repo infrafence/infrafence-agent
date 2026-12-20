@@ -831,7 +831,7 @@ account's uid. Otherwise the reply is `not_scannable` (`sites[].scannable` says 
 is opened once and checked again just before the scan starts.
 
 The scan reads only the files under it, never through a symlink (symlinked files and directories are
-skipped; YARA runs with `-N`). It does not run the server-wide checks, and it doesn't change the server's
+skipped; YARA 4.1 and later run with `-N`, YARA is given the agent's own list of files). It does not run the server-wide checks, and it doesn't change the server's
 security score.
 
 <!-- example:scan -->

@@ -1,6 +1,12 @@
 package collector
 
-import "testing"
+import (
+	"encoding/json"
+	"slices"
+	"testing"
+
+	"github.com/infrafence/infrafence-agent/internal/malware"
+)
 
 func TestParseDpkgKeepsInstalledWithSource(t *testing.T) {
 	out := "ii \topenssh-server\t1:9.2p1-2+deb12u3\topenssh\t1:9.2p1-2+deb12u3\n" +
@@ -29,5 +35,24 @@ func TestParseRPM(t *testing.T) {
 	}
 	if got[0].Name != "openssl-libs" || got[0].Version != "1:3.0.7-27.el9" || got[0].Source != "openssl" {
 		t.Fatalf("got %+v", got[0])
+	}
+}
+
+func TestMagentoPackages(t *testing.T) {
+	got := magentoPackages([]malware.MagentoInstall{
+		{Root: "/var/www/shop", Edition: "community", Version: "2.4.7-p3"},
+		{Root: "/home/acme/commerce", Edition: "enterprise", Version: "2.4.6-p5"},
+	})
+	want := []Package{
+		{Name: "magento/community-edition", Version: "2.4.7-p3", Ecosystem: "Packagist", Path: "/var/www/shop"},
+		{Name: "magento/community-edition", Version: "2.4.6-p5", Ecosystem: "Packagist", Path: "/home/acme/commerce"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %+v", got)
+	}
+	// An OS package carries no ecosystem: the JSON stays as before.
+	b, _ := json.Marshal(Package{Name: "bash", Version: "5.2"})
+	if string(b) != `{"name":"bash","version":"5.2"}` {
+		t.Errorf("OS package JSON changed: %s", b)
 	}
 }
