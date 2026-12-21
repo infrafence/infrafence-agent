@@ -182,4 +182,24 @@ func TestVerifyFcrdnsAnswers(t *testing.T) {
 	if _, _, d := verifyFcrdns("203.0.113.71", suffixes); d {
 		t.Error("timeout decided")
 	}
+	// The PTR name is the crawler's but its forward lookup fails (the
+	// crawler's DNS refusing or not finding it): undecided, not an impostor.
+	lookupAddr = func(context.Context, string) ([]string, error) {
+		return []string{"baiduspider-116-179-37-58.crawl.baidu.com."}, nil
+	}
+	baidu := knownBotDomains["baiduspider"]
+	for _, err := range []error{
+		&net.DNSError{Err: "server misbehaving"},
+		&net.DNSError{Err: "no such host", IsNotFound: true},
+	} {
+		lookupHost = func(context.Context, string) ([]string, error) { return nil, err }
+		if v, h, d := verifyFcrdns("116.179.37.58", baidu); v || d || h != "baiduspider-116-179-37-58.crawl.baidu.com" {
+			t.Errorf("forward %v: verified=%v decided=%v host=%q", err, v, d, h)
+		}
+	}
+	// The forward answer without this address: an impostor.
+	lookupHost = func(context.Context, string) ([]string, error) { return []string{"116.179.37.1"}, nil }
+	if v, _, d := verifyFcrdns("116.179.37.58", baidu); v || !d {
+		t.Errorf("forward mismatch: verified=%v decided=%v", v, d)
+	}
 }

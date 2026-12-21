@@ -216,7 +216,11 @@ func verifyFcrdns(ip string, expectedSuffixes []string) (bool, string, bool) {
 	addrs, err := lookupHost(ctx, hostname+".")
 	cancel()
 	if err != nil && len(addrs) == 0 {
-		return false, hostname, !dnsTemporary(err)
+		// The name is under the crawler's own domain, so only its DNS
+		// answers here: any failure (a refusal, SERVFAIL, NXDOMAIN from a
+		// slow or lame server of that domain) proves nothing either way.
+		// Only an answer without this address is an impostor.
+		return false, hostname, false
 	}
 
 	// Step 4: Verify original IP is in forward results
