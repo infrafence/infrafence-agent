@@ -182,4 +182,29 @@ func TestVerifyFcrdnsAnswers(t *testing.T) {
 	if _, _, d := verifyFcrdns("203.0.113.71", suffixes); d {
 		t.Error("timeout decided")
 	}
+	// The PTR name is the crawler's but the crawler's DNS fails on its
+	// forward lookup (SERVFAIL, a refusal): undecided, not an impostor.
+	lookupAddr = func(context.Context, string) ([]string, error) {
+		return []string{"baiduspider-116-179-37-58.crawl.baidu.com."}, nil
+	}
+	baidu := knownBotDomains["baiduspider"]
+	lookupHost = func(context.Context, string) ([]string, error) {
+		return nil, &net.DNSError{Err: "server misbehaving"}
+	}
+	if v, h, d := verifyFcrdns("116.179.37.58", baidu); v || d || h != "baiduspider-116-179-37-58.crawl.baidu.com" {
+		t.Errorf("forward SERVFAIL: verified=%v decided=%v host=%q", v, d, h)
+	}
+	// An invented name under the crawler's domain (a PTR anyone can set on
+	// their own address) that does not exist: an impostor.
+	lookupHost = func(context.Context, string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	if v, _, d := verifyFcrdns("116.179.37.58", baidu); v || !d {
+		t.Errorf("forward NXDOMAIN: verified=%v decided=%v", v, d)
+	}
+	// The forward answer without this address: an impostor.
+	lookupHost = func(context.Context, string) ([]string, error) { return []string{"116.179.37.1"}, nil }
+	if v, _, d := verifyFcrdns("116.179.37.58", baidu); v || !d {
+		t.Errorf("forward mismatch: verified=%v decided=%v", v, d)
+	}
 }
