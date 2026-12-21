@@ -217,10 +217,10 @@ func verifyFcrdns(ip string, expectedSuffixes []string) (bool, string, bool) {
 	cancel()
 	if err != nil && len(addrs) == 0 {
 		// The name is under the crawler's own domain, so only its DNS
-		// answers here: any failure (a refusal, SERVFAIL, NXDOMAIN from a
-		// slow or lame server of that domain) proves nothing either way.
-		// Only an answer without this address is an impostor.
-		return false, hostname, false
+		// answers here: a failure of it (a refusal, SERVFAIL, a timeout)
+		// proves nothing either way. A name that does not exist is an
+		// answer: anyone can point their own PTR at an invented name.
+		return false, hostname, dnsNotFound(err)
 	}
 
 	// Step 4: Verify original IP is in forward results
