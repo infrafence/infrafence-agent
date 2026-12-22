@@ -63,6 +63,7 @@ site_tree() { # dir
   echo '#!/bin/sh' >"$1/site/router-install.sh"
 }
 pack() { # dir top out
-  tar -C "$1" --owner=0 --group=0 --numeric-owner -czf "$3" "$2"
+  # Every mtime at 0, as deploy/pkg-upload.sh packs a release.
+  tar -C "$1" --owner=0 --group=0 --numeric-owner --mtime=@0 -czf "$3" "$2"
 }
 # Malicious archives, written member by member with python's tarfile.

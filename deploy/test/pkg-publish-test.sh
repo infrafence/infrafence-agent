@@ -201,6 +201,10 @@ find "$PKG_WWW/openwrt/24.10/x86_64" -name '*.ipk' | grep -q 1.0.3 && ko "files 
 
 expect_ok "opnsense 1.0.3 published" opnsense 1.0.3 "$work/fx/opn.tgz"
 [ -f "$PKG_WWW/opnsense/FreeBSD:15:aarch64/latest/meta.conf" ] && ok "pkg repository served at www/opnsense" || ko "opnsense not served"
+# pkg(8) reads Last-Modified: a file dated 1970 (the upload's mtime) would leave every firewall
+# "up to date" with an empty catalogue.
+[ -z "$(find -L "$PKG_WWW/opnsense/" -type f ! -newermt 2000-01-01 -print -quit)" ] &&
+  ok "published files carry the publish time, not the archive's 1970" || ko "published files dated 1970"
 opnsense_tree "$work/o2" 1.0.4
 rm "$work/o2/opnsense/FreeBSD:14:amd64/latest/packagesite.pkg"
 pack "$work/o2" opnsense "$work/fx/opn-bad.tgz"
