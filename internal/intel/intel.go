@@ -31,8 +31,14 @@ const (
 	// Spamhaus asks for no more than one fetch per hour; once a day is plenty.
 	RefreshInterval = 24 * time.Hour
 	maxBody         = 20 << 20
-	cacheDir        = "/etc/infrafence/intel"
 )
+
+// cacheDir holds the downloaded lists; the OPNsense build keeps them in its
+// own state directory (SetCacheDir).
+var cacheDir = "/etc/infrafence/intel"
+
+// SetCacheDir moves the cache (call it before LoadCache or SaveCache).
+func SetCacheDir(dir string) { cacheDir = dir }
 
 // Source URLs. Terms checked 2026-09-26:
 //   - Spamhaus DROP: free of charge; do not use the Spamhaus name in

@@ -33,6 +33,7 @@ import (
 	"github.com/infrafence/infrafence-agent/internal/api"
 	"github.com/infrafence/infrafence-agent/internal/config"
 	"github.com/infrafence/infrafence-agent/internal/geoip"
+	"github.com/infrafence/infrafence-agent/internal/intel"
 	"github.com/infrafence/infrafence-agent/internal/opnsense"
 	"github.com/infrafence/infrafence-agent/internal/pf"
 	"github.com/infrafence/infrafence-agent/internal/platform"
@@ -98,6 +99,7 @@ type appliance struct {
 	countries     []string
 	geoSource     string
 	threat        []string
+	threatFeeds   []string // the public threat feeds the agent downloads itself
 	threatOn      bool
 	scanOn        bool
 	scanBan       bool
@@ -184,6 +186,9 @@ func runAppliance() {
 	go a.syncs.Loop(context.Background())
 	push := &pushListener{runner: a.syncs}
 	a.startGeoUpdater()
+	intel.SetCacheDir(filepath.Join(applianceStateDir, "intel"))
+	feeds, feedsAt := intel.LoadCache[api.ThreatEntry]("threat_feeds.json")
+	a.setThreatFeeds(feeds)
 	_ = a.syncs.Now("initial")
 
 	if cfg.ReverbURL != "" {
@@ -204,6 +209,7 @@ func runAppliance() {
 	go a.every(ctx, applianceSummaryEvery, func() { a.reportBlocks(a.now()) })
 	go a.every(ctx, 5*time.Minute, func() { _ = a.syncs.Now("periodic") })
 	go a.every(ctx, 10*time.Minute, func() { now := a.now(); a.bf.Prune(now); a.scans.Prune(now) })
+	go a.runThreatFeeds(ctx, feedsAt)
 	go func() {
 		time.Sleep(2 * time.Minute)
 		a.runChecks(ctx)
@@ -448,15 +454,12 @@ func (a *appliance) sync() error {
 	}
 
 	threatOn := c.MonitorConfig != nil && c.MonitorConfig.BlockThreatFeeds
-	var threat []string
-	for _, t := range resp.ThreatFeed {
-		switch {
-		case t.CIDR != nil && *t.CIDR != "":
-			threat = append(threat, *t.CIDR)
-		case t.IP != nil && *t.IP != "":
-			threat = append(threat, *t.IP)
-		}
-	}
+	// The dashboard's list (empty since servers download the feeds
+	// themselves) and the feeds this agent downloaded.
+	threat := threatNets(resp.ThreatFeed)
+	a.mu.Lock()
+	threat = append(threat, a.threatFeeds...)
+	a.mu.Unlock()
 	if threatOn {
 		_ = a.store.SetSet(pf.TableThreat, threat)
 	} else {
@@ -478,6 +481,59 @@ func (a *appliance) sync() error {
 	}
 	a.writeStatus()
 	return nil
+}
+
+// threatNets: the address or network of each threat-feed entry.
+func threatNets(entries []api.ThreatEntry) []string {
+	var nets []string
+	for _, t := range entries {
+		switch {
+		case t.CIDR != nil && *t.CIDR != "":
+			nets = append(nets, *t.CIDR)
+		case t.IP != nil && *t.IP != "":
+			nets = append(nets, *t.IP)
+		}
+	}
+	return nets
+}
+
+func (a *appliance) setThreatFeeds(entries []api.ThreatEntry) {
+	nets := threatNets(entries)
+	a.mu.Lock()
+	a.threatFeeds = nets
+	a.mu.Unlock()
+}
+
+// runThreatFeeds downloads the public threat feeds once a day, as servers do
+// (cached across restarts; a failed download is retried after an hour), and
+// has the next sync fill the threat table with them.
+func (a *appliance) runThreatFeeds(ctx context.Context, fetchedAt time.Time) {
+	for {
+		if time.Since(fetchedAt) >= intel.RefreshInterval {
+			fctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			entries, errs := intel.FetchThreatFeeds(fctx)
+			cancel()
+			for _, err := range errs {
+				log.Printf("[threat-feed] download: %v", err)
+			}
+			if len(entries) > 0 {
+				fetchedAt = time.Now()
+				if err := intel.SaveCache("threat_feeds.json", entries); err != nil {
+					log.Printf("[threat-feed] cache: %v", err)
+				}
+				a.setThreatFeeds(entries)
+				log.Printf("[threat-feed] %d entries downloaded", len(entries))
+				if a.syncs != nil {
+					_ = a.syncs.Now("threat feeds")
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Hour):
+		}
+	}
 }
 
 func (a *appliance) geoSourceIs(s string) bool {

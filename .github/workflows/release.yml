@@ -255,7 +255,9 @@ jobs:
   helm:
     name: Helm Chart
     runs-on: ubuntu-latest
-    needs: build
+    # After the image: Artifact Hub scans the chart's image as soon as the chart is published, and
+    # reported "image not found" for 1.0.49 when the chart went out 11 minutes before the image.
+    needs: [build, docker]
     permissions:
       contents: read
       packages: write
@@ -315,17 +317,23 @@ jobs:
           # layer listed twice (verified: this is what was happening).
           helm push "${CHART_TGZ}" oci://ghcr.io/infrafence/charts
 
-  # ---- Edge packages: OpenWrt / GL.iNet routers and OPNsense ----------------
-  # Off until the edge launch: none of these jobs runs (and a release is
-  # exactly as before) until the repository variable EDGE_PUBLISH is set to
-  # "true". Plain X.Y.Z tags only. They sign with the keys in the "release"
-  # environment and publish to https://pkg.infrafence.com over SSH, one
-  # tarball per product, through the server's forced command
-  # (deploy/pkg-publish.sh). Secrets, variables and server setup:
-  # deploy/README.md.
+  # ---- Edge packages: OPNsense and OpenWrt / GL.iNet routers ----------------
+  # Off until each launch, one repository variable per product:
+  #   PUBLISH_OPNSENSE = "true"  OPNsense pkg repository (edge-opnsense)
+  #   PUBLISH_ROUTERS  = "true"  OpenWrt / GL.iNet feed  (edge-openwrt)
+  # With neither set none of these jobs runs and a release is exactly as
+  # before. edge-site (index, keys, installers) runs when either is on,
+  # after the product jobs succeeded, and edge-assets (installers on the
+  # GitHub release) after edge-site; both carry only the products whose job
+  # succeeded: no router feed, key or installer while PUBLISH_ROUTERS is off. Plain X.Y.Z tags only. They
+  # sign with the keys in the "release" environment and publish to
+  # https://pkg.infrafence.com over SSH, one tarball per product, through
+  # the server's forced command (deploy/pkg-publish.sh). Secrets, variables
+  # and server setup: deploy/README.md. (EDGE_PUBLISH, the former single
+  # switch, is no longer read.)
   edge-openwrt:
     name: OpenWrt feed
-    if: vars.EDGE_PUBLISH == 'true' && !contains(github.ref_name, '-')
+    if: vars.PUBLISH_ROUTERS == 'true' && !contains(github.ref_name, '-')
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -381,7 +389,7 @@ jobs:
 
   edge-opnsense:
     name: OPNsense repository
-    if: vars.EDGE_PUBLISH == 'true' && !contains(github.ref_name, '-')
+    if: vars.PUBLISH_OPNSENSE == 'true' && !contains(github.ref_name, '-')
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -447,8 +455,18 @@ jobs:
 
   edge-site:
     name: pkg.infrafence.com index, keys and installers
-    if: vars.EDGE_PUBLISH == 'true' && !contains(github.ref_name, '-')
-    needs: build
+    # After the product jobs: the installers and keys go up only once the
+    # repositories they point to are published. A product that is off is
+    # "skipped"; one that failed (or was cancelled) stops the site. The
+    # products are taken from the jobs that succeeded, not read again from
+    # the variables, so a variable changed during the run cannot add one.
+    needs: [build, edge-openwrt, edge-opnsense]
+    if: >-
+      !cancelled() && needs.build.result == 'success'
+      && (needs.edge-opnsense.result == 'success' || needs.edge-openwrt.result == 'success')
+      && contains(fromJSON('["success", "skipped"]'), needs.edge-openwrt.result)
+      && contains(fromJSON('["success", "skipped"]'), needs.edge-opnsense.result)
+      && !contains(github.ref_name, '-')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
@@ -464,6 +482,7 @@ jobs:
           PKG_DEPLOY_USER: ${{ vars.PKG_DEPLOY_USER }}
           PKG_DEPLOY_KNOWN_HOSTS: ${{ vars.PKG_DEPLOY_KNOWN_HOSTS }}
           PKG_DEPLOY_SSH_KEY: ${{ secrets.PKG_DEPLOY_SSH_KEY }}
+          PKG_PRODUCTS: ${{ needs.edge-opnsense.result == 'success' && 'opnsense' || '' }} ${{ needs.edge-openwrt.result == 'success' && 'openwrt' || '' }}
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           deploy/pkg-site.sh build/pkgroot "$VERSION"
@@ -471,8 +490,13 @@ jobs:
 
   edge-assets:
     name: Edge installers on the release
-    if: vars.EDGE_PUBLISH == 'true' && !contains(github.ref_name, '-')
-    needs: build
+    # After edge-site, which checked the installers' key pins: an installer
+    # that would refuse to run (or trust another key) is never signed and
+    # attached. Same products as the site.
+    needs: [edge-site, edge-openwrt, edge-opnsense]
+    if: >-
+      !cancelled() && needs.edge-site.result == 'success'
+      && !contains(github.ref_name, '-')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -488,11 +512,14 @@ jobs:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPNSENSE_PUBLISHED: ${{ needs.edge-opnsense.result == 'success' }}
+          ROUTERS_PUBLISHED: ${{ needs.edge-openwrt.result == 'success' }}
         run: |
           set -euo pipefail
           mkdir -p build/edge
-          cp packaging/openwrt/router-install.sh build/edge/
-          if [ -f packaging/opnsense/opnsense-install.sh ]; then cp packaging/opnsense/opnsense-install.sh build/edge/; fi
+          # Only the installers of the products that are published.
+          if [ "$OPNSENSE_PUBLISHED" = true ]; then cp packaging/opnsense/opnsense-install.sh build/edge/; fi
+          if [ "$ROUTERS_PUBLISHED" = true ]; then cp packaging/openwrt/router-install.sh build/edge/; fi
           cd build/edge
           for f in *.sh; do
             sha256sum "$f" > "$f.sha256"

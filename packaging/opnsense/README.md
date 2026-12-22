@@ -7,9 +7,10 @@ Two packages:
 | `infrafence-agent` | `/usr/local/sbin/infrafence-agent`, the FreeBSD build of the agent. On FreeBSD, `start` runs the appliance loop in `cmd/infrafence-agent/appliance.go`, which uses pf tables, the OPNsense logs and read-only checks. |
 | `os-infrafence` | The GUI plugin in `plugin/`, laid out as `security/infrafence` in `opnsense/plugins`. It adds the Services › InfraFence page, configd actions, the rc.d service, the External aliases and the block-only rules. It depends on `infrafence-agent`. |
 
-**Hidden until launch.** Nothing here is published:
-- there is no release job
+**Off until launch.** Nothing here is published until the repository variable `PUBLISH_OPNSENSE` is `true`:
+- the release jobs `edge-opnsense`, `edge-site` and `edge-assets` (`.github/workflows/release.yml`, `deploy/README.md`) are skipped until then
 - `.github/workflows/opnsense.yml` only builds and tests, on pull requests and by hand
+- the OpenWrt / GL.iNet router packages have their own switch, `PUBLISH_ROUTERS`, and stay unpublished: OPNsense needs none of their keys, secrets or files
 
 ## What the plugin changes on the firewall
 
@@ -93,9 +94,9 @@ Plugin updates then arrive through System › Firmware like any plugin.
 
 ## Publishing at launch
 
-Wired in `release.yml` (job `edge-opnsense`), off until the repository variable `EDGE_PUBLISH` is `true`; see `deploy/README.md`:
-1. `deploy/pkg-keygen.sh` creates the key, commits `infrafence-repo.pub` here and sets `KEY_SHA256` in `opnsense-install.sh` (the script refuses to run until then). The private key is the secret `OPNSENSE_REPO_KEY` of the `release` environment.
-2. On a tag, the job builds `infrafence-agent-freebsd-{amd64,arm64}`, the packages and the signed repository in a FreeBSD VM, and publishes `opnsense/` to `pkg.infrafence.com`; `edge-site` publishes the key and `opnsense-install.sh`, `edge-assets` attaches the installer to the release.
+Wired in `release.yml` (job `edge-opnsense`), off until the repository variable `PUBLISH_OPNSENSE` is `true`; see `deploy/README.md`:
+1. `PRODUCTS=opnsense deploy/pkg-keygen.sh OUTDIR` creates the key, commits `infrafence-repo.pub` here and sets `KEY_SHA256` in `opnsense-install.sh` (the script refuses to run until then). The private key is the secret `OPNSENSE_REPO_KEY` of the `release` environment.
+2. On a tag, the job builds `infrafence-agent-freebsd-{amd64,arm64}`, the packages and the signed repository in a FreeBSD VM, and publishes `opnsense/` to `pkg.infrafence.com`; after it succeeded, `edge-site` publishes the key and `opnsense-install.sh` (with `PUBLISH_ROUTERS` off: no router key, feed or installer on the site), `edge-assets` attaches `opnsense-install.sh` to the release.
 3. Turn on the dashboard's "Add server → OPNsense" tab (see the dashboard contract).
 4. Both `FreeBSD:14:*` (26.1) and `FreeBSD:15:*` (26.7) are published; `make-repo.sh` writes both majors. Watch the roadmap for FreeBSD 16.
 5. The plugin version (`build-pkgs.sh -p`, default 0.1) must go up when the plugin changes, or firewalls will not upgrade it.

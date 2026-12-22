@@ -244,7 +244,11 @@ switch_to() { # product id
   mv -Tf "$PKG_WWW/.$1.new" "$l"
   if [ "$1" = site ]; then
     local n
+    # Only what this release has: with routers off there is no
+    # router-install.sh to link (a link made earlier stays and answers 404
+    # while its target is missing).
     for n in index.html keys router-install.sh opnsense-install.sh; do
+      [ -e "$PKG_RELEASES/site/$2/site/$n" ] || continue
       if [ -L "$PKG_WWW/$n" ]; then continue; fi
       if [ -e "$PKG_WWW/$n" ]; then say "warning: $PKG_WWW/$n is not a link to site/$n: the published one is not served"; continue; fi
       ln -s "site/$n" "$PKG_WWW/$n"
