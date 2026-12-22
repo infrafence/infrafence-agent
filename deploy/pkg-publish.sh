@@ -346,7 +346,10 @@ cmd_publish() { # product version (tarball on stdin)
   mkdir -p "$rel"
   stage="$rel/.staging-$id"
   mkdir "$stage"
-  tar -xf "$tarf" -C "$stage" --no-same-owner --no-same-permissions --no-overwrite-dir 2>/dev/null ||
+  # --touch: the upload is packed with every mtime at 0 (reproducible, deploy/pkg-upload.sh), and
+  # pkg(8) takes a file's Last-Modified for its date: a 1970 packagesite is "up to date" for every
+  # firewall, which then finds no package at all. The files get the time of the publish instead.
+  tar -xf "$tarf" -C "$stage" --no-same-owner --no-same-permissions --no-overwrite-dir --touch 2>/dev/null ||
     die "extraction failed"
   [ -z "$(find "$stage" -mindepth 1 \( ! -type f ! -type d \) -print -quit)" ] || die "non-regular file after extraction"
   [ -z "$(find "$stage" -type f -links +1 -print -quit)" ] || die "hard link after extraction"
