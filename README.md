@@ -22,7 +22,7 @@
   <a href="https://github.com/infrafence/infrafence-agent/releases"><img src="https://img.shields.io/github/v/release/infrafence/infrafence-agent?label=version&color=brightgreen" alt="Version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSL%201.1-blue.svg" alt="License: BSL 1.1"></a>
   <a href="https://go.dev"><img src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white" alt="Go"></a>
-  <a href="https://github.com/infrafence/infrafence-agent"><img src="https://img.shields.io/badge/Platform-Linux-orange?logo=linux&logoColor=white" alt="Platform"></a>
+  <a href="https://github.com/infrafence/infrafence-agent"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20OPNsense-orange?logo=linux&logoColor=white" alt="Platform"></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/infrafence/infrafence-agent"><img src="https://api.securityscorecards.dev/projects/github.com/infrafence/infrafence-agent/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
@@ -54,6 +54,8 @@ curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/downlo
 ```
 
 Want to see what it would do first? Add `--dry-run` (no token needed): it downloads the agent, checks the server read-only, prints the plan and changes nothing.
+
+An OPNsense firewall? See [OPNsense firewalls](#opnsense-firewalls).
 
 > **[Get your token at infrafence.com](https://infrafence.com/add-server)** — the Starter plan is free and includes 1 server with full protection.
 
@@ -274,6 +276,24 @@ Every node registers as its own server. All the values, upgrades and GitOps: [Ku
 ```bash
 curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/download/install.sh | sudo bash -s -- --uninstall
 ```
+
+---
+
+## OPNsense firewalls
+
+The same dashboard also protects a network from the OPNsense firewall in front of it. The firewall connects like a server, with its own install token.
+
+The `os-infrafence` plugin installs the agent on the firewall. It fills only its own pf tables (bans, threat feed, blocked countries) behind block-only rules on the interfaces you choose, never adds a pass rule and never changes your rules or `config.xml`. It reads the firewall log, Suricata, SSH, GUI and VPN logins, and checks the firewall configuration read-only. In Learning it reports and blocks nothing; it never blocks private addresses, the firewall's own addresses and networks, gateways, DNS servers, VPN peers, the dashboard, the addresses administrators logged in from or the allow list.
+
+**Supported:** OPNsense 26.1 and 26.7, amd64 and aarch64.
+
+In the dashboard open **Servers → Add server → OPNsense** for a token, then on the firewall, as root (over SSH or *Diagnostics → Command Prompt*):
+
+```sh
+fetch -o - https://pkg.infrafence.com/opnsense-install.sh | sh
+```
+
+It checks the repository key against the fingerprint built into the script, adds the signed InfraFence repository and installs the plugin; updates then arrive from *System → Firmware* like any plugin. Open *Services → InfraFence*, choose the interfaces, paste the token and connect. Uninstalling the plugin empties its tables and removes its aliases. Details: [OPNsense](https://infrafence.com/docs/opnsense).
 
 ---
 

@@ -8,7 +8,7 @@ set -eu
 REPO_URL=${INFRAFENCE_PKG_URL:-https://pkg.infrafence.com}
 # SHA-256 of infrafence-repo.pub, pinned in this script (deploy/pkg-keygen.sh
 # sets it at launch): the key is not trusted just because the server sent it.
-KEY_SHA256="SET-AT-LAUNCH"
+KEY_SHA256="d90feb180c938e436d709d6523ffbc85874bd5dfff73118066b5c592881e36b3"
 [ -f /usr/local/opnsense/version/core ] || { echo "This is not an OPNsense firewall." >&2; exit 1; }
 case $REPO_URL in https://*) ;; *) echo "The repository URL must be https://" >&2; exit 1 ;; esac
 case $KEY_SHA256 in *[!0-9a-f]*|"") echo "This script has no repository key fingerprint yet." >&2; exit 1 ;; esac
