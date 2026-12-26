@@ -471,6 +471,8 @@ type RuntimeStats struct {
 	// on disk and the bytes it takes (EventQueueInfo).
 	EventSpooled      int   `json:"event_spooled,omitempty"`
 	EventSpooledBytes int64 `json:"event_spooled_bytes,omitempty"`
+	// FIPS: the agent runs in FIPS 140-3 mode (GODEBUG=fips140=on).
+	FIPS bool `json:"fips,omitempty"`
 }
 
 // ListeningService represents a TCP port in LISTEN state with its process.

@@ -1071,6 +1071,7 @@ func runAgent() {
 					EventDropped:   eventDropped,
 
 					EventSpooled:      eventQueue.OnDisk,
+					FIPS:              fipsEnabled(),
 					EventSpooledBytes: eventQueue.DiskBytes,
 				},
 				Metrics: &api.SystemMetrics{

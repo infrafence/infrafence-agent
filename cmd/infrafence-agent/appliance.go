@@ -1070,7 +1070,7 @@ func (a *appliance) heartbeat(push *pushListener) {
 		Metrics: &m.SystemMetrics,
 		Runtime: &api.RuntimeStats{GoroutineCount: runtime.NumGoroutine(), HeapAllocBytes: ms.HeapAlloc, HeapSysBytes: ms.HeapSys,
 			RSSBytes: m.RSS, UptimeSeconds: m.Uptime, EventQueueLen: depth, EventDropped: dropped,
-			EventSpooled: queue.OnDisk, EventSpooledBytes: queue.DiskBytes},
+			EventSpooled: queue.OnDisk, EventSpooledBytes: queue.DiskBytes, FIPS: fipsEnabled()},
 	}
 	resp, err := a.client.Heartbeat(req)
 	a.link.note("heartbeat", err)

@@ -115,7 +115,7 @@ func (a *appliance) applyRestored(s *applianceSaved) {
 // collectApplianceStatus is the appliance's local status (localstatus.go).
 func (a *appliance) collectApplianceStatus() localStatus {
 	now := a.now()
-	st := localStatus{Version: version, AgentID: a.cfg.AgentID, Kind: "opnsense", PID: os.Getpid(), UpdatedAt: now.UTC(), Mode: "protect",
+	st := localStatus{Version: version, AgentID: a.cfg.AgentID, Kind: "opnsense", PID: os.Getpid(), UpdatedAt: now.UTC(), Mode: "protect", FIPS: fipsStatus(),
 		Protection: statusProtection{Enabled: true}, Dashboard: dashboardStatus(a.link)}
 	if a.store.Monitor() {
 		st.Mode = "monitor"

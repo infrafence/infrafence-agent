@@ -53,6 +53,7 @@ type localStatus struct {
 	PID              int              `json:"pid"`
 	UpdatedAt        time.Time        `json:"updated_at"`
 	Mode             string           `json:"mode"` // "protect" or "monitor"
+	FIPS             string           `json:"fips"`
 	Protection       statusProtection `json:"protection"`
 	Dashboard        statusDashboard  `json:"dashboard"`
 	Bans             statusBans       `json:"bans"`
@@ -452,6 +453,9 @@ func printStatus(w io.Writer, st localStatus, h statusHealth, now time.Time) {
 		}
 	}
 	fmt.Fprintf(w, "  Mode:          %s, protection %s\n", st.Mode, prot)
+	if st.FIPS != "" {
+		fmt.Fprintf(w, "  FIPS:          %s\n", st.FIPS)
+	}
 	fmt.Fprintf(w, "  Bans:          %d active (%d own not yet confirmed, %d from the dashboard)\n", st.Bans.Total, st.Bans.Own, st.Bans.Dashboard)
 	fmt.Fprintf(w, "  Allow list:    %d entries; blocked countries: %d\n", st.AllowList, st.BlockedCountries)
 	fmt.Fprintf(w, "  Event queue:   %d queued, %d dropped\n", st.Events.Queued, st.Events.Dropped)
@@ -518,7 +522,7 @@ type serverStatusDeps struct {
 
 func collectServerStatus(d serverStatusDeps) localStatus {
 	now := time.Now()
-	st := localStatus{Version: version, AgentID: d.agentID, Kind: "server", PID: os.Getpid(), UpdatedAt: now.UTC(), Mode: "protect",
+	st := localStatus{Version: version, AgentID: d.agentID, Kind: "server", PID: os.Getpid(), UpdatedAt: now.UTC(), Mode: "protect", FIPS: fipsStatus(),
 		Protection: statusProtection{Enabled: true}, Dashboard: dashboardStatus(d.link)}
 
 	prot.Lock()
