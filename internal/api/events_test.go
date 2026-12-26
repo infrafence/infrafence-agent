@@ -544,7 +544,7 @@ func TestSpoolIsReplayedAtStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := New(srv.URL, "tok")
-	c.SetEventSpool(path)
+	c.SetEventSpool(path, 1)
 	if err := c.CloseEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}

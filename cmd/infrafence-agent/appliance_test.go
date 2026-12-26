@@ -34,6 +34,8 @@ type fakeDash struct {
 	// busy answers 429 with Retry-After to these paths.
 	busy map[string]bool
 	hits map[string]int
+	// down answers 502 to everything (the dashboard unreachable).
+	down bool
 }
 
 func (d *fakeDash) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -44,6 +46,10 @@ func (d *fakeDash) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.hits = map[string]int{}
 	}
 	d.hits[r.URL.Path]++
+	if d.down {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
 	if d.busy[r.URL.Path] {
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusTooManyRequests)

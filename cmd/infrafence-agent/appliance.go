@@ -163,7 +163,7 @@ func runAppliance() {
 	client := api.New(cfg.ServerURL, cfg.AgentToken)
 	currentAPIClient.Store(client)
 	client.SetVersion(version)
-	client.SetEventSpool(filepath.Join(applianceStateDir, "unsent-events.json"))
+	client.SetEventSpool(filepath.Join(applianceStateDir, "unsent-events.json"), cfg.AgentID)
 	a := newAppliance(cfg, client, pf.ExecRunner(appliancePfctl))
 	a.info = info
 	a.liveRoutes = true

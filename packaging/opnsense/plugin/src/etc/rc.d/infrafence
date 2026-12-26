@@ -35,8 +35,13 @@ infrafence_prestart()
 		return 1
 	fi
 	export INFRAFENCE_CONFIG="${infrafence_config}"
+	# A fips140 setting already in GODEBUG (e.g. fips140=only) is kept: Go
+	# uses the last one, so appending would weaken it.
 	if checkyesno infrafence_fips; then
-		export GODEBUG="${GODEBUG:+${GODEBUG},}fips140=on"
+		case ",${GODEBUG:-}," in
+		*,fips140=*) ;;
+		*) export GODEBUG="${GODEBUG:+${GODEBUG},}fips140=on" ;;
+		esac
 	fi
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -31,12 +32,25 @@ import (
 // restoreSyncCache puts them back at start, before the first sync, which
 // replaces all of it when the dashboard answers. Nothing in it expires: an
 // old copy is kept in use (and shown as such by "infrafence-agent status")
-// rather than dropped.
+// rather than dropped. The rules the dashboard sends over the WebSocket
+// between syncs are added to it and removed from it as they come.
+//
+// It names the agent and the dashboard it came from (AgentID, Dashboard:
+// api.DashboardID, never the token): a cache of another agent or dashboard,
+// left by an earlier installation, is discarded at start. A cache without
+// them (before 1.0.53) is used once; a new registration clears it anyway
+// (clearAgentState).
 
 var syncCachePath = "/var/lib/infrafence/sync-cache.json"
 
+// syncCacheOwner is this agent's identity, set at start before
+// loadSyncCache.
+var syncCacheOwner api.SpoolOwner
+
 type syncCache struct {
 	SavedAt           int64                      `json:"saved_at"`
+	AgentID           int64                      `json:"agent_id,omitempty"`
+	Dashboard         string                     `json:"dashboard,omitempty"`
 	Rules             []api.Rule                 `json:"rules,omitempty"`
 	DetectionRules    []api.DetectionRule        `json:"detection_rules,omitempty"`
 	WAFConfig         *api.WAFConfig             `json:"waf_config,omitempty"`
@@ -53,11 +67,22 @@ var syncCacheState struct {
 	savedAt time.Time
 }
 
-// syncCacheOf picks from a sync what the cache keeps. Lists the sync applies
-// only when non-empty (malware signatures and allow list) keep their
-// previous cached value when empty, as the scanner keeps them.
+// syncCacheOf picks from a sync what the cache keeps.
+//
+//   - Rules: a sync listing no rule keeps the rules in force (see
+//     syncAndApply: the dashboard's sync always sends an empty placeholder,
+//     the rules come over the WebSocket); a sync listing rules is the
+//     whole list and replaces them.
+//   - Malware signatures: an empty list keeps the previous ones, as the
+//     scanner does: the sync sends an empty placeholder, the signatures
+//     come from their own endpoint.
+//   - Malware allow list: a list present in the sync, even empty, replaces
+//     the previous one (the user cleared it); an absent one (null, or not
+//     sent when the dashboard could not read it) keeps it.
 func syncCacheOf(s *api.SyncResponse, prev *syncCache) syncCache {
 	c := syncCache{
+		AgentID:           syncCacheOwner.AgentID,
+		Dashboard:         syncCacheOwner.Dashboard,
 		WAFConfig:         s.Config.WAFConfig,
 		BotPolicy:         s.BotPolicy,
 		MonitorConfig:     s.Config.MonitorConfig,
@@ -66,14 +91,10 @@ func syncCacheOf(s *api.SyncResponse, prev *syncCache) syncCache {
 		MalwareScanConfig: s.Config.MalwareScanConfig,
 	}
 	for _, r := range s.Rules {
-		if r.CountryCode != nil && *r.CountryCode != "" {
-			continue
-		}
-		if r.Status == "pending" || r.Status == "synced" {
+		if cacheableRule(r) {
 			c.Rules = append(c.Rules, r)
 		}
 	}
-	// A sync listing no rule keeps the rules in force (see syncAndApply).
 	if len(s.Rules) == 0 && prev != nil {
 		c.Rules = prev.Rules
 	}
@@ -86,7 +107,7 @@ func syncCacheOf(s *api.SyncResponse, prev *syncCache) syncCache {
 		if len(c.MalwareSignatures) == 0 {
 			c.MalwareSignatures = prev.MalwareSignatures
 		}
-		if len(c.MalwareAllowlist) == 0 {
+		if c.MalwareAllowlist == nil {
 			c.MalwareAllowlist = prev.MalwareAllowlist
 		}
 		if c.MalwareScanConfig == nil {
@@ -96,8 +117,18 @@ func syncCacheOf(s *api.SyncResponse, prev *syncCache) syncCache {
 	return c
 }
 
-// loadSyncCache reads the cache; nil when there is none or it is unreadable
-// (set aside as .corrupt, as protstate.go does).
+// cacheableRule: a rule the firewall applies (not a country rule, which the
+// geoip check handles) and in force.
+func cacheableRule(r api.Rule) bool {
+	if r.CountryCode != nil && *r.CountryCode != "" {
+		return false
+	}
+	return r.Status == "pending" || r.Status == "synced"
+}
+
+// loadSyncCache reads the cache; nil when there is none, it is unreadable
+// (set aside as .corrupt, as protstate.go does) or it belongs to another
+// agent or dashboard (removed).
 func loadSyncCache() *syncCache {
 	data, err := os.ReadFile(syncCachePath)
 	if err != nil {
@@ -112,18 +143,34 @@ func loadSyncCache() *syncCache {
 		_ = os.Rename(syncCachePath, syncCachePath+".corrupt")
 		return nil
 	}
+	if (c.AgentID != 0 || c.Dashboard != "") && (c.AgentID != syncCacheOwner.AgentID || c.Dashboard != syncCacheOwner.Dashboard) {
+		log.Printf("[sync-cache] %s was left by agent %d of dashboard %s, this is agent %d of dashboard %s: discarded",
+			syncCachePath, c.AgentID, c.Dashboard, syncCacheOwner.AgentID, syncCacheOwner.Dashboard)
+		_ = os.Remove(syncCachePath)
+		return nil
+	}
 	return &c
 }
 
 // lastSyncCache is the cache as last saved or restored, for syncCacheOf.
 var lastSyncCache *syncCache
 
+// syncCacheKey is c without SavedAt, to tell whether it changed.
+func syncCacheKey(c syncCache) ([]byte, error) {
+	c.SavedAt = 0
+	return json.Marshal(c)
+}
+
 // saveSyncCache stores what a successful sync applied, when it changed.
 func saveSyncCache(s *api.SyncResponse) {
 	syncCacheState.Lock()
 	defer syncCacheState.Unlock()
-	c := syncCacheOf(s, lastSyncCache)
-	key, err := json.Marshal(c)
+	storeSyncCacheLocked(syncCacheOf(s, lastSyncCache))
+}
+
+// storeSyncCacheLocked writes c when it changed. syncCacheState held.
+func storeSyncCacheLocked(c syncCache) {
+	key, err := syncCacheKey(c)
 	if err != nil {
 		return
 	}
@@ -138,6 +185,44 @@ func saveSyncCache(s *api.SyncResponse) {
 	}
 	syncCacheState.last, syncCacheState.savedAt = key, now
 	lastSyncCache = &c
+}
+
+// cacheDashboardRule adds (or replaces) a rule the WebSocket delivered and
+// the firewall applied, so a restart before the next sync keeps it.
+func cacheDashboardRule(r api.Rule) {
+	if r.Status == "" {
+		r.Status = "pending" // the WebSocket message may not carry it
+	}
+	if !cacheableRule(r) {
+		return
+	}
+	updateCachedRules(func(rules []api.Rule) []api.Rule {
+		rules = slices.DeleteFunc(rules, func(x api.Rule) bool { return x.ID == r.ID })
+		return append(rules, r)
+	})
+}
+
+// uncacheDashboardRule drops a rule deleted from the dashboard (WebSocket
+// rule.removed) from the cache, so a restart does not bring it back.
+func uncacheDashboardRule(id int64) {
+	updateCachedRules(func(rules []api.Rule) []api.Rule {
+		return slices.DeleteFunc(rules, func(x api.Rule) bool { return x.ID == id })
+	})
+}
+
+func updateCachedRules(f func([]api.Rule) []api.Rule) {
+	syncCacheState.Lock()
+	defer syncCacheState.Unlock()
+	c := syncCache{AgentID: syncCacheOwner.AgentID, Dashboard: syncCacheOwner.Dashboard}
+	if lastSyncCache != nil {
+		c = *lastSyncCache
+		c.AgentID, c.Dashboard = syncCacheOwner.AgentID, syncCacheOwner.Dashboard
+	}
+	c.Rules = f(slices.Clone(c.Rules))
+	if len(c.Rules) == 0 {
+		c.Rules = nil
+	}
+	storeSyncCacheLocked(c)
 }
 
 // syncCacheSavedAt is when the cache was last written (zero: never).
@@ -173,9 +258,7 @@ func restoreSyncCache(c *syncCache, ws banWatchers) {
 		return
 	}
 	syncCacheState.Lock()
-	if key, err := json.Marshal(syncCache{Rules: c.Rules, DetectionRules: c.DetectionRules, WAFConfig: c.WAFConfig,
-		BotPolicy: c.BotPolicy, MonitorConfig: c.MonitorConfig, MalwareSignatures: c.MalwareSignatures,
-		MalwareAllowlist: c.MalwareAllowlist, MalwareScanConfig: c.MalwareScanConfig}); err == nil {
+	if key, err := syncCacheKey(*c); err == nil {
 		syncCacheState.last = key
 	}
 	if c.SavedAt > 0 {
@@ -258,7 +341,8 @@ func applyWAFConfig(webW *watcher.WebWatcher, c *api.WAFConfig) {
 }
 
 // applyMalwareSignatures loads the dashboard's signatures (none: the ones
-// loaded stay).
+// loaded stay, because the sync sends an empty placeholder and the
+// signatures come from their own endpoint).
 func applyMalwareSignatures(sigs []api.MalwareSyncSignature) {
 	if len(sigs) == 0 || malwareScanner == nil {
 		return
@@ -279,10 +363,11 @@ func applyMalwareSignatures(sigs []api.MalwareSyncSignature) {
 	malwareScanner.LoadDynamicSignatures(dyn)
 }
 
-// applyMalwareAllowlist sets the findings marked as false positives (none:
-// the list loaded stays).
+// applyMalwareAllowlist sets the findings marked as false positives: a
+// list, even empty, replaces the one loaded; nil (absent from the sync)
+// keeps it.
 func applyMalwareAllowlist(list []api.MalwareIgnoreEntry) {
-	if len(list) == 0 || malwareAllowList == nil {
+	if list == nil || malwareAllowList == nil {
 		return
 	}
 	entries := make([]malware.IgnoreEntry, len(list))

@@ -86,3 +86,84 @@ func TestOfflineAlertRoundTrip(t *testing.T) {
 		t.Fatalf("%+v", out)
 	}
 }
+
+func TestResolveAlertCommandSymlinksAndDirectories(t *testing.T) {
+	dir := t.TempDir()
+	safe := filepath.Join(dir, "safe")
+	if err := os.Mkdir(safe, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	good := filepath.Join(safe, "alert.sh")
+	if err := os.WriteFile(good, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.sh")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A symlink is followed, and the resolved path is what runs.
+	got, err := ResolveAlertCommand(link)
+	if err != nil || got != want {
+		t.Fatalf("symlink: %q %v, want %q", got, err, want)
+	}
+
+	// A group/other-writable directory anywhere above the file: refused,
+	// also when reached through a symlink.
+	open := filepath.Join(dir, "open")
+	if err := os.Mkdir(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	deep := filepath.Join(open, "sub")
+	if err := os.Mkdir(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inOpen := filepath.Join(deep, "alert.sh")
+	if err := os.WriteFile(inOpen, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkToOpen := filepath.Join(safe, "via-link.sh")
+	if err := os.Symlink(inOpen, linkToOpen); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{inOpen, linkToOpen} {
+		if _, err := ResolveAlertCommand(p); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+			t.Errorf("%s: %v", p, err)
+		}
+		if _, cmd, err := (&Config{OfflineAlertCommand: p}).OfflineAlert(); err == nil || cmd != "" {
+			t.Errorf("%s accepted by OfflineAlert", p)
+		}
+	}
+
+	// A sticky shared directory (like /tmp) is fine when the entry under it
+	// belongs to root or the agent's user (here: this test's user).
+	sticky := filepath.Join(dir, "sticky")
+	if err := os.Mkdir(sticky, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	inSticky := filepath.Join(sticky, "alert.sh")
+	if err := os.WriteFile(inSticky, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveAlertCommand(inSticky); err != nil {
+		t.Fatalf("own file in a sticky directory refused: %v", err)
+	}
+
+	// A dangling symlink: refused.
+	dangling := filepath.Join(dir, "dangling.sh")
+	if err := os.Symlink(filepath.Join(dir, "nowhere"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveAlertCommand(dangling); err == nil {
+		t.Fatal("dangling symlink accepted")
+	}
+}

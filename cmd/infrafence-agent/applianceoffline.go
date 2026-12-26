@@ -19,12 +19,16 @@ import (
 // allow list, Learning mode, the blocked countries, threat-feed blocking,
 // port scan settings and the brute-force threshold. The bans have their own
 // file (pf-state.json). Restored before the first table setup; the first
-// successful sync replaces them.
+// successful sync replaces them. The file names the agent and its
+// dashboard (api.DashboardID): settings of another agent or dashboard are
+// discarded at start; a file without them (before 1.0.53) is used.
 
 func applianceSettingsPath() string { return filepath.Join(applianceStateDir, "sync-settings.json") }
 
 type applianceSaved struct {
 	SavedAt     int64    `json:"saved_at"`
+	AgentID     int64    `json:"agent_id,omitempty"`
+	Dashboard   string   `json:"dashboard,omitempty"`
 	Allow       []string `json:"allow"`
 	Countries   []string `json:"countries"`
 	Learning    bool     `json:"learning"`
@@ -37,6 +41,7 @@ type applianceSaved struct {
 
 // saveSettings stores the settings of a successful sync when they changed.
 func (a *appliance) saveSettings(s applianceSaved) {
+	s.AgentID, s.Dashboard = a.cfg.AgentID, api.DashboardID(a.cfg.ServerURL)
 	a.mu.Lock()
 	same := a.saved != nil && savedEqual(*a.saved, s)
 	a.mu.Unlock()
@@ -59,7 +64,8 @@ func (a *appliance) saveSettings(s applianceSaved) {
 
 func savedEqual(x, y applianceSaved) bool {
 	x.SavedAt, y.SavedAt = 0, 0
-	return slices.Equal(x.Allow, y.Allow) && slices.Equal(x.Countries, y.Countries) &&
+	return x.AgentID == y.AgentID && x.Dashboard == y.Dashboard &&
+		slices.Equal(x.Allow, y.Allow) && slices.Equal(x.Countries, y.Countries) &&
 		x.Learning == y.Learning && x.ThreatOn == y.ThreatOn && x.ScanOn == y.ScanOn && x.ScanBan == y.ScanBan &&
 		x.BFThreshold == y.BFThreshold && x.BFWindow == y.BFWindow
 }
@@ -74,6 +80,12 @@ func (a *appliance) restoreSettings() *applianceSaved {
 	var s applianceSaved
 	if err := json.Unmarshal(data, &s); err != nil {
 		log.Printf("[appliance] %s is not valid (%v): starting without the saved settings", applianceSettingsPath(), err)
+		return nil
+	}
+	if dash := api.DashboardID(a.cfg.ServerURL); (s.AgentID != 0 || s.Dashboard != "") && (s.AgentID != a.cfg.AgentID || s.Dashboard != dash) {
+		log.Printf("[appliance] %s was saved by agent %d of dashboard %s, this is agent %d of dashboard %s: discarded",
+			applianceSettingsPath(), s.AgentID, s.Dashboard, a.cfg.AgentID, dash)
+		_ = os.Remove(applianceSettingsPath())
 		return nil
 	}
 	a.store.SetMonitor(s.Learning)

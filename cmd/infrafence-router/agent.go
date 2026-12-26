@@ -118,7 +118,7 @@ func newAgent(cfg *config.Config, set settings) (*agent, error) {
 	}
 	a.client.SetVersion(version)
 	if err := ensureStateDir(stateDir); err == nil {
-		a.client.SetEventSpool(filepath.Join(stateDir, "events.spool"))
+		a.client.SetEventSpool(filepath.Join(stateDir, "events.spool"), cfg.AgentID)
 	} else {
 		log.Printf("[agent] state directory: %v", err)
 	}

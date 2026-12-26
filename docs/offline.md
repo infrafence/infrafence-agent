@@ -100,11 +100,16 @@ Two optional keys in the agent's config file
   (default 15). A value out of range is logged and the default is used.
 - `offline_alert_command`: an executable run at the warning, at each
   reminder and on recovery. It is run directly, with no shell and no
-  arguments, from `/`, with no input, for at most 30 seconds (then killed),
-  one run at a time; its first 512 bytes of output are logged. It must be an
-  absolute path to a regular file that is executable, owned by root and
-  writable by no one else; otherwise it is not used and the reason is
-  logged. Its whole environment:
+  arguments, from `/`, with no input, for at most 30 seconds (then killed
+  together with any process it started), one run at a time; its first 512
+  bytes of output are logged. It must be an absolute path to a regular file
+  that is executable, owned by root and writable by no one else, and every
+  directory above it must be owned by root and writable by no one else
+  (a shared directory with the sticky bit, like `/tmp`, only if the entry
+  under it is owned by root). Symlinks are followed and the target is what
+  is checked and run. The check is made at start and again right before
+  each run: if it fails the command is not used (or not run) and the reason
+  is logged. Its whole environment:
 
   | Variable | Value |
   |---|---|

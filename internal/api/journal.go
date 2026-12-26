@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,15 +36,22 @@ import (
 // percent of the space free on its filesystem (counting its own). When an
 // append does not fit, compact makes room as the memory queue does: attack
 // events are merged first (aggregate), then the oldest dropped, non-urgent
-// ones first, until a tenth of the limit is free. The other events are never
-// dropped for room: when only they fill the journal, the append takes what
-// fits and the rest stays in memory.
+// ones first, until a tenth of the limit is free. Before attack events are
+// dropped, the events of one type that is not an attack holding more than
+// journalTypeShare percent of the limit (a flood of malware_realtime, say)
+// lose their oldest down to that share, so one such type cannot push every
+// attack event out. Within their share the other events are never dropped
+// for room: when only they fill the journal, the append takes what fits and
+// the rest stays in memory.
 const (
 	eventJournalDir      = "event-journal"
 	eventJournalMaxBytes = 256 << 20
 	journalFreeShare     = 5 // percent
-	journalSegMin        = 16 << 10
-	journalSegMax        = 4 << 20
+	// journalTypeShare: the most of the limit one type of event that is
+	// not an attack may keep when the journal is full (percent).
+	journalTypeShare = 25
+	journalSegMin    = 16 << 10
+	journalSegMax    = 4 << 20
 	// journalRecordMax bounds one record; limitEvent keeps events far below.
 	journalRecordMax = 1 << 20
 	journalCursor    = "cursor"
@@ -301,7 +309,8 @@ func (j *journal) append(qs []queuedEvent) (rest []queuedEvent, merged, dropped 
 	}
 	limit := j.limit()
 	if j.bytes+need > limit {
-		merged, dropped = j.compact(limit-limit/10-need, limit)
+		incoming := slices.ContainsFunc(qs, func(q queuedEvent) bool { return q.attack })
+		merged, dropped = j.compact(limit-limit/10-need, limit, incoming)
 	}
 	if j.bytes+need > limit {
 		// Still full: the attack events of qs are dropped, then the others
@@ -453,8 +462,11 @@ func (j *journal) commit(p journalPos) error {
 
 // compact merges, then drops, attack events from the oldest segments until
 // the journal holds at most target bytes, and returns how many it merged and
-// dropped. The segment appended to is closed first.
-func (j *journal) compact(target, limit int64) (merged, dropped int) {
+// dropped. Before dropping attack events, when there are attack events to
+// keep (in the journal or incoming: being appended), a type that is not an
+// attack over its share loses its oldest (capTypes). The segment appended to
+// is closed first.
+func (j *journal) compact(target, limit int64, incoming bool) (merged, dropped int) {
 	j.closeActive()
 	target = max(target, 0)
 	load := func(i int) []queuedEvent {
@@ -480,6 +492,10 @@ func (j *journal) compact(target, limit int64) (merged, dropped int) {
 		}
 		j.segs[i].merged = true
 	}
+	if j.bytes > target {
+		dropped += j.capTypes(target, limit, incoming, load)
+	}
+	capped := dropped
 	for _, take := range []func(queuedEvent) bool{attackNotUrgent, attackAny} {
 		for i := 0; i < len(j.segs) && j.bytes > target; i++ {
 			if j.segs[i].noAttack {
@@ -511,10 +527,76 @@ func (j *journal) compact(target, limit int64) (merged, dropped int) {
 			j.segs[i].noAttack = attacks == 0
 		}
 	}
-	if merged > 0 || dropped > 0 {
-		log.Printf("[api] event journal full (%d MB): merged %d and dropped %d attack events", limit>>20, merged, dropped)
+	if merged > 0 || dropped > capped {
+		log.Printf("[api] event journal full (%d MB): merged %d and dropped %d attack events", limit>>20, merged, dropped-capped)
 	}
 	return merged, dropped
+}
+
+// capTypes drops the oldest events of each type that is not an attack and
+// holds more than journalTypeShare percent of limit, down to that share or
+// until the journal holds target bytes, and returns how many it dropped.
+// Only when there are attack events to make room for (incoming, or in the
+// journal): a journal of such events alone keeps them all.
+func (j *journal) capTypes(target, limit int64, incoming bool, load func(int) []queuedEvent) int {
+	share := limit * journalTypeShare / 100
+	size := map[string]int64{}
+	attacks := incoming
+	for i := range j.segs {
+		for _, q := range load(i) {
+			if q.attack {
+				attacks = true
+			} else {
+				if line, err := encodeRecord(q); err == nil {
+					size[q.ev.Type] += int64(len(line))
+				}
+			}
+		}
+	}
+	if !attacks {
+		return 0
+	}
+	excess := map[string]int64{}
+	for t, n := range size {
+		if n > share {
+			excess[t] = n - share
+		}
+	}
+	if len(excess) == 0 {
+		return 0
+	}
+	dropped := 0
+	byType := map[string]int{}
+	for i := 0; i < len(j.segs) && j.bytes > target && len(excess) > 0; i++ {
+		qs := load(i)
+		over := j.bytes - target
+		kept := qs[:0:0]
+		n := 0
+		for _, q := range qs {
+			if ex := excess[q.ev.Type]; !q.attack && ex > 0 && over > 0 {
+				if line, err := encodeRecord(q); err == nil {
+					l := int64(len(line))
+					over -= l
+					if ex -= l; ex > 0 {
+						excess[q.ev.Type] = ex
+					} else {
+						delete(excess, q.ev.Type)
+					}
+				}
+				n++
+				byType[q.ev.Type]++
+				continue
+			}
+			kept = append(kept, q)
+		}
+		if n > 0 && j.rewrite(i, kept) == nil {
+			dropped += n
+		}
+	}
+	for t, n := range byType {
+		log.Printf("[api] event journal full (%d MB): dropped the %d oldest %s events, over %d%% of the journal", limit>>20, n, t, journalTypeShare)
+	}
+	return dropped
 }
 
 // rewrite replaces segment i with qs (for the head, from the cursor on, and

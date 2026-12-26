@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -372,7 +373,7 @@ func TestJournalCommitAfterCompactionResendsNotLoses(t *testing.T) {
 		t.Fatal(err)
 	}
 	// ...but a compaction rewrote the head before the commit.
-	if merged, _ := j.compact(0, 1<<20); merged == 0 {
+	if merged, _ := j.compact(0, 1<<20, false); merged == 0 {
 		t.Fatal("nothing merged: the test does not rewrite the head")
 	}
 	_ = j.commit(pos) // stale: ignored, the batch is sent again
@@ -599,9 +600,16 @@ func eventServer(t *testing.T, status func() int) (*httptest.Server, func() []st
 
 func TestRestartDuringOutageKeepsEveryEvent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "unsent-events.json")
-	down, _ := eventServer(t, func() int { return http.StatusBadGateway })
-	c := New(down.URL, "tok")
-	c.SetEventSpool(path)
+	// One dashboard address (the journal belongs to it), down then up.
+	var isUp atomic.Bool
+	srv, got := eventServer(t, func() int {
+		if isUp.Load() {
+			return http.StatusOK
+		}
+		return http.StatusBadGateway
+	})
+	c := New(srv.URL, "tok")
+	c.SetEventSpool(path, 1)
 	var events []EventRequest
 	for i := 0; i < 250; i++ {
 		events = append(events, EventRequest{Type: "port_scan", Severity: "low", Details: map[string]string{"n": strconv.Itoa(i)}})
@@ -619,9 +627,9 @@ func TestRestartDuringOutageKeepsEveryEvent(t *testing.T) {
 		t.Fatal("the old spool file was written although the journal took the events")
 	}
 	// The next start, the dashboard is back.
-	up, got := eventServer(t, func() int { return http.StatusOK })
-	c2 := New(up.URL, "tok")
-	c2.SetEventSpool(path)
+	isUp.Store(true)
+	c2 := New(srv.URL, "tok")
+	c2.SetEventSpool(path, 1)
 	eventually5s(t, "the replay", func() bool { return len(got()) >= 250 })
 	for i, g := range got() {
 		if g != "port_scan:"+strconv.Itoa(i) {
@@ -639,7 +647,7 @@ func TestOldSpoolFileIsReadOnceWithTheJournal(t *testing.T) {
 	}
 	up, got := eventServer(t, func() int { return http.StatusOK })
 	c := New(up.URL, "tok")
-	c.SetEventSpool(path)
+	c.SetEventSpool(path, 1)
 	if err := c.CloseEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +661,7 @@ func TestOldSpoolFileIsReadOnceWithTheJournal(t *testing.T) {
 		t.Fatalf("journal not created next to the spool: %v", err)
 	}
 	c2 := New(up.URL, "tok")
-	c2.SetEventSpool(path)
+	c2.SetEventSpool(path, 1)
 	_ = c2.CloseEvents(context.Background())
 	if g := got(); len(g) != 1 {
 		t.Fatalf("sent %v at the second start, want nothing new", g)
@@ -669,7 +677,7 @@ func TestNoJournalFallsBackToTheSpoolFile(t *testing.T) {
 	path := filepath.Join(base, "unsent-events.json")
 	down, _ := eventServer(t, func() int { return http.StatusBadGateway })
 	c := New(down.URL, "tok")
-	c.SetEventSpool(path)
+	c.SetEventSpool(path, 1)
 	_ = c.ReportEvents([]EventRequest{{Type: "quarantine_completed", Severity: "info"}, {Type: "port_scan", Severity: "low"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -688,5 +696,114 @@ func eventually5s(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestJournalOfAnotherAgentOrDashboardDiscarded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "unsent-events.json")
+	dir := filepath.Join(filepath.Dir(path), eventJournalDir)
+	down, _ := eventServer(t, func() int { return http.StatusBadGateway })
+	c := New(down.URL, "tok")
+	c.SetEventSpool(path, 5)
+	_ = c.ReportEvents([]EventRequest{{Type: "port_scan", Severity: "low", Details: map[string]string{"n": "1"}}})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_ = c.CloseEvents(ctx)
+	if c.EventQueueInfo().OnDisk != 1 {
+		t.Fatal("event not kept")
+	}
+	owner, err := os.ReadFile(filepath.Join(dir, journalOwnerFile))
+	if err != nil || strings.Contains(string(owner), "tok") || strings.Contains(string(owner), "127.0.0.1") {
+		t.Fatalf("owner %s %v", owner, err)
+	}
+	if err := writeSpool(path, []EventRequest{{Type: "update_completed", Severity: "info"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The same dashboard, another agent id (a new registration that kept
+	// the files): nothing of the earlier agent is sent.
+	_, got := eventServer(t, func() int { return http.StatusOK })
+	c2 := New(down.URL, "tok2")
+	c2.SetEventSpool(path, 6)
+	if info := c2.EventQueueInfo(); info.OnDisk != 0 {
+		t.Fatalf("events of agent 5 kept for agent 6: %+v", info)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("spool of the earlier agent not removed")
+	}
+	if len(got()) != 0 {
+		t.Fatal("events sent")
+	}
+	_ = c2.CloseEvents(context.Background())
+
+	// Another dashboard, same id.
+	if o, _ := os.ReadFile(filepath.Join(dir, journalOwnerFile)); !strings.Contains(string(o), `"agent_id":6`) {
+		t.Fatalf("owner not rewritten: %s", o)
+	}
+	if c.Owner(6) == New("https://other.example", "").Owner(6) {
+		t.Fatal("dashboards not told apart")
+	}
+	if DashboardID("https://Dash.example/") != DashboardID("https://dash.example") {
+		t.Fatal("trailing slash or case changes the dashboard id")
+	}
+}
+
+func TestJournalOneOtherTypeCappedForAttacks(t *testing.T) {
+	const limit = 128 << 10
+	j, _ := testJournal(t, limit)
+	// A flood of realtime malware findings fills the journal on its own:
+	// all kept (nothing to make room for).
+	n := 0
+	for {
+		var qs []queuedEvent
+		for i := 0; i < 50; i++ {
+			e := EventRequest{Type: "malware_realtime", Severity: "high", Details: map[string]string{"n": strconv.Itoa(n), "pad": string(make([]byte, 200))}}
+			qs = append(qs, queued(e, journalT0.Add(time.Duration(n)*time.Second)))
+			n++
+		}
+		rest, _, d, err := j.append(qs)
+		if err != nil || d != 0 {
+			t.Fatalf("dropped %d, %v", d, err)
+		}
+		if len(rest) > 0 {
+			break
+		}
+	}
+	// A few integrity events of another type, then attacks: the malware
+	// type is cut down to its share so attack events still fit.
+	if rest, _, _, _ := j.append(numbered(0, 5)); len(rest) != 0 {
+		t.Log("integrity events left in memory (journal full)")
+	}
+	at := journalT0.Add(time.Hour)
+	for k := 0; k < 100; k++ {
+		if _, _, _, err := j.append([]queuedEvent{attackAt(k, at)}); err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(time.Minute)
+	}
+	var malwareBytes int64
+	attacks := 0
+	for {
+		qs, pos, _ := j.peek(eventBatchMax)
+		if len(qs) == 0 {
+			break
+		}
+		for _, q := range qs {
+			switch {
+			case q.attack:
+				attacks++
+			case q.ev.Type == "malware_realtime":
+				line, _ := encodeRecord(q)
+				malwareBytes += int64(len(line))
+			}
+		}
+		_ = j.commit(pos)
+	}
+	if attacks == 0 {
+		t.Fatal("the malware flood kept every attack event out")
+	}
+	share := int64(limit * journalTypeShare / 100)
+	if malwareBytes < share-share/10 || malwareBytes > limit {
+		t.Fatalf("malware events %d bytes, share %d: cut below its share or not at all", malwareBytes, share)
 	}
 }

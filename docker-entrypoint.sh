@@ -7,8 +7,17 @@ set -euo pipefail
 # survives the agent's image updates.
 case "${INFRAFENCE_FIPS:-}" in
     1|true|TRUE|True|yes|on)
-        export GODEBUG="${GODEBUG:+${GODEBUG},}fips140=on"
-        echo "[infrafence] FIPS 140-3 mode requested (GODEBUG=fips140=on)."
+        # A fips140 setting already in GODEBUG (e.g. fips140=only) is kept:
+        # Go uses the last one, so appending would weaken it.
+        case ",${GODEBUG:-}," in
+            *,fips140=*)
+                echo "[infrafence] FIPS 140-3 mode: GODEBUG already sets fips140, kept as is (${GODEBUG})."
+                ;;
+            *)
+                export GODEBUG="${GODEBUG:+${GODEBUG},}fips140=on"
+                echo "[infrafence] FIPS 140-3 mode requested (GODEBUG=fips140=on)."
+                ;;
+        esac
         ;;
 esac
 

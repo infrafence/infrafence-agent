@@ -203,6 +203,13 @@ func runRegister(serverURL, name, installToken, mode string) {
 	if err := config.Save(cfg); err != nil {
 		log.Fatalf("Failed to save config: %v", err)
 	}
+	// A new agent starts clean: nothing of an earlier registration (cached
+	// sync, undelivered events, status) is used or sent (agentstate.go).
+	if removed, err := clearAgentState(); err != nil {
+		log.Printf("State of the earlier registration not fully removed: %v", err)
+	} else if len(removed) > 0 {
+		log.Printf("State of the earlier registration removed: %v", removed)
+	}
 
 	log.Printf("Agent registered successfully (id=%d)", resp.Agent.ID)
 	log.Printf("Config saved to %s", config.Path())
@@ -229,7 +236,7 @@ func runAgent() {
 	})
 	apiClient.SetVersion(version)
 	// Urgent events not delivered at the last shutdown are sent again.
-	apiClient.SetEventSpool("/var/lib/infrafence/unsent-events.json")
+	apiClient.SetEventSpool(unsentEventsPath, cfg.AgentID)
 	// Events still queued are sent before a restart and on shutdown.
 	updater.BeforeRestart = func() {
 		ctx, cancel := context.WithTimeout(context.Background(), eventFlushTimeout)
@@ -330,6 +337,7 @@ func runAgent() {
 	firewall.Init()
 	// The dashboard's firewall rules and the rest of the last sync
 	// (synccache.go): the rules now, the rest before the watchers run.
+	syncCacheOwner = apiClient.Owner(cfg.AgentID)
 	cachedSync := loadSyncCache()
 	restoreSyncRules(cachedSync)
 	// Bans expire on time on this server, with or without the dashboard.
@@ -892,7 +900,7 @@ func runAgent() {
 		},
 		OnRuleCreated: func(p ws.RuleCreatedPayload) {
 			log.Printf("[reverb] rule.created: id=%d type=%s", p.ID, p.Type)
-			applyAndAckRule(apiClient, api.Rule{
+			r := api.Rule{
 				ID:        p.ID,
 				Type:      p.Type,
 				Protocol:  p.Protocol,
@@ -900,7 +908,11 @@ func runAgent() {
 				IPRange:   p.IPRange,
 				Port:      p.Port,
 				Status:    p.Status,
-			})
+			}
+			// Kept for a restart before the next sync (synccache.go).
+			if applyAndAckRule(apiClient, r) {
+				cacheDashboardRule(r)
+			}
 		},
 		OnRuleRemoved: func(p ws.RuleRemovedPayload) {
 			log.Printf("[reverb] rule.removed: id=%d", p.ID)
@@ -1724,8 +1736,9 @@ func importExistingRules(client *api.Client) {
 	log.Printf("[import] complete — imported=%d, skipped=%d, total=%d", resp.Imported, resp.Skipped, resp.Total)
 }
 
-// applyAndAckRule applies a single firewall rule and sends the ack back to the server.
-func applyAndAckRule(client *api.Client, r api.Rule) {
+// applyAndAckRule applies a single firewall rule and sends the ack back to
+// the server; true when the rule was applied.
+func applyAndAckRule(client *api.Client, r api.Rule) bool {
 	spec := firewall.RuleSpec{
 		Type:      r.Type,
 		Protocol:  r.Protocol,
@@ -1743,17 +1756,20 @@ func applyAndAckRule(client *api.Client, r api.Rule) {
 		}); ackErr != nil {
 			log.Printf("[api] failed to ack rule %d: %v", r.ID, ackErr)
 		}
-		return
+		return false
 	}
 
 	if err := client.AckRule(r.ID, api.RuleAckRequest{Status: "applied"}); err != nil {
 		log.Printf("[api] failed to ack rule %d: %v", r.ID, err)
 	}
+	return true
 }
 
 // removeDashboardRule removes a rule deleted from the dashboard from the
-// firewall at once.
+// firewall at once, and from the sync cache so a restart does not bring it
+// back.
 func removeDashboardRule(id int64) {
+	uncacheDashboardRule(id)
 	had, err := firewall.RemoveRuleID(id)
 	switch {
 	case err != nil:

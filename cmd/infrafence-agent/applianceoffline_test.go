@@ -43,7 +43,10 @@ func TestApplianceRestartOfflineKeepsProtection(t *testing.T) {
 	}
 
 	// Restart: the dashboard does not answer.
-	cfg := &config.Config{ServerURL: "http://127.0.0.1:1", AgentToken: "agent-token-for-tests", AgentID: 7}
+	dash.mu.Lock()
+	dash.down = true
+	dash.mu.Unlock()
+	cfg := &config.Config{ServerURL: a.cfg.ServerURL, AgentToken: "agent-token-for-tests", AgentID: 7}
 	client := api.New(cfg.ServerURL, cfg.AgentToken)
 	f := pftest.NewFake()
 	b := newAppliance(cfg, client, f.Run)
@@ -104,17 +107,50 @@ func TestApplianceRestartOfflineKeepsLearning(t *testing.T) {
 	if err := a.sync(); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{ServerURL: "http://127.0.0.1:1", AgentToken: "t", AgentID: 7}
+	dash.mu.Lock()
+	dash.down = true
+	dash.mu.Unlock()
+	cfg := &config.Config{ServerURL: a.cfg.ServerURL, AgentToken: "t", AgentID: 7}
 	f := pftest.NewFake()
 	b := newAppliance(cfg, api.New(cfg.ServerURL, cfg.AgentToken), f.Run)
 	b.refreshConfig(true)
 	b.store.Load()
-	b.restoreSettings()
+	if b.restoreSettings() == nil {
+		t.Fatal("settings not restored")
+	}
 	b.guardTick()
 	if got := positiveEntries(f.Entries(pf.TableBans)); len(got) != 0 {
 		t.Fatalf("Learning restored but bans blocked: %v", got)
 	}
 	if b.applianceState().Protection != "learning" {
 		t.Fatal(b.applianceState().Protection)
+	}
+}
+
+// Settings saved by another agent or for another dashboard are not used.
+func TestApplianceSettingsOfAnotherAgentDiscarded(t *testing.T) {
+	a, _, _ := testAppliance(t)
+	if err := a.sync(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(applianceSettingsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), a.cfg.ServerURL) || !strings.Contains(string(data), `"agent_id":7`) {
+		t.Fatalf("saved identity: %s", data)
+	}
+	for _, cfg := range []*config.Config{
+		{ServerURL: a.cfg.ServerURL, AgentToken: "t", AgentID: 8},
+		{ServerURL: "https://other.example", AgentToken: "t", AgentID: 7},
+	} {
+		os.WriteFile(applianceSettingsPath(), data, 0o600)
+		b := newAppliance(cfg, api.New(cfg.ServerURL, cfg.AgentToken), pftest.NewFake().Run)
+		if b.restoreSettings() != nil {
+			t.Fatalf("settings of agent 7 used by %+v", cfg)
+		}
+		if _, err := os.Stat(applianceSettingsPath()); !os.IsNotExist(err) {
+			t.Fatal("settings of another agent not removed")
+		}
 	}
 }

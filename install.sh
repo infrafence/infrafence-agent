@@ -1170,6 +1170,11 @@ uninstall() {
     rm -f /var/lib/infrafence/panel-state.json     # bans lifted / addresses allowed from WHM or Plesk
     rm -f /var/lib/infrafence/protection-state.json /var/lib/infrafence/protection-state.json.corrupt  # last known bans, allow list, country blocks
     rm -f /var/lib/infrafence/trust-state.json     # trust badge verification files written (removed by "uninstall --clean")
+    rm -f /var/lib/infrafence/sync-cache.json /var/lib/infrafence/sync-cache.json.corrupt  # last sync of this agent (rules, settings)
+    rm -f /var/lib/infrafence/unsent-events.json /var/lib/infrafence/status.json  # events not delivered at shutdown; local status
+    if [ -d /var/lib/infrafence/event-journal ] && [ ! -L /var/lib/infrafence/event-journal ]; then
+        rm -rf /var/lib/infrafence/event-journal  # events not delivered yet (journal)
+    fi
     rm -f /etc/motd.d/infrafence  # login notice while protection is switched off
     rm -f /run/infrafence/panel.sock && rmdir /run/infrafence 2>/dev/null || true
     rm -f /tmp/infrafence-agent-crash-count /tmp/infrafence-agent-recovered  # before v1.0.29

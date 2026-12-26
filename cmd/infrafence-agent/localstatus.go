@@ -441,7 +441,7 @@ func printStatus(w io.Writer, st localStatus, h statusHealth, now time.Time) {
 	} else {
 		fmt.Fprintf(w, "  Dashboard:     OFFLINE since %s; last sync %s\n", at(d.OfflineSince), at(d.LastSync))
 		if d.LastError != "" {
-			fmt.Fprintf(w, "                 last error: %s\n", d.LastError)
+			fmt.Fprintf(w, "                 last error: %s\n", statusText(d.LastError, statusTextMax))
 		}
 		fmt.Fprintf(w, "                 %d ban(s) made locally since then\n", d.OutageLocalBans)
 	}

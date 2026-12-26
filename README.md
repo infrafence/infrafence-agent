@@ -335,7 +335,7 @@ The file is `/data/coolify/proxy/access.log` on the host and Coolify does not ro
 | Key | Effect |
 |---|---|
 | `offline_alert_after_minutes` | Minutes without the dashboard before the warning (default 15, 1 to 10080) |
-| `offline_alert_command` | Absolute path to an executable run at the warning, each reminder and the recovery: no shell, no arguments, 30-second limit. It must be a regular file owned by root and writable by no one else, or it is refused (logged). Its environment: `INFRAFENCE_EVENT` (`offline`, `offline_reminder`, `online`), `INFRAFENCE_AGENT_ID`, `INFRAFENCE_HOSTNAME`, `INFRAFENCE_OFFLINE_SINCE`, `INFRAFENCE_OFFLINE_SECONDS`, `INFRAFENCE_LOCAL_BANS`, `INFRAFENCE_EVENTS_QUEUED`, `INFRAFENCE_EVENTS_DROPPED`; never the agent token. Default: none |
+| `offline_alert_command` | Absolute path to an executable run at the warning, each reminder and the recovery: no shell, no arguments, 30-second limit (its whole process group is killed). It must be a regular file owned by root and writable by no one else, in directories owned by root and writable by no one else; symlinks are resolved and the target is checked and run. Checked at start and again before each run, or it is refused (logged). Its environment: `INFRAFENCE_EVENT` (`offline`, `offline_reminder`, `online`), `INFRAFENCE_AGENT_ID`, `INFRAFENCE_HOSTNAME`, `INFRAFENCE_OFFLINE_SINCE`, `INFRAFENCE_OFFLINE_SECONDS`, `INFRAFENCE_LOCAL_BANS`, `INFRAFENCE_EVENTS_QUEUED`, `INFRAFENCE_EVENTS_DROPPED`; never the agent token. Default: none |
 
 Details: [docs/offline.md](docs/offline.md).
 

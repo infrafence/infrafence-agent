@@ -275,14 +275,19 @@ func (c *Client) CloseEvents(ctx context.Context) error {
 // (journal.go) in the directory event-journal next to path, which keeps them
 // across outages and restarts; path itself only when the journal is not
 // available, for the urgent events at shutdown. The events a previous run
-// kept are sent, path's once (an older agent wrote it too). Call once at
-// startup.
-func (c *Client) SetEventSpool(path string) {
+// kept are sent, path's once (an older agent wrote it too), unless another
+// agent or dashboard left them (spoolowner.go: agentID is this agent's id).
+// Call once at startup.
+func (c *Client) SetEventSpool(path string, agentID int64) {
 	dir := filepath.Join(filepath.Dir(path), eventJournalDir)
+	owner := c.Owner(agentID)
+	checkJournalOwner(dir, path, owner)
 	j, err := openJournal(dir, eventJournalMaxBytes)
 	if err != nil {
 		log.Printf("[api] event journal %s not available, undelivered events wait in memory: %v", dir, err)
 		j = nil
+	} else if err := writeJournalOwner(dir, owner); err != nil {
+		log.Printf("[api] event journal %s: owner not recorded: %v", dir, err)
 	}
 	c.events.mu.Lock()
 	c.events.spoolPath = path

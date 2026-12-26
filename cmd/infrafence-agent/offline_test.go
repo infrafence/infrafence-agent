@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
 	"github.com/infrafence/infrafence-agent/internal/config"
@@ -261,5 +264,66 @@ func TestAlertRunnerOneAtATimeAndTimeout(t *testing.T) {
 	}
 	if time.Since(start) > 10*time.Second {
 		t.Fatal("hung command not killed")
+	}
+}
+
+func TestRunAlertCommandChecksAgainBeforeRunning(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	script := filepath.Join(dir, "alert.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Valid at start, made world-writable later: not run.
+	if err := os.Chmod(script, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runAlertCommand(context.Background(), script, nil); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("err %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("refused command ran")
+	}
+}
+
+func TestRunAlertCommandKillsProcessGroup(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "freebsd" && runtime.GOOS != "darwin" {
+		t.Skip("no process groups")
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "orphan")
+	script := filepath.Join(dir, "hang.sh")
+	// A background child that would outlive its parent without the group kill.
+	body := "#!/bin/sh\n(sleep 1; touch " + marker + ") >/dev/null 2>&1 &\nsleep 30\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := runAlertCommand(ctx, script, nil); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err %v", err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("child of the alert command survived the timeout")
+	}
+}
+
+func TestStatusTextStripsControlsAndTruncates(t *testing.T) {
+	got := statusText("sync: bad \x1b[2J\x1b]0;pwned\x07 answer\r\nnext", statusTextMax)
+	if strings.ContainsAny(got, "\x1b\x07\r\n") {
+		t.Fatalf("control characters left: %q", got)
+	}
+	long := statusText(strings.Repeat("é", 300), statusTextMax)
+	if len(long) > statusTextMax+len("…") || !utf8.ValidString(long) || !strings.HasSuffix(long, "…") {
+		t.Fatalf("len %d valid %t %q", len(long), utf8.ValidString(long), long[len(long)-8:])
+	}
+	if statusText("short", statusTextMax) != "short" {
+		t.Fatal("short text changed")
+	}
+	m := newLinkMonitor(time.Now, time.Minute)
+	m.note("sync", fmt.Errorf("server returned 502: %s", strings.Repeat("\x1b[31mX", 100)))
+	if st := m.state(); strings.ContainsRune(st.LastError, 0x1b) || len(st.LastError) > statusTextMax+len("…") {
+		t.Fatalf("%q", st.LastError)
 	}
 }

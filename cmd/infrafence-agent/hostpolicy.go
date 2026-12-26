@@ -344,6 +344,16 @@ func cmdUninstall(args []string) {
 	if err := os.Remove(panelStatePath); err == nil {
 		fmt.Println("removed", panelStatePath)
 	}
+	// The last sync, the events not delivered and the local status: a
+	// reinstall, maybe for another dashboard, starts with none of them.
+	removedState, stateErr := clearAgentState()
+	for _, p := range removedState {
+		fmt.Println("removed", p)
+	}
+	if stateErr != nil {
+		fmt.Fprintf(os.Stderr, "could not remove the agent's saved state: %v\n", stateErr)
+		failed = true
+	}
 	// Trust badge verification files (trust.go), then their state.
 	removed, err := removeTrustFiles()
 	for _, p := range removed {

@@ -9,9 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
 	"github.com/infrafence/infrafence-agent/internal/config"
@@ -131,7 +134,7 @@ func (m *linkMonitor) note(what string, err error) {
 			changed = true
 		}
 	} else {
-		m.lastError = what + ": " + err.Error()
+		m.lastError = statusText(what+": "+err.Error(), statusTextMax)
 		if m.online {
 			m.online, m.offlineSince = false, now
 			m.bansAtStart = localBansTotal.Load()
@@ -242,6 +245,27 @@ func logOutage(i outageInfo) {
 	}
 }
 
+// statusTextMax bounds an error kept for the status and the alert command.
+const statusTextMax = 200
+
+// statusText makes s safe to print on a terminal and to pass in the
+// environment: control characters (escape sequences, newlines) and invalid
+// UTF-8 become spaces, and it is cut to max bytes on a character boundary.
+// The error can carry what a server or a proxy answered.
+func statusText(s string, max int) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == utf8.RuneError || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			r = ' '
+		}
+		if b.Len()+utf8.RuneLen(r) > max {
+			return strings.TrimRight(b.String(), " ") + "…"
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // alertRunner runs offline_alert_command, one run at a time: a transition
 // while the previous run is still going is logged and skipped.
 type alertRunner struct {
@@ -304,17 +328,24 @@ func (r *alertRunner) alert(i outageInfo) {
 	}()
 }
 
-// runAlertCommand runs command with env, no shell, no stdin, output
-// captured; killed at the context's end.
+// runAlertCommand checks command again (config.ResolveAlertCommand: the
+// file or a directory above it may have changed since the start) and runs
+// the resolved path with env, no shell, no stdin, output captured. The
+// command gets its own process group, killed whole at the context's end.
 func runAlertCommand(ctx context.Context, command string, env []string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, command)
+	resolved, err := config.ResolveAlertCommand(command)
+	if err != nil {
+		return nil, fmt.Errorf("refused, not run: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, resolved)
 	cmd.Env = env
 	cmd.Dir = "/"
 	cmd.WaitDelay = 5 * time.Second
+	setOwnProcessGroup(cmd)
 	var out bytes.Buffer
 	cmd.Stdout = &limitedBuffer{b: &out, max: 4096}
 	cmd.Stderr = cmd.Stdout
-	err := cmd.Run()
+	err = cmd.Run()
 	if ctx.Err() != nil {
 		err = fmt.Errorf("timed out after %s", alertCommandTimeout)
 	}

@@ -29,7 +29,9 @@ FIPS mode is **off by default**: an agent built with the module behaves exactly 
 | OPNsense | `infrafence_fips="YES"` in `/usr/local/etc/rc.conf.d/infrafence` (not rendered by the plugin), then `service infrafence restart`. |
 
 All of them set `GODEBUG=fips140=on` for the agent process. `fips140=only` (which also makes every
-non-approved algorithm fail) works but is not set by any option and is not recommended.
+non-approved algorithm fail) works but is not set by any option and is not recommended. The container
+image and OPNsense keep a `fips140` setting already in `GODEBUG` (such as `fips140=only`) instead of
+appending `fips140=on`, which would weaken it.
 
 ## What changes in FIPS mode
 
