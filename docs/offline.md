@@ -26,7 +26,7 @@ because a refresh failed.
 | Country database | `/etc/infrafence/geoip-country.mmdb` | daily while a country is blocked |
 | YARA rules | `/etc/infrafence/yara-rules/` | daily (YARA Forge), every sync (dashboard) |
 | Closed ports, egress blocks | `/var/lib/infrafence/firewall-state.json` | when they change |
-| Events not delivered yet | in memory, urgent ones in `/var/lib/infrafence/unsent-events.json` | sent when the dashboard answers |
+| Events not delivered yet | in memory, then after 30 seconds without the dashboard in the event journal `/var/lib/infrafence/event-journal` (at most 256 MB and 5% of free space; attack events merged, then the oldest dropped, first) | sent in their original order when the dashboard answers; each batch carries `sent_at`, so the dashboard stores events sent more than 15 minutes late without alerting for old attacks (malware and file-integrity findings still alert) |
 
 On OPNsense the state lives in `/var/db/infrafence`: `pf-state.json` (bans),
 `sync-settings.json` (allow list, Learning mode, countries, threat-feed
