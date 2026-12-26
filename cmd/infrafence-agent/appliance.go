@@ -122,6 +122,10 @@ type appliance struct {
 	spoofWindow   time.Time
 	gwCache       []string
 	gwAt          time.Time
+	// saved: the settings of the last successful sync, as on disk
+	// (applianceoffline.go); link: the dashboard's reachability.
+	saved *applianceSaved
+	link  *linkMonitor
 }
 
 func newAppliance(cfg *config.Config, client *api.Client, run pf.Runner) *appliance {
@@ -180,6 +184,10 @@ func runAppliance() {
 	if n := a.store.Load(); n > 0 {
 		log.Printf("[pf] %d bans restored from %s", n, applianceBansPath())
 	}
+	// The allow list, Learning mode and the rest of the last sync, before
+	// the first table setup: the dashboard may be unreachable.
+	restored := a.restoreSettings()
+	a.link = startLinkMonitor(cfg, client.EventQueueStats)
 	a.guardTick()
 
 	a.syncs = newSyncRunner(a.sync)
@@ -187,8 +195,13 @@ func runAppliance() {
 	push := &pushListener{runner: a.syncs}
 	a.startGeoUpdater()
 	intel.SetCacheDir(filepath.Join(applianceStateDir, "intel"))
-	feeds, feedsAt := intel.LoadCache[api.ThreatEntry]("threat_feeds.json")
-	a.setThreatFeeds(feeds)
+	feedsAt := a.loadApplianceFeeds()
+	a.applyRestored(restored)
+	// The local status file (localstatus.go), every 30 s and when the
+	// dashboard's reachability changes.
+	status := &statusWriter{path: statusFilePath(), collect: a.collectApplianceStatus}
+	a.link.onChange = func() { go status.write() }
+	go status.run(a.link)
 	_ = a.syncs.Now("initial")
 
 	if cfg.ReverbURL != "" {
@@ -394,6 +407,7 @@ func (a *appliance) report(e api.EventRequest) {
 // sync applies the dashboard's configuration.
 func (a *appliance) sync() error {
 	resp, err := a.client.Sync()
+	a.link.note("sync", err)
 	if err != nil {
 		if wait, busy := retryLater(err); busy {
 			// 429: the dashboard asks to come back later. Not an error,
@@ -479,6 +493,8 @@ func (a *appliance) sync() error {
 	if geoChanged || a.geoSourceIs("") {
 		a.applyCountries()
 	}
+	a.saveSettings(applianceSaved{Allow: allow, Countries: countries, Learning: learning, ThreatOn: threatOn,
+		ScanOn: scanOn, ScanBan: scanBan, BFThreshold: c.BFThreshold, BFWindow: c.BFWindow})
 	a.writeStatus()
 	return nil
 }
@@ -521,11 +537,15 @@ func (a *appliance) runThreatFeeds(ctx context.Context, fetchedAt time.Time) {
 				if err := intel.SaveCache("threat_feeds.json", entries); err != nil {
 					log.Printf("[threat-feed] cache: %v", err)
 				}
+				noteList("threat_feeds", len(entries), fetchedAt, threatFeedsStaleAfter)
 				a.setThreatFeeds(entries)
 				log.Printf("[threat-feed] %d entries downloaded", len(entries))
 				if a.syncs != nil {
 					_ = a.syncs.Now("threat feeds")
 				}
+			} else if len(errs) > 0 {
+				// The cached entries stay in use, however old.
+				noteListFailure("threat_feeds", "threat-feed", errs[0])
 			}
 		}
 		select {
@@ -686,6 +706,7 @@ func (a *appliance) banAndReport(ip, reason, service string, count int, details 
 		return
 	}
 	tookStep()
+	localBansTotal.Add(1)
 	log.Printf("[pf] banned %s: %s (count=%d)", ip, reason, count)
 	d["action"] = "banned"
 	if !quiet {
@@ -1051,6 +1072,7 @@ func (a *appliance) heartbeat(push *pushListener) {
 			EventSpooled: queue.OnDisk, EventSpooledBytes: queue.DiskBytes},
 	}
 	resp, err := a.client.Heartbeat(req)
+	a.link.note("heartbeat", err)
 	if err != nil {
 		if wait, busy := retryLater(err); busy {
 			log.Printf("[heartbeat] the dashboard is busy (429): next heartbeat as usual (asked %s)", wait.Round(time.Second))

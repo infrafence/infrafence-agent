@@ -124,6 +124,9 @@ func main() {
 	case "panel":
 		cmdPanel(os.Args[2:])
 
+	case "status":
+		cmdStatus(os.Args[2:])
+
 	case "version", "--version", "-v":
 		fmt.Printf("infrafence-agent v%s\n", version)
 
@@ -145,6 +148,8 @@ func printUsage() {
 	fmt.Println("  infrafence-agent start")
 	fmt.Println("  infrafence-agent version              print the installed version")
 	fmt.Println("  infrafence-agent check")
+	fmt.Println("  infrafence-agent status [--json]       local status: dashboard reachability, bans, lists in use")
+	fmt.Println("                                        (exit 0 healthy, 1 offline/degraded, 2 no status)")
 	fmt.Println("  infrafence-agent preflight [--json]   read-only host compatibility scan")
 	fmt.Println("  infrafence-agent audit [--upload URL | --no-upload] [--json]")
 	fmt.Println("                                        free read-only security audit of this server")
@@ -248,6 +253,9 @@ func runAgent() {
 
 	log.Printf("Starting InfraFence agent v%s (agent_id=%d)", version, cfg.AgentID)
 
+	// Dashboard reachability and the local offline warning (offline.go).
+	link := startLinkMonitor(cfg, apiClient.EventQueueStats)
+
 	// Deploy recovery script for systemd ExecStartPre (self-heals corrupted binaries)
 	updater.DeployRecoveryScript()
 	// Units installed before the memory ceiling get it (after the line above:
@@ -319,6 +327,10 @@ func runAgent() {
 
 	// Initialize firewall backend (detects ipset, falls back to iptables)
 	firewall.Init()
+	// The dashboard's firewall rules and the rest of the last sync
+	// (synccache.go): the rules now, the rest before the watchers run.
+	cachedSync := loadSyncCache()
+	restoreSyncRules(cachedSync)
 	// Bans expire on time on this server, with or without the dashboard.
 	go runBanExpiry(30*time.Second, modsecDropBans)
 
@@ -684,6 +696,9 @@ func runAgent() {
 		if cached := yaraScanner.LoadRulesCache(); cached != nil {
 			yaraScanner.UpdateRules(cached.Rules)
 		}
+		if at, ok := yaraScanner.RulesUpdatedAt(); ok {
+			touchList("yara_rules", 0, at, yaraRulesStaleAfter)
+		}
 	}
 
 	go runYaraRulesUpdater(apiClient)
@@ -780,13 +795,29 @@ func runAgent() {
 	protCtl.watchers = watchers
 	protCtl.Unlock()
 	restoreSettings(watchers, geo.SetBlocked, geoBlocker.ApplyCountryBlocks)
+	restoreSyncCache(cachedSync, watchers)
 	go watchRefusal(apiClient.Gate(), refusalLimitFor(version), apiClient.ReportEvents)
 
 	// Every sync goes through one runner: never two at once, and bursts of
 	// requests (pushes, heartbeat config version, periodic) are merged.
 	syncs := newSyncRunner(func() error {
-		return syncAndApply(apiClient, w, webW, mailW, dbW, ftpW, geo, geoBlocker, reportUpdateEvent, wsName)
+		err := syncAndApply(apiClient, w, webW, mailW, dbW, ftpW, geo, geoBlocker, reportUpdateEvent, wsName)
+		link.note("sync", err)
+		return err
 	})
+	// The local status file (localstatus.go), every 30 s and when the
+	// dashboard's reachability changes.
+	status := &statusWriter{path: statusFilePath(), collect: func() localStatus {
+		return collectServerStatus(serverStatusDeps{
+			agentID:  cfg.AgentID,
+			link:     link,
+			queue:    apiClient.EventQueueStats,
+			geoPath:  geo.Path,
+			feedPath: threatFeedCache,
+		})
+	}}
+	link.onChange = func() { go status.write() }
+	go status.run(link)
 	startGeoUpdater(apiClient, geo, geoBlocker, syncs.Request)
 	go syncs.Loop(context.Background())
 	// While switched off the agent only asks every 30 minutes; the first
@@ -1058,6 +1089,7 @@ func runAgent() {
 			}
 
 			resp, err := apiClient.Heartbeat(hbReq)
+			link.note("heartbeat", err)
 			if err != nil {
 				// Held back while the dashboard refuses the agent: the
 				// refusal was logged once, the backoff decides the next try.
@@ -1223,31 +1255,15 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		// Apply WAF config from panel
 		if sync.Config.WAFConfig != nil {
 			log.Printf("[sync] applying WAF config: %d enabled types, %d score weights", len(sync.Config.WAFConfig.EnabledTypes), len(sync.Config.WAFConfig.ScorePoints))
-			webW.UpdateWAFConfig(&watcher.WAFConfig{
-				EnabledTypes:     sync.Config.WAFConfig.EnabledTypes,
-				DetectOnlyTypes:  sync.Config.WAFConfig.DetectOnlyTypes,
-				Thresholds:       sync.Config.WAFConfig.Thresholds,
-				ScorePoints:      sync.Config.WAFConfig.ScorePoints,
-				DisabledPatterns: sync.Config.WAFConfig.DisabledPatterns,
-			})
 		} else {
 			log.Println("[sync] no WAF config — all types enabled by default")
-			webW.UpdateWAFConfig(nil)
 		}
+		applyWAFConfig(webW, sync.Config.WAFConfig)
 	}
 
 	// SSH patterns defined in the dashboard for this server, checked in
 	// addition to the built-in ones (an empty list removes them).
-	var customPatterns []watcher.SSHPattern
-	for _, dr := range sync.DetectionRules {
-		if dr.Service != "ssh" {
-			continue
-		}
-		if p := watcher.ParsePattern(dr.Pattern, dr.Reason); p != nil {
-			customPatterns = append(customPatterns, *p)
-		}
-	}
-	w.SetCustomPatterns(customPatterns)
+	applyDetectionRules(w, sync.DetectionRules)
 
 	// Apply whitelists
 	var wlIPs, wlCIDRs []string
@@ -1472,22 +1488,7 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 	applyTrustTokens(client, sync.TrustTokens)
 
 	// Apply dynamic malware signatures from backend
-	if len(sync.MalwareSignatures) > 0 && malwareScanner != nil {
-		dynSigs := make([]malware.Signature, len(sync.MalwareSignatures))
-		for i, s := range sync.MalwareSignatures {
-			dynSigs[i] = malware.Signature{
-				ID:       s.SignatureID,
-				Name:     s.Name,
-				Pattern:  s.Pattern,
-				Severity: s.Severity,
-				Type:     s.Type,
-				IsRegex:  s.IsRegex,
-				PHPOnly:  s.PHPOnly,
-				Priority: s.Priority,
-			}
-		}
-		malwareScanner.LoadDynamicSignatures(dynSigs)
-	}
+	applyMalwareSignatures(sync.MalwareSignatures)
 
 	// Install YARA if requested via dashboard (sync-based, no WebSocket needed)
 	if sync.YaraInstallRequested && (yaraScanner == nil || !yaraScanner.IsAvailable()) {
@@ -1579,36 +1580,15 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 
 	// Apply malware scan schedule config + realtime watcher
 	if sync.Config.MalwareScanConfig != nil {
-		cfg := sync.Config.MalwareScanConfig
-		malwareScheduler.UpdateConfig(cfg.Enabled, cfg.IntervalHours, cfg.Intensity)
-		malwareCustomPaths = cfg.CustomScanPaths
-		applyMalwareScanLimits(cfg)
-
-		// Start/stop realtime watcher based on malware scan being enabled
-		if cfg.Enabled && malwareRTWatcher != nil {
-			go func() {
-				webRoots := malware.DetectWebRoots(malwareCustomPaths)
-				if len(webRoots) > 0 {
-					malwareRTWatcher.SetDirectories(webRoots)
-					malwareRTWatcher.Start()
-				}
-			}()
-		} else if !cfg.Enabled && malwareRTWatcher != nil {
-			malwareRTWatcher.Stop()
-		}
+		applyMalwareScanConfig(sync.Config.MalwareScanConfig)
 	}
 
 	// Apply malware allowlist (user-ignored findings)
-	if len(sync.MalwareAllowlist) > 0 {
-		entries := make([]malware.IgnoreEntry, len(sync.MalwareAllowlist))
-		for i, e := range sync.MalwareAllowlist {
-			entries[i] = malware.IgnoreEntry{
-				FilePath:    e.FilePath,
-				SignatureID: e.SignatureID,
-			}
-		}
-		malwareAllowList.SetUserIgnored(entries)
-	}
+	applyMalwareAllowlist(sync.MalwareAllowlist)
+
+	// What a restart while the dashboard can't be reached needs and
+	// protstate.go doesn't keep (synccache.go).
+	saveSyncCache(sync)
 
 	log.Printf("[sync] applied %d bans, cleaned %d expired, %d/%d rules, %d whitelists, %d geoblock countries, %d bot fingerprints",
 		len(sync.Bans), cleaned, rulesApplied, len(sync.Rules), len(sync.Whitelists), len(blockedCountries), len(sync.BotFingerprints))
@@ -2320,17 +2300,15 @@ func reportHealthCheck(client *api.Client, monitorType string, result monitor.Sc
 
 // ── Threat Feed ──────────────────────────────────────────────────────────────
 
-const threatFeedCache = "/etc/infrafence/threat_feed.json"
+// threatFeedCache keeps the dashboard's threat feed (0600, replaced
+// atomically); its modification time is the list's age.
+var threatFeedCache = "/etc/infrafence/threat_feed.json"
 
 func saveThreatFeedCache(entries []api.ThreatEntry) {
-	data, err := json.Marshal(entries)
-	if err != nil {
-		return
+	if len(entries) == 0 {
+		return // never an empty list over a good copy
 	}
-	if err := os.MkdirAll("/etc/infrafence", 0755); err != nil {
-		return
-	}
-	if err := os.WriteFile(threatFeedCache, data, 0600); err != nil {
+	if err := writeFileAtomic(threatFeedCache, entries); err != nil {
 		log.Printf("[threat-feed] failed to save cache: %v", err)
 	}
 }
@@ -2409,10 +2387,19 @@ func applyThreatIntel() {
 	}
 }
 
+// The downloaded lists are refreshed daily; past these ages the status
+// shows them stale and the log says so daily (they stay in use).
+const (
+	threatFeedsStaleAfter = 3 * 24 * time.Hour
+	botListStaleAfter     = 7 * 24 * time.Hour
+	yaraRulesStaleAfter   = 30 * 24 * time.Hour
+)
+
 // runIntelUpdater keeps the downloaded threat feeds and bot fingerprints
 // current: loaded from cache at startup, re-downloaded once a day.
 func runIntelUpdater(webW *watcher.WebWatcher) {
 	if cached := loadThreatFeedCache(); len(cached) > 0 {
+		log.Printf("[threat-feed] %d entries of the dashboard's feed loaded from %s", len(cached), threatFeedCache)
 		intelState.Lock()
 		if len(intelState.dashboardFeed) == 0 {
 			intelState.dashboardFeed = cached
@@ -2421,6 +2408,13 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 	}
 	feeds, feedsAt := intel.LoadCache[api.ThreatEntry]("threat_feeds.json")
 	bots, botsAt := intel.LoadCache[watcher.BotFingerprintInput]("bot_fingerprints.json")
+	// Ages for the status file and the stale warnings: a list only ever
+	// leaves use for a newer one, never for its age (localstatus.go).
+	noteList("threat_feeds", len(feeds), feedsAt, threatFeedsStaleAfter)
+	noteList("bot_fingerprints", len(bots), botsAt, botListStaleAfter)
+	if len(feeds) > 0 {
+		log.Printf("[threat-feed] %d downloaded entries loaded from the cache (fetched %s)", len(feeds), feedsAt.UTC().Format(time.RFC3339))
+	}
 	intelState.Lock()
 	intelState.downloaded = feeds
 	intelState.Unlock()
@@ -2445,10 +2439,14 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 				if err := intel.SaveCache("threat_feeds.json", entries); err != nil {
 					log.Printf("[threat-feed] cache: %v", err)
 				}
+				noteList("threat_feeds", len(entries), feedsAt, threatFeedsStaleAfter)
 				intelState.Lock()
 				intelState.downloaded = entries
 				intelState.Unlock()
 				applyThreatIntel()
+			} else if len(errs) > 0 {
+				// The cached entries stay in use, however old.
+				noteListFailure("threat_feeds", "threat-feed", errs[0])
 			}
 		}
 		if time.Since(botsAt) >= intel.RefreshInterval {
@@ -2478,9 +2476,11 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 			}
 			if err != nil {
 				log.Printf("[bots] download: %v (the list in use is kept)", err)
+				noteListFailure("bot_fingerprints", "bots", err)
 			} else {
 				bots = fps
 				botsAt = time.Now()
+				noteList("bot_fingerprints", len(fps), botsAt, botListStaleAfter)
 				if err := intel.SaveCache("bot_fingerprints.json", fps); err != nil {
 					log.Printf("[bots] cache: %v", err)
 				}
@@ -2867,9 +2867,13 @@ func runYaraRulesUpdater(client *api.Client) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			version, count, changed, err := ys.ForgeUpdate(ctx)
 			cancel()
+			if err == nil {
+				touchList("yara_rules", count, time.Now(), yaraRulesStaleAfter)
+			}
 			switch {
 			case err != nil:
 				log.Printf("[yara] rules update failed: %v", err)
+				noteListFailure("yara_rules", "yara", err)
 			case changed:
 				log.Printf("[yara] installed YARA Forge rules %s (%d web rules)", version, count)
 				if err := client.ReportEvents([]api.EventRequest{{
