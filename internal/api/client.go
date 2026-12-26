@@ -1049,9 +1049,13 @@ func (c *Client) DeliverEvents(events []EventRequest) error {
 	return c.sendEvents(context.Background(), c.prepareEvents(events))
 }
 
-// sendEvents posts one batch of events.
+// sendEvents posts one batch of events. sent_at is this host's clock at the
+// send, like each event's occurred_at: the dashboard tells a late event (sent
+// long after it happened: queued or replayed from the journal after an
+// outage) from these two times, so a host clock that is off does not matter.
 func (c *Client) sendEvents(ctx context.Context, events []EventRequest) error {
-	return c.postContext(ctx, "/api/v1/agent/events", c.token, map[string]any{"events": events}, nil)
+	body := map[string]any{"events": events, "sent_at": time.Now().UTC().Format(time.RFC3339Nano)}
+	return c.postContext(ctx, "/api/v1/agent/events", c.token, body, nil)
 }
 
 // SoftwareAuditRequest sends software audit results to the server.
