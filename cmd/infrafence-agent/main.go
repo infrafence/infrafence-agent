@@ -983,6 +983,7 @@ func runAgent() {
 			var memStats runtime.MemStats
 			runtime.ReadMemStats(&memStats)
 			eventQueueLen, eventDropped := apiClient.EventQueueStats()
+			eventQueue := apiClient.EventQueueInfo()
 
 			listeningRaw := monitor.DetectListeningServices()
 			listening := make([]api.ListeningService, len(listeningRaw))
@@ -1036,6 +1037,9 @@ func runAgent() {
 					UptimeSeconds:  readSystemUptime(startTime),
 					EventQueueLen:  eventQueueLen,
 					EventDropped:   eventDropped,
+
+					EventSpooled:      eventQueue.OnDisk,
+					EventSpooledBytes: eventQueue.DiskBytes,
 				},
 				Metrics: &api.SystemMetrics{
 					CPUPercent:    sysMetrics.CPUPercent,

@@ -1039,6 +1039,7 @@ func (a *appliance) heartbeat(push *pushListener) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	depth, dropped := a.client.EventQueueStats()
+	queue := a.client.EventQueueInfo()
 	m := readApplianceMetrics()
 	req := api.HeartbeatRequest{
 		Status: "online", Version: version, Timestamp: a.now().UTC().Format(time.RFC3339), IPAddress: detectOutboundIP(),
@@ -1046,7 +1047,8 @@ func (a *appliance) heartbeat(push *pushListener) {
 		Kind: platform.KindOPNsense, Capabilities: applianceCapabilities, Appliance: st,
 		Metrics: &m.SystemMetrics,
 		Runtime: &api.RuntimeStats{GoroutineCount: runtime.NumGoroutine(), HeapAllocBytes: ms.HeapAlloc, HeapSysBytes: ms.HeapSys,
-			RSSBytes: m.RSS, UptimeSeconds: m.Uptime, EventQueueLen: depth, EventDropped: dropped},
+			RSSBytes: m.RSS, UptimeSeconds: m.Uptime, EventQueueLen: depth, EventDropped: dropped,
+			EventSpooled: queue.OnDisk, EventSpooledBytes: queue.DiskBytes},
 	}
 	resp, err := a.client.Heartbeat(req)
 	if err != nil {

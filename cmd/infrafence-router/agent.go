@@ -340,6 +340,7 @@ func (a *agent) heartbeat() {
 		bans, feed, c2 = a.fw.Counts()
 	}
 	depth, dropped := a.client.EventQueueStats()
+	queue := a.client.EventQueueInfo()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	req := api.HeartbeatRequest{
@@ -359,6 +360,9 @@ func (a *agent) heartbeat() {
 			UptimeSeconds:  int64(time.Since(a.start).Seconds()),
 			EventQueueLen:  depth,
 			EventDropped:   dropped,
+
+			EventSpooled:      queue.OnDisk,
+			EventSpooledBytes: queue.DiskBytes,
 		},
 		Kind:       api.AgentKindRouter,
 		RouterInfo: a.routerInfo(mode, feed, c2),
