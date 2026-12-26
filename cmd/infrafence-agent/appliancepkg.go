@@ -22,11 +22,16 @@ import (
 // pkg's back.
 //
 // pkg signs repositories, not single package files, and "pkg add" of a
-// local file checks no signature: what vouches for the file is the bundle's
-// Ed25519 signature and the file's SHA-256 in the signed manifest (checked
-// by airgap.Open before this runs). On top of that, before anything
+// local file checks no signature. The package therefore carries, like an
+// agent binary, its InfraFence release signature (the release's .pkg.sig,
+// cosign sign-blob), checked with the release key before anything reads
+// the package: the bundle's signature alone (an organization may trust a
+// bundle key of its own) never installs code. Then, before anything
 // changes:
 //
+//   - the verified bytes are written to a private directory under a name
+//     ending in .pkg (pkg add refuses a path without an extension; the
+//     bundle's staged file has none);
 //   - the package must be infrafence-agent, of the version the manifest
 //     says, for this architecture (pkg query -F), and newer than the
 //     running agent;
@@ -34,22 +39,30 @@ import (
 //     and report that version.
 //
 // Then the installed package is saved for a rollback (pkg create, and a
-// copy of the binary), the new one is installed with "pkg add -I" (its
-// scripts would restart the agent before the checks below), the installed
+// copy of the binary), the new one is installed with "pkg add -I -f" (no
+// scripts: they would restart the agent before the checks below; -f so
+// that pkg replaces the installed infrafence-agent whatever pkg version
+// the firewall runs, the version being checked newer above), the installed
 // binary must pass "check", and the service is restarted through its rc.d
 // script and must come back on the new version (its status file) within
 // pkgStartWait. Any failure reinstalls the saved package (pkg add -f) or,
 // failing that, puts the saved binary back, and restarts the service:
 // protection never stays down.
+//
+// Every command's output goes to a temporary file, never a pipe: the rc.d
+// script starts the agent under daemon(8), which keeps the inherited
+// descriptors open, so reading a pipe to its end would wait for the agent
+// to exit.
 
 // Programs and places; replaced in tests.
 var (
-	pkgExec         = runPkgCommand
-	applianceBinary = "/usr/local/sbin/infrafence-agent"
-	pkgStartWait    = 90 * time.Second
-	pkgStartPoll    = 2 * time.Second
-	pkgNow          = time.Now
-	pkgSleep        = time.Sleep
+	pkgExec          = runPkgCommand
+	applianceBinary  = "/usr/local/sbin/infrafence-agent"
+	pkgStartWait     = 90 * time.Second
+	pkgStartPoll     = 2 * time.Second
+	pkgNow           = time.Now
+	pkgSleep         = time.Sleep
+	verifyPkgRelease = updater.VerifyRelease
 )
 
 const (
@@ -61,16 +74,31 @@ const (
 )
 
 func pkgRollbackDir() string { return filepath.Join(applianceStateDir, "pkg-rollback") }
+func pkgStageDir() string    { return filepath.Join(applianceStateDir, "pkg-stage") }
 
 // runPkgCommand runs a program with a fixed environment and a time limit,
-// returning its combined output.
+// returning its combined output (at most pkgOutputMax bytes). The output
+// goes to a temporary file, not a pipe: a daemon the program starts may
+// keep it open (see above), and the command must still return when the
+// program exits.
 func runPkgCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	f, err := os.CreateTemp("", "infrafence-cmd-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = []string{"PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin", "ASSUME_ALWAYS_YES=yes", "IGNORE_OSVERSION=yes"}
-	return cmd.CombinedOutput()
+	cmd.Stdout, cmd.Stderr = f, f
+	runErr := cmd.Run()
+	out, _ := io.ReadAll(io.LimitReader(io.NewSectionReader(f, 0, pkgOutputMax), pkgOutputMax))
+	return out, runErr
 }
+
+const pkgOutputMax = 64 << 10
 
 var releaseVersion = regexp.MustCompile(`^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$`)
 
@@ -83,15 +111,28 @@ func pkgArch(goarch string) string {
 }
 
 // installBundlePkg installs the agent package at path (version ver, for
-// goarch) over the running agent cur. updater.ErrNotNewer when it is not
-// newer. out gets one line per step.
-func installBundlePkg(cur, ver, goarch, path string, out io.Writer) error {
+// goarch, with its release signature sig) over the running agent cur.
+// updater.ErrNotNewer when it is not newer. out gets one line per step.
+func installBundlePkg(cur, ver, goarch, staged, sig string, out io.Writer) error {
 	if !releaseVersion.MatchString(ver) {
 		return fmt.Errorf("not a release version: %q", ver)
 	}
 	if !updater.IsNewer(cur, ver) {
 		return updater.ErrNotNewer
 	}
+	// The release signature first: nothing reads the package before.
+	data, err := os.ReadFile(staged)
+	if err != nil {
+		return err
+	}
+	if err := verifyPkgRelease(data, sig); err != nil {
+		return fmt.Errorf("release signature: %w", err)
+	}
+	path, err := stagePkg(data, ver)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(path)
 	ctx := context.Background()
 	// What the package says it is.
 	q, err := pkgExec(ctx, pkgTool, "query", "-F", path, "%n\t%v\t%q")
@@ -107,7 +148,7 @@ func installBundlePkg(cur, ver, goarch, path string, out io.Writer) error {
 		return err
 	}
 	rb := saveRollback(ctx, cur, out)
-	if o, err := pkgExec(ctx, pkgTool, "add", "-I", path); err != nil {
+	if o, err := pkgExec(ctx, pkgTool, "add", "-I", "-f", path); err != nil {
 		fmt.Fprintf(out, "  pkg add failed: %v %s\n", err, oneLine(o))
 		return rollbackPkg(ctx, cur, rb, out, fmt.Errorf("pkg add: %v", err))
 	}
@@ -123,6 +164,29 @@ func installBundlePkg(cur, ver, goarch, path string, out io.Writer) error {
 		return rollbackPkg(ctx, cur, rb, out, err)
 	}
 	return nil
+}
+
+// stagePkg writes the verified package to pkgStageDir (0700, its earlier
+// content removed) as infrafence-agent-<ver>.pkg: pkg add wants a name
+// with an extension.
+func stagePkg(data []byte, ver string) (string, error) {
+	dir := pkgStageDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", err
+	}
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+	p := filepath.Join(dir, pkgName+"-"+ver+".pkg")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		return "", err
+	}
+	return p, nil
 }
 
 // checkPkgBinary unpacks the package into a staging directory and runs its

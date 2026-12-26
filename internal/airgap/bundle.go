@@ -67,8 +67,10 @@ const (
 	// KindAgentPkg is the agent's FreeBSD package (infrafence-agent-<Version>.pkg,
 	// as the release builds it for the OPNsense repository) for OS "freebsd"
 	// and Arch: firewall appliances are updated through pkg(8), never by
-	// replacing the binary. pkg does not sign single package files: the
-	// bundle's signature and the file's SHA-256 are what vouch for it.
+	// replacing the binary. pkg does not sign single package files: it
+	// travels with its InfraFence release signature (KindAgentSignature,
+	// same path plus ".sig", cosign sign-blob as on the release), checked
+	// by the importer before anything reads the package.
 	KindAgentPkg = "agent_pkg"
 )
 
@@ -236,7 +238,7 @@ func (m *Manifest) check() error {
 		return fmt.Errorf("files of %d bytes in all, at most %d", total, maxUnpacked)
 	}
 	for _, f := range m.Files {
-		if f.Kind == KindAgentBinary {
+		if f.Kind == KindAgentBinary || f.Kind == KindAgentPkg {
 			if s, ok := byPath[f.Path+".sig"]; !ok || s.Kind != KindAgentSignature {
 				return fmt.Errorf("%s: its release signature %s.sig is missing", f.Path, f.Path)
 			}

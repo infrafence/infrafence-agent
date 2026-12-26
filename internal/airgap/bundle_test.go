@@ -362,9 +362,13 @@ func TestBuildFromPathAndChecks(t *testing.T) {
 	if _, err := Build(io.Discard, priv, BuildOptions{Version: 0}, []Source{{File: File{Path: "a/x", Kind: KindGeoIP}, Data: []byte("x")}}); err == nil {
 		t.Error("bundle without version built")
 	}
-	// An agent package needs no signature file: the bundle's vouches for it.
+	// An agent package travels with its release signature, as a binary does.
 	pkg := Source{File: File{Path: "agent/infrafence-agent-freebsd-amd64-1.0.55.pkg", Kind: KindAgentPkg, OS: "freebsd", Arch: "amd64", Version: "1.0.55"}, Data: []byte("pkg")}
-	if _, err := Build(io.Discard, priv, BuildOptions{Version: 1, CreatedAt: time.Now()}, []Source{pkg}); err != nil {
+	if _, err := Build(io.Discard, priv, BuildOptions{Version: 1, CreatedAt: time.Now()}, []Source{pkg}); err == nil {
+		t.Error("agent package without its release signature built")
+	}
+	sig := Source{File: File{Path: pkg.File.Path + ".sig", Kind: KindAgentSignature}, Data: []byte("c2ln\n")}
+	if _, err := Build(io.Discard, priv, BuildOptions{Version: 1, CreatedAt: time.Now()}, []Source{pkg, sig}); err != nil {
 		t.Errorf("agent package: %v", err)
 	}
 }

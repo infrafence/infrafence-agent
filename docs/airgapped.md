@@ -141,7 +141,7 @@ A bundle (`.ifbundle`) is one gzip-compressed tar archive:
 | `yara_rules` | `/etc/infrafence/yara-rules/yara-forge-web.yar` (compile-checked when `yara` is installed) |
 | `geoip` | `/etc/infrafence/geoip-country.mmdb` (checked as a download is) |
 | `agent_binary` + `agent_signature` | the agent for one OS/architecture, with its InfraFence release signature |
-| `agent_pkg` | the agent's FreeBSD package for one architecture (`infrafence-agent-x.y.z.pkg`, as published in the OPNsense repository), for firewalls: [below](#agent-updates-on-a-firewall). Needs agent 1.0.55 or later to import: older agents refuse a bundle that holds one |
+| `agent_pkg` | the agent's FreeBSD package for one architecture (`infrafence-agent-x.y.z-freebsd-<arch>.pkg`, as attached to the release), with its release signature `<file>.sig` (an `agent_signature`), for firewalls: [below](#agent-updates-on-a-firewall). Needs agent 1.0.55 or later to import: older agents refuse a bundle that holds one |
 
 ### Import
 
@@ -235,10 +235,12 @@ infrafence-agent bundle build --out infrafence-20261226.ifbundle --key bundle-si
   release, `infrafence-agent-<version>-freebsd-amd64.pkg` and `-arm64.pkg`
   (one file serves every FreeBSD major), each with a `.sha256` and a cosign
   signature (`.sig`): check them before building, as for the binaries
-  (`cosign verify-blob --key cosign.pub --signature <file>.sig <file>`). The
-  same packages are in the repository as `infrafence-agent-<version>.pkg`
-  (`https://pkg.infrafence.com/opnsense/FreeBSD:14:amd64/latest/All/`, or
-  `FreeBSD:14:aarch64` for arm64). The version comes from the file name; the
+  (`cosign verify-blob --key cosign.pub --signature <file>.sig <file>`).
+  The `.sig` must sit next to the package: `bundle build` refuses a package
+  without it and puts both in the bundle, and the firewall checks it
+  before installing. The repository's copies
+  (`https://pkg.infrafence.com/opnsense/FreeBSD:14:amd64/latest/All/`)
+  have no `.sig`: use the release assets. The version comes from the file name; the
   architecture (`amd64`, `arm64`) from the release file name, else from
   `arch=`, else from the path. A bundle with a package gets
   `min_agent_version` 1.0.55 at least. The release also attaches the
@@ -377,23 +379,38 @@ and restarts the agent with `service infrafence restart`.
 The agent on a firewall belongs to its package: a bundle updates it with the
 package (`agent_pkg`, `bundle build --pkg`), never with the bare binary
 (`agent_binary` for FreeBSD is skipped). `pkg` signs repositories, not
-single package files, and `pkg add` checks no signature on a local file:
-what vouches for the package is the bundle's Ed25519 signature and the
-file's SHA-256 in the signed manifest. On top of that, before anything
-changes, the package must be `infrafence-agent` of the version the
-manifest says, for this architecture (`pkg query -F`), newer than the
-running agent, and its binary, unpacked aside, must pass `check`. Then:
+single package files, and `pkg add` checks no signature on a local file.
+What vouches for the package is, as for `agent_binary`, the release
+signature: the bundle carries `<package>.sig`, the cosign signature the
+release attaches, and the agent checks it against the InfraFence release
+key built into it before `pkg` reads the file or anything is unpacked. The
+bundle's Ed25519 signature and the file's SHA-256 in the manifest only say
+the bundle is intact, so a site's own bundle key (above) can carry lists
+but can never install code. On top of that, before anything changes, the
+package must be `infrafence-agent` of the version the manifest says, for
+this architecture (`pkg query -F`), newer than the running agent, and its
+binary, unpacked aside, must pass `check`. `pkg` wants a file name with an
+extension, so the verified package is first copied to
+`/var/db/infrafence/pkg-stage/infrafence-agent-<version>.pkg` (directory
+0700, file 0600, removed afterwards). Then:
 
 1. the installed package is saved for a rollback (`pkg create`, in
    `/var/db/infrafence/pkg-rollback/`, with a copy of the binary);
-2. the new one is installed with `pkg add -I` (without its scripts, so the
-   agent is not restarted before the checks);
+2. the new one is installed with `pkg add -I -f` (without its scripts, so
+   the agent is not restarted before the checks). `-f` lets `pkg` replace
+   the installed `infrafence-agent` whatever its version handling; it
+   also skips `pkg`'s own ABI check, which the architecture check above
+   replaces. It never reaches another package: name, version and
+   architecture are checked first;
 3. `pkg` must report the new version and the installed binary pass `check`;
 4. the service is restarted (`service infrafence restart`, if enabled) and
    the agent must come back on the new version within 90 seconds.
 
-Any failure reinstalls the saved package (`pkg add -f`), or failing that
-puts the saved binary back, and restarts the service. With a mirror of the
+Any failure reinstalls the saved package (`pkg add -I -f`), or failing that
+puts the saved binary back, and restarts the service. `pkg` and `service`
+write their output to a temporary file, not a pipe: the service starts the
+agent under daemon(8), which keeps the inherited output open, and reading
+a pipe would wait for the agent to exit. With a mirror of the
 repository on removable media, `pkg upgrade -r InfraFence` (repository
 configured by `opnsense-install.sh --repo`) is another way, with `pkg`'s
 own signature check: replace the copy with a newer one first.

@@ -445,7 +445,15 @@ func importAppliancePkg(b *airgap.Bundle, out io.Writer, note func(string, error
 		return false
 	}
 	what := "agent_pkg " + p.Version
-	err := installBundlePkgFn(version, p.Version, runtime.GOARCH, b.Path(p), out)
+	var sig []byte
+	sigFile, ok := b.Lookup(p.Path + ".sig")
+	err := errors.New("its release signature is missing")
+	if ok {
+		sig, err = b.ReadFile(sigFile)
+	}
+	if err == nil {
+		err = installBundlePkgFn(version, p.Version, runtime.GOARCH, b.Path(p), string(sig), out)
+	}
 	if errors.Is(err, updater.ErrNotNewer) {
 		fmt.Fprintf(out, "  SKIPPED %s: this agent is %s\n", what, version)
 		return false
@@ -717,7 +725,7 @@ func bundleBuildCmd(args []string, out io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("--pkg %s: %w", arg, err)
 		}
-		sources = append(sources, src)
+		sources = append(sources, src...)
 	}
 	if len(pkgs) > 0 && (*minAgent == "" || updater.IsNewer(*minAgent, agentPkgMinVersion)) {
 		// Older agents refuse the whole bundle on the unknown kind anyway;
@@ -767,18 +775,22 @@ var agentPkgName = regexp.MustCompile(`^infrafence-agent-([0-9]{1,4}\.[0-9]{1,4}
 // from the path (the repository's FreeBSD:14:amd64/... or a pkgs-aarch64
 // directory). The import checks
 // both against the package itself before installing it.
-func pkgSource(arg string) (airgap.Source, error) {
+//
+// The package's release signature, <file>.sig (cosign sign-blob, as the
+// release attaches it), must sit next to it: it goes into the bundle and
+// the import checks it before anything reads the package.
+func pkgSource(arg string) ([]airgap.Source, error) {
 	arch, path := "", arg
 	if i := strings.IndexByte(arg, '='); i > 0 {
 		arch, path = arg[:i], arg[i+1:]
 	}
 	m := agentPkgName.FindStringSubmatch(filepath.Base(path))
 	if m == nil {
-		return airgap.Source{}, errors.New("not an agent package: the file must be named infrafence-agent-x.y.z-freebsd-<arch>.pkg or infrafence-agent-x.y.z.pkg")
+		return nil, errors.New("not an agent package: the file must be named infrafence-agent-x.y.z-freebsd-<arch>.pkg or infrafence-agent-x.y.z.pkg")
 	}
 	if named := m[2]; named != "" {
 		if arch != "" && arch != named && !(arch == "aarch64" && named == "arm64") {
-			return airgap.Source{}, fmt.Errorf("architecture %s given, the file is for %s", arch, named)
+			return nil, fmt.Errorf("architecture %s given, the file is for %s", arch, named)
 		}
 		arch = named
 	}
@@ -795,23 +807,30 @@ func pkgSource(arg string) (airgap.Source, error) {
 		case r && !a:
 			arch = "arm64"
 		default:
-			return airgap.Source{}, errors.New("cannot tell the architecture from the path: give it as amd64=FILE or arm64=FILE")
+			return nil, errors.New("cannot tell the architecture from the path: give it as amd64=FILE or arm64=FILE")
 		}
 	default:
-		return airgap.Source{}, fmt.Errorf("architecture %q (amd64 or arm64)", arch)
+		return nil, fmt.Errorf("architecture %q (amd64 or arm64)", arch)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return airgap.Source{}, err
+		return nil, err
 	}
 	head := make([]byte, 6)
 	_, err = io.ReadFull(f, head)
 	f.Close()
 	if err != nil || !pkgArchive(head) {
-		return airgap.Source{}, errors.New("not a pkg(8) archive (zstd, xz or gzip)")
+		return nil, errors.New("not a pkg(8) archive (zstd, xz or gzip)")
 	}
-	return airgap.Source{File: airgap.File{Path: fmt.Sprintf("agent/infrafence-agent-freebsd-%s-%s.pkg", arch, m[1]), Kind: airgap.KindAgentPkg,
-		OS: "freebsd", Arch: arch, Version: m[1]}, FromPath: path}, nil
+	sig := path + ".sig"
+	if st, err := os.Stat(sig); err != nil || !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("its release signature %s is missing (download it with the package from the release)", sig)
+	}
+	name := fmt.Sprintf("agent/infrafence-agent-freebsd-%s-%s.pkg", arch, m[1])
+	return []airgap.Source{
+		{File: airgap.File{Path: name, Kind: airgap.KindAgentPkg, OS: "freebsd", Arch: arch, Version: m[1]}, FromPath: path},
+		{File: airgap.File{Path: name + ".sig", Kind: airgap.KindAgentSignature}, FromPath: sig},
+	}, nil
 }
 
 // pkgArchive: head starts a compressed archive as pkg create writes them.
