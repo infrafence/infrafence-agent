@@ -10,6 +10,9 @@ import (
 )
 
 func TestParseAuditArgs(t *testing.T) {
+	old := auditStandalone
+	auditStandalone = func() bool { return false }
+	defer func() { auditStandalone = old }()
 	a, err := parseAuditArgs(nil)
 	if err != nil || a.upload != audit.DefaultUploadURL || a.noUpload || a.json {
 		t.Errorf("defaults: %+v %v", a, err)
@@ -28,6 +31,18 @@ func TestParseAuditArgs(t *testing.T) {
 		if _, err := parseAuditArgs(bad); err == nil {
 			t.Errorf("%v accepted", bad)
 		}
+	}
+}
+
+func TestParseAuditArgsStandalone(t *testing.T) {
+	old := auditStandalone
+	auditStandalone = func() bool { return true }
+	defer func() { auditStandalone = old }()
+	if a, err := parseAuditArgs(nil); err != nil || !a.noUpload {
+		t.Errorf("standalone default: %+v %v", a, err)
+	}
+	if a, err := parseAuditArgs([]string{"--upload", "http://127.0.0.1:9999/api/v1/audit/report"}); err != nil || a.noUpload {
+		t.Errorf("standalone with --upload: %+v %v", a, err)
 	}
 }
 

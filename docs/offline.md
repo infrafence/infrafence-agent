@@ -7,6 +7,10 @@ firewall in between), for minutes or for weeks, the agent keeps protecting
 with the last copy of everything it received, and the administrator can see
 that on the server itself.
 
+For servers that never reach the dashboard (air-gapped), see
+[airgapped.md](airgapped.md): standalone mode, signed offline bundles and
+the offline licence.
+
 ## What is kept
 
 Every input is kept on disk, written atomically (a crash or a full disk

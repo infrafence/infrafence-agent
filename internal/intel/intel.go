@@ -40,6 +40,9 @@ var cacheDir = "/etc/infrafence/intel"
 // SetCacheDir moves the cache (call it before LoadCache or SaveCache).
 func SetCacheDir(dir string) { cacheDir = dir }
 
+// CacheDir is the cache directory in use.
+func CacheDir() string { return cacheDir }
+
 // Source URLs. Terms checked 2026-09-26:
 //   - Spamhaus DROP: free of charge; do not use the Spamhaus name in
 //     marketing; keep the copyright with the data.

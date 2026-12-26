@@ -1,0 +1,285 @@
+# Air-gapped servers
+
+From agent 1.0.54, on Linux servers (not on OPNsense/FreeBSD firewall
+appliances, where the agent refuses to start with `"standalone": true`). A
+server with no network to the outside can run the agent without the
+dashboard: **standalone mode**. The same detection and
+blocking engine runs; its settings come from a local policy, and its lists,
+signatures, rules and agent updates from **signed offline bundles** carried
+in on removable media. Enterprise air-gapped installs also get a **signed
+offline licence**.
+
+A standalone agent never contacts the dashboard, GitHub or any list
+publisher: the heartbeat, the real-time push, the downloads (threat feeds,
+bot lists, YARA Forge, the country database, WordPress checksums), the
+automatic updates and the uploads are not started, and its API client
+refuses every request without opening a connection.
+
+## Install
+
+Copy in, from the release, `install.sh`, the binary for the server
+(`infrafence-agent-linux-amd64` or `-arm64`) and its `.sha256` file (next
+to the binary), and optionally a policy file (the `policy` object below).
+Then, as root:
+
+```sh
+bash install.sh --standalone --binary ./infrafence-agent-linux-amd64 [--policy ./policy.json] [--fips]
+```
+
+- No token, no registration, no network: the binary is checked against
+  its `.sha256` (as a download is), the policy file with `infrafence-agent
+  policy check` before anything is installed.
+- It installs the binary, the service (systemd, Upstart or SysV init, as
+  for a connected install) and `/etc/infrafence/config.json` (0600) with
+  `"standalone": true` and the policy. **Without `--policy` the policy is
+  `{"mode": "monitor"}`**: the agent detects and logs, bans nothing, until
+  you set `"mode": "protect"` (an edit applies within 5 minutes).
+- Run again (with a newer binary) it updates the agent and keeps the
+  config. It never replaces a dashboard registration: on a registered
+  server it stops (`--uninstall` first to switch).
+- Without `--binary` it downloads the release, as a connected install does.
+- `--dry-run` says what it would do. `iptables` must be installed (with no
+  network, `install.sh` cannot install packages from the internet).
+
+For FIPS 140-3 mode, `--fips` ([fips.md](fips.md)); bundles and licences
+use only Ed25519 and SHA-256, which the validated module provides.
+
+## Configuration
+
+`/etc/infrafence/config.json` (`INFRAFENCE_CONFIG` names another file).
+No `server_url` or `agent_token`, no registration:
+
+```json
+{
+  "standalone": true,
+  "policy": {
+    "mode": "protect",
+    "allowlist": ["10.0.0.0/8", "203.0.113.7"],
+    "blocklist": ["198.51.100.0/24"],
+    "blocked_countries": ["KP"],
+    "bf_threshold": 5,
+    "bf_window": 600,
+    "monitor_config": {"block_threat_feeds": true, "port_scan_ban": false}
+  },
+  "alert_command": "/usr/local/sbin/infrafence-alert",
+  "alert_min_severity": "high"
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `standalone` | `true`: no dashboard, the settings below apply |
+| `policy` | the protection settings, read again at every local sync (at start, then every 5 minutes): an edit applies within 5 minutes, no restart needed. Check an edit first with `sudo infrafence-agent policy check` (the config's policy) or `infrafence-agent policy check <file>` (a policy object in a file) |
+| `alert_command` | executable run for each security event of at least `alert_min_severity`, at most once a minute (the events in between are counted in `INFRAFENCE_EVENTS_SUPPRESSED`). Same rules as `offline_alert_command` ([offline.md](offline.md#local-alerts)): absolute path, owned by root and writable by no one else, no shell, 30 seconds at most. Environment: `INFRAFENCE_EVENT=security_event`, `INFRAFENCE_EVENT_TYPE`, `INFRAFENCE_SEVERITY`, `INFRAFENCE_SOURCE_IP`, `INFRAFENCE_OCCURRED_AT`, `INFRAFENCE_SUMMARY` (one line), `INFRAFENCE_EVENTS_SUPPRESSED`, `INFRAFENCE_HOSTNAME`, `PATH` |
+| `alert_min_severity` | `critical`, `high` (default), `medium` (= `warning`), `low` or `info` |
+
+`policy` keys (all optional; the JSON types are those of the dashboard's
+sync):
+
+| Key | Meaning |
+|---|---|
+| `mode` | `protect` (default) or `monitor` (detect and log, no ban; automatic bans in force are lifted, as in Learning) |
+| `allowlist` | addresses and CIDR networks never blocked by InfraFence |
+| `blocklist` | addresses and CIDR networks always dropped (firewall rules); not loopback, at least /8 (IPv4) or /16 (IPv6) |
+| `blocked_countries` | two-letter country codes, blocked once a country database is installed (from a bundle) |
+| `bf_threshold`, `bf_window` | SSH brute force: failures within the window (seconds) before a ban; 0 keeps the built-in values |
+| `waf_config` | WAF settings: `enabled_types`, `detect_only_types`, `thresholds`, `score_points`, `disabled_patterns` |
+| `bot_policy` | `{"categories": {"ai-crawler": "block"}, "bots": {"gptbot": "log"}}`: actions `allow`, `log`, `block` |
+| `monitor_config` | host settings: `block_threat_feeds` (block the threat-feed networks inbound; default off, detection only), `webserver_changes` (UA blocking and ModSecurity in nginx/Apache), `dns_inspection`, `port_scan_detection`, `port_scan_ban`, `custom_log_paths` |
+| `malware_scan_config` | scheduled malware scans: `enabled`, `interval_hours`, `intensity`, `custom_scan_paths`, `exclude_paths`, `max_scan_hours` |
+| `sigma_config`, `session_config` | SSH session timeline and Sigma correlation (`enabled`, `min_level`) |
+| `ssh_service_users` | SSH users whose logins never protect an address |
+| `detection_rules` | custom SSH patterns: `[{"id": 1, "service": "ssh", "pattern": "...", "reason": "..."}]` |
+
+An unknown key, a bad address or country, or an unreadable file is refused
+as a whole: the agent logs it, `status` shows it, and **the settings applied
+last stay in force** (as when the dashboard is unreachable). An agent that
+has never applied a policy (its first start with a refused one) stays in
+monitor mode, detecting without banning, until one applies. Removing an
+entry from `blocklist`, the last one too, removes its firewall rule at the
+next local sync. Bans the agent makes last 24 hours, or their own duration
+(`http_flood`, shared exits): there is no dashboard to escalate repeat
+offenders.
+
+**Events** are written to the log (`journalctl -u infrafence-agent`, and
+syslog through journald), one line each (`[event] severity=high
+type=brute_force ip=... key="value"...`), at most 30 lines per 10 seconds
+with a count of the rest, and stay in the event journal
+`/var/lib/infrafence/event-journal` (bounded as always:
+[offline.md](offline.md)). The findings of the scheduled malware scan are
+events too (`type=malware_scan_finding`, with the file, signature and the
+finding's severity; at most 100 per web root, then one event with the
+count), so they reach the log and `alert_command` like the rest.
+
+`infrafence-agent audit` sends nothing on a standalone server unless given
+`--upload URL`.
+
+### Sharing bans between air-gapped servers
+
+Standalone agents on the same network can share their bans with each other
+through the **peer mesh**, which needs no dashboard: add a `mesh` section
+at the top level of `config.json` (next to `policy`, not inside it), the
+same as on a connected server, and restart the agent. It is off by default.
+A ban from a peer follows the policy's `mode` (in `monitor`, or before a
+policy has applied, it is logged, not applied) and its `allowlist`. See
+[mesh.md](mesh.md).
+
+## Offline bundles
+
+A bundle (`.ifbundle`) is one gzip-compressed tar archive:
+
+| Entry | What |
+|---|---|
+| `manifest.json` (first entry) | format, bundle `version` (only grows; at most the day after `created_at` as `YYYYMMDDHHMMSS`), `created_at`, `min_agent_version`, signing `key_id`, and every file with its kind, size and SHA-256 |
+| `manifest.sig` (second entry) | Ed25519 signature (base64) of the manifest's exact bytes |
+| payload files | any of the kinds below |
+
+| Kind | Installed to |
+|---|---|
+| `sync_lists` | the lists the dashboard's sync delivers: threat feed (`/etc/infrafence/threat_feed.json`), bot fingerprints (`/etc/infrafence/bot_fingerprints.json`), WAF rules (`/etc/infrafence/waf_rules.json`), malware signatures (in `/var/lib/infrafence/sync-cache.json`); also merged into `/var/lib/infrafence/bundle-lists.json`, which a standalone agent's local sync uses (a list a bundle does not carry keeps the one an earlier bundle gave) |
+| `threat_feeds`, `bot_list` | the lists the agent otherwise downloads itself: `/etc/infrafence/intel/threat_feeds.json`, `/etc/infrafence/intel/bot_fingerprints.json` (with their real download date, so `status` shows their true age) |
+| `yara_rules` | `/etc/infrafence/yara-rules/yara-forge-web.yar` (compile-checked when `yara` is installed) |
+| `geoip` | `/etc/infrafence/geoip-country.mmdb` (checked as a download is) |
+| `agent_binary` + `agent_signature` | the agent for one OS/architecture, with its InfraFence release signature |
+
+### Import
+
+```sh
+sudo infrafence-agent bundle verify /media/usb/infrafence-20261226.ifbundle   # dry run, changes nothing
+sudo infrafence-agent bundle import /media/usb/infrafence-20261226.ifbundle
+```
+
+`import` checks the **whole bundle before it touches anything**. The
+manifest and its signature come first and are checked before any payload
+byte is written to disk; then only the files the signed manifest lists are
+unpacked, each with exactly its signed size and SHA-256 (no file missing,
+none extra), under names the agent chooses, never the archive's, after a
+check that the disk has room. Hard limits: 1 GiB read, 2 GiB unpacked,
+400 MiB per file, 64 files, only regular files with plain relative names
+(an absolute path, `..`, a symlink, hard link, device or directory entry
+refuses the bundle). One import or verify runs at a time (a lock in
+`/var/lib/infrafence`); staging left by an interrupted run is removed at
+the next.
+
+A bundle older than the last one imported with the same signing key is
+refused (downgrade), and so is another bundle with the same version and
+key; importing the same bundle again is allowed. Each key has its own
+sequence, so an organization's own bundles never block InfraFence's. A
+bundle made more than 30 days in the future by the server's clock is
+refused. The state, in `/var/lib/infrafence/bundle-state.json`, is saved
+before anything is installed: an import that is stopped halfway is shown
+as incomplete by `status` and can be run again.
+
+Then each payload is written atomically (temporary file, sync, rename) to
+the place the agent already reads it from; one that fails (a country
+database that does not pass the check, say) leaves the previous copy and
+the others are still installed. The agent binary for this server's
+platform goes through the updater's own path: it must be newer than the
+running agent and carry a valid InfraFence release signature (the same
+check as a download), passes the pre-flight `check`, the old binary is kept
+as `.bak`, the new one is renamed in place and the service restarted; three
+crashes in a row roll back. If lists were installed, `import` restarts the
+running agent so it loads them (`--no-restart`: do it yourself). Exit
+status 1 if anything failed or nothing could be installed.
+
+### Licence and imports
+
+On a **standalone** agent, the lists, rules, signatures, YARA rules and
+country databases of a bundle are imported only with a valid offline
+licence, and only from a bundle made before the licence expires. Without
+one (missing, invalid or expired, or a config file that cannot be read)
+they are refused with a warning, **agent binaries are still installed** (security updates never
+wait for a licence) and **protection is not affected**: detection, bans
+and the firewall go on with the lists already there. Agents connected to
+the dashboard import bundles without a licence.
+
+### Trusted keys
+
+Bundles are signed with InfraFence's bundle key, built into the agent. An
+organization that builds its own bundles can trust one more key: its public
+half (PEM or base64) in `/etc/infrafence/bundle-signing.pub`, a regular
+file owned by root, mode 0600 or 0644, in directories owned by root and
+writable by no one else (checked as `offline_alert_command` is). A file
+that fails the checks is ignored with a warning.
+
+### Building bundles (online machine)
+
+InfraFence builds and signs the bundles it delivers with the same command,
+on a connected machine that holds the bundle signing key. An organization
+can build its own with a key of its own (trusted as above):
+
+```sh
+infrafence-agent bundle keygen --out bundle-signing      # once: bundle-signing.key (0600) and .pub
+infrafence-agent bundle build --out infrafence-20261226.ifbundle --key bundle-signing.key \
+  --from-sync-cache \
+  --agent-dir ./release --agent-version 1.0.54 \
+  --yara /etc/infrafence/yara-rules \
+  --geoip /etc/infrafence/geoip-country.mmdb
+```
+
+- `--from-sync-cache`: the lists an online, connected agent on this
+  machine holds (the sync's lists and the downloaded threat feeds and bot
+  lists);
+- `--agent-dir` with `--agent-version`: the release binaries
+  `infrafence-agent-<os>-<arch>` and their `.sig` files, as published;
+- `--yara`: a rules directory with `yara-forge-web.yar` (and
+  `yara-forge.version`);
+- `--geoip`: a country database (checked before it is added);
+- `--version N` (default: the UTC time, `YYYYMMDDHHMMSS`),
+  `--min-agent-version x.y.z`.
+
+The private key is read only from a file no one else can read (0600).
+
+## Offline licence
+
+```sh
+sudo infrafence-agent license install /media/usb/example-defence.lic
+sudo infrafence-agent license show [--json]       # exit 0 valid, 1 not
+```
+
+A licence is a JSON file: `{"licence": {"org", "licence_id", "servers",
+"features", "issued_at", "expires_at"}, "key_id", "signature"}`, the
+signature (Ed25519, InfraFence's licence key, built into the agent and
+separate from the bundle key) made over the `licence` object. It is checked
+on the server, with no network; `install` refuses a licence that is not
+valid now and keeps the one installed. It is stored in
+`/etc/infrafence/license.json` (0600). The days left are counted up (a
+licence that expires in 10 hours shows 1 day).
+
+InfraFence issues licences on its own machine, which holds the licence
+signing key:
+
+```sh
+infrafence-agent license issue --key <licence signing key> --org "Example Defence" --id L-7 \
+  --servers 10 --features airgap --days 365 --out example-defence.lic     # or --expires YYYY-MM-DD
+```
+
+## `infrafence-agent status`
+
+```
+InfraFence agent v1.0.54 (agent 0, server): HEALTHY
+  Connection:    STANDALONE (no dashboard); policy applied 2026-12-26 10:00:00 UTC (2m ago)
+  Mode:          protect, protection enabled
+  Bans:          12 active
+  Licence:       Example Defence (L-7), valid until 2027-12-31, 370 day(s) left
+  Last bundle:   version 20261226090000, created 2026-12-26 09:00:00 UTC (1h0m ago), imported 2026-12-26 09:40:00 UTC (22m ago)
+  Allow list:    2 entries; blocked countries: 1
+  Event queue:   0 queued, 0 dropped
+  Lists in use:
+    bot_fingerprints          1612 entries, updated 2026-12-25 03:10:00 UTC (1d6h ago)
+    local_policy           updated 2026-12-26 10:00:00 UTC (2m ago)
+    threat_feeds             23456 entries, updated 2026-12-25 08:00:00 UTC (1d2h ago)
+  Status written: 2026-12-26 10:02:00 UTC (0s ago)
+```
+
+Before the first local sync after a start the connection line says
+`policy pending`.
+
+`--json` adds `connection` (`standalone` or `connected`), `policy_error`,
+`licence` (`valid`, `org`, `licence_id`, `servers`, `features`,
+`expires_at`, `days_left`, `problem`) and `bundle` (`version`,
+`created_at`, `imported_at`, `applied`, `refused`, `incomplete`). A standalone agent is
+reported degraded (exit 1) when the policy was refused, when the licence is
+missing, invalid or expired (protection continues), or when a list is
+stale (import a newer bundle); a licence expiring within 30 days is shown
+with a warning. Connected agents show no licence.

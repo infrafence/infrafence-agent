@@ -145,6 +145,11 @@ func runAppliance() {
 	if err != nil {
 		log.Fatalf("Failed to load config: %v\nRegister first (Services › InfraFence in the OPNsense GUI).", err)
 	}
+	if cfg.Standalone {
+		// Standalone mode (docs/airgapped.md) is for Linux servers: the
+		// appliance would still reach the dashboard and download lists.
+		log.Fatalf("Standalone mode (\"standalone\": true in %s) is not supported on firewall appliances (OPNsense/FreeBSD), only on Linux servers. Remove it and register the appliance with a dashboard.", config.Path())
+	}
 	info := platform.Detect("/", platform.FreeBSDKernel)
 	if info.Kind != platform.KindOPNsense {
 		log.Printf("[appliance] not an OPNsense host: running on plain FreeBSD pf (tables %s must be declared by your ruleset)", strings.Join(pf.Tables, ", "))

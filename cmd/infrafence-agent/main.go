@@ -127,6 +127,18 @@ func main() {
 	case "status":
 		cmdStatus(os.Args[2:])
 
+	case "bundle":
+		cmdBundle(os.Args[2:])
+
+	case "license", "licence":
+		cmdLicense(os.Args[2:])
+
+	case "policy":
+		cmdPolicy(os.Args[2:])
+
+	case "mesh":
+		cmdMesh(os.Args[2:])
+
 	case "version", "--version", "-v":
 		fmt.Printf("infrafence-agent v%s\n", version)
 
@@ -150,6 +162,13 @@ func printUsage() {
 	fmt.Println("  infrafence-agent check")
 	fmt.Println("  infrafence-agent status [--json]       local status: dashboard reachability, bans, lists in use")
 	fmt.Println("                                        (exit 0 healthy, 1 offline/degraded, 2 no status)")
+	fmt.Println("  infrafence-agent bundle import|verify <file> | build ... | keygen ...")
+	fmt.Println("  infrafence-agent policy check [file]")
+	fmt.Println("                                        signed offline update bundles (air-gapped servers)")
+	fmt.Println("  infrafence-agent license install <file> | show [--json]")
+	fmt.Println("                                        offline licence of an air-gapped Enterprise install")
+	fmt.Println("  infrafence-agent mesh status [--json] | mesh keygen --out <file>")
+	fmt.Println("                                        bans shared with peer agents, no dashboard (docs/mesh.md)")
 	fmt.Println("  infrafence-agent preflight [--json]   read-only host compatibility scan")
 	fmt.Println("  infrafence-agent audit [--upload URL | --no-upload] [--json]")
 	fmt.Println("                                        free read-only security audit of this server")
@@ -224,8 +243,16 @@ func runAgent() {
 	if err != nil {
 		log.Fatalf("Failed to load config: %v\nRun 'infrafence-agent register' first.", err)
 	}
+	// No dashboard: nothing leaves the server (standalone.go).
+	standalone := cfg.Standalone
+	standaloneMode.Store(standalone)
 
 	apiClient := api.New(cfg.ServerURL, cfg.AgentToken)
+	if standalone {
+		apiClient.SetStandalone()
+		malware.NoNetwork.Store(true)
+		fetchSync = func(*api.Client) (*api.SyncResponse, error) { return standaloneSync() }
+	}
 	currentAPIClient.Store(apiClient)
 	apiClient.SetEventEnricher(func(e *api.EventRequest) {
 		var country func(string) string
@@ -260,9 +287,21 @@ func runAgent() {
 
 	log.Printf("Starting InfraFence agent v%s (agent_id=%d)", version, cfg.AgentID)
 	log.Printf("[fips] %s", fipsStatus())
+	var events *standaloneEvents
+	if standalone {
+		log.Printf("[standalone] standalone mode: no dashboard; settings from the policy in %s, lists and updates from signed offline bundles", config.Path())
+		events = newStandaloneEvents(cfg)
+	}
 
 	// Dashboard reachability and the local offline warning (offline.go).
-	link := startLinkMonitor(cfg, apiClient.EventQueueStats)
+	// Standalone: no dashboard to miss, no offline alert.
+	linkCfg := cfg
+	if standalone {
+		c := *cfg
+		c.OfflineAlertCommand = ""
+		linkCfg = &c
+	}
+	link := startLinkMonitor(linkCfg, apiClient.EventQueueStats)
 
 	// Deploy recovery script for systemd ExecStartPre (self-heals corrupted binaries)
 	updater.DeployRecoveryScript()
@@ -281,7 +320,7 @@ func runAgent() {
 	updater.CheckStartupHealth(version, reportUpdateEvent)
 
 	// Protect the API server IP from being banned (would cut off agent comms)
-	if u, err := url.Parse(cfg.ServerURL); err == nil {
+	if u, err := url.Parse(cfg.ServerURL); err == nil && !standalone {
 		host := u.Hostname()
 		if ips, err := net.LookupHost(host); err == nil {
 			firewall.AddProtectedIPs(ips...)
@@ -312,11 +351,16 @@ func runAgent() {
 	// The WHM and Plesk plugins (panel.go): only on cPanel/WHM or Plesk, or
 	// with "panel": true in the config. On any other host none of it runs.
 	panelEnabled := panelEnable(preflight.DetectPanel().ID, cfg.Panel, apiClient.DeliverEvents)
-	go runDailyAudits(currentAPIClient.Load)
+	if !standalone {
+		// Their results are for the dashboard.
+		go runDailyAudits(currentAPIClient.Load)
+	}
 
 	// Ports closed and egress blocked before the restart, re-checked, so the
 	// first setup below applies them (also when the dashboard is down).
-	go watchDashboardAddrs(cfg.ServerURL)
+	if !standalone {
+		go watchDashboardAddrs(cfg.ServerURL)
+	}
 	loadFirewallState()
 	egressDestinations.Store(monitor.NewDestinationLog(egressDestPath))
 	loadSSHLoginHistory()
@@ -330,8 +374,11 @@ func runAgent() {
 	saved := loadProtectionState()
 	restoreBeforeFirewall(saved)
 	// Switched off after 24 hours of refusal (refusal.go): stays off across
-	// a restart until the dashboard accepts the agent.
-	restoreRefusal(saved, apiClient.Gate())
+	// a restart until the dashboard accepts the agent. Standalone: there is
+	// no dashboard to refuse it, so no switch-off either.
+	if !standalone {
+		restoreRefusal(saved, apiClient.Gate())
+	}
 
 	// Initialize firewall backend (detects ipset, falls back to iptables)
 	firewall.Init()
@@ -393,7 +440,7 @@ func runAgent() {
 			log.Printf("[geoblock] %s: IPv6 networks not blocked: %v", cc, err)
 		}
 		return slices.Concat(v4, v6), nil
-	}, cfg.ServerURL)
+	}, geoProtectURL(cfg))
 	// Left out of every country set: the SSH sessions open now and the
 	// addresses with an SSH login in the last 30 days (sshlogins.go).
 	geoBlocker.SetExempt(func() []string { return append(sshSessionAddrs(), sshLoginExempt()...) })
@@ -710,7 +757,10 @@ func runAgent() {
 		}
 	}
 
-	go runYaraRulesUpdater(apiClient)
+	if !standalone {
+		// Standalone: YARA rules come from bundles only.
+		go runYaraRulesUpdater(apiClient)
+	}
 
 	// Realtime watcher: polls upload directories for new PHP files
 	malwareRTWatcher = malware.NewRealtimeWatcher(func(path, domain string) {
@@ -740,24 +790,9 @@ func runAgent() {
 		}
 		log.Printf("[malware-rt] detected %d findings in %s", len(findings), path)
 	})
-	malwareScanner.HashLookup = func(hashes []string) map[string]string {
-		resp, err := apiClient.LookupMalwareHashes(hashes)
-		if err != nil {
-			log.Printf("[malware] hash lookup failed: %v", err)
-			return nil
-		}
-		result := make(map[string]string, resp.Found)
-		for sha, match := range resp.Matches {
-			name := match.Name
-			if name == "" {
-				name = match.Type
-			}
-			result[sha] = name
-		}
-		if resp.Found > 0 {
-			log.Printf("[malware] hash lookup: %d/%d matches found", resp.Found, resp.Checked)
-		}
-		return result
+	malwareScanner.HashLookup = nil
+	if !standalone {
+		malwareScanner.HashLookup = malwareHashLookup(apiClient)
 	}
 	malwareAllowList = malware.NewAllowList()
 	malwareScheduler = malware.NewScheduler(func(intensity string) {
@@ -789,6 +824,8 @@ func runAgent() {
 		if panelEnabled {
 			panelNoteEvent(e)
 		}
+		// Standalone: to the log and alert_command (standalone.go).
+		events.note(e)
 	})
 
 	// Check for exposed database ports at startup (once the observer above
@@ -805,13 +842,22 @@ func runAgent() {
 	protCtl.Unlock()
 	restoreSettings(watchers, geo.SetBlocked, geoBlocker.ApplyCountryBlocks)
 	restoreSyncCache(cachedSync, watchers)
-	go watchRefusal(apiClient.Gate(), refusalLimitFor(version), apiClient.ReportEvents)
+	if standalone {
+		// No dashboard to refuse the agent: no refusal
+		// watch, and no policy yet means detection only.
+		holdUntilPolicy(watchers)
+	} else {
+		go watchRefusal(apiClient.Gate(), refusalLimitFor(version), apiClient.ReportEvents)
+	}
 
 	// Every sync goes through one runner: never two at once, and bursts of
 	// requests (pushes, heartbeat config version, periodic) are merged.
 	syncs := newSyncRunner(func() error {
 		err := syncAndApply(apiClient, w, webW, mailW, dbW, ftpW, geo, geoBlocker, reportUpdateEvent, wsName)
-		link.note("sync", err)
+		// Standalone: the last local sync, never a dashboard outage.
+		if !standalone || err == nil {
+			link.note("sync", err)
+		}
 		return err
 	})
 	// The local status file (localstatus.go), every 30 s and when the
@@ -827,7 +873,10 @@ func runAgent() {
 	}}
 	link.onChange = func() { go status.write() }
 	go status.run(link)
-	startGeoUpdater(apiClient, geo, geoBlocker, syncs.Request)
+	if !standalone {
+		// Standalone: the country database comes from bundles only.
+		startGeoUpdater(apiClient, geo, geoBlocker, syncs.Request)
+	}
 	go syncs.Loop(context.Background())
 	// While switched off the agent only asks every 30 minutes; the first
 	// accepted request asks for a sync, which switches protection back on.
@@ -841,6 +890,9 @@ func runAgent() {
 
 	// Initial sync (applies config, whitelists, rules, bans)
 	_ = syncs.Now("initial")
+
+	// Bans shared with peer agents, when the config enables it (mesh.go).
+	closeMesh := startMesh(cfg, apiClient, webW)
 
 	// Local socket for the WHM and Plesk plugins (panel.go).
 	closePanel := func() {}
@@ -856,8 +908,10 @@ func runAgent() {
 	// It only starts when malware scanning is enabled via dashboard config.
 	// The scheduler's UpdateConfig in syncAndApply handles starting/stopping it.
 
-	// Import existing iptables rules on first startup
-	go importExistingRules(apiClient)
+	// Import existing iptables rules on first startup (into the dashboard)
+	if !standalone {
+		go importExistingRules(apiClient)
+	}
 
 	startCustomerLogins(mailW != nil || ftpW != nil)
 	go w.Run()
@@ -891,12 +945,14 @@ func runAgent() {
 			if err := firewall.BanIPUntil(p.IPAddress, expires); err != nil {
 				log.Printf("[firewall] error: %v", err)
 			}
+			meshForget(p.IPAddress) // the dashboard's now: a peer can't lift it
 		},
 		OnBanRemoved: func(p ws.BanRemovedPayload) {
 			log.Printf("[reverb] ban.removed: %s", p.IPAddress)
 			if err := firewall.UnbanIP(p.IPAddress); err != nil {
 				log.Printf("[firewall] error: %v", err)
 			}
+			meshForwardUnban(p.IPAddress) // peers lift it too, if it came from here
 		},
 		OnRuleCreated: func(p ws.RuleCreatedPayload) {
 			log.Printf("[reverb] rule.created: id=%d type=%s", p.ID, p.Type)
@@ -998,7 +1054,9 @@ func runAgent() {
 	}
 
 	reverbEnabled := cfg.ReverbURL != ""
-	if reverbEnabled {
+	if standalone {
+		reverbEnabled = true // never started: no dashboard
+	} else if reverbEnabled {
 		startReverb()
 	} else {
 		log.Println("[reverb] no websocket URL from server — real-time push disabled, relying on heartbeat/sync only (will retry via heartbeat)")
@@ -1011,7 +1069,11 @@ func runAgent() {
 	go proxyDomains.Run(context.Background())
 
 	// Heartbeat ticker (includes zombie count + web server info + system metrics)
+	// Standalone: none (no dashboard).
 	go func() {
+		if standalone {
+			return
+		}
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
 
@@ -1168,6 +1230,7 @@ func runAgent() {
 
 	log.Println("Shutting down...")
 	closePanel()
+	closeMesh()
 	saveProtectionState()
 	dbClientLog.Load().Save()
 	ctx, cancel := context.WithTimeout(context.Background(), eventFlushTimeout)
@@ -1175,6 +1238,29 @@ func runAgent() {
 	if err := apiClient.CloseEvents(ctx); err != nil {
 		depth, _ := apiClient.EventQueueStats()
 		log.Printf("[api] shutdown: %d events not delivered: %v", depth, err)
+	}
+}
+
+// malwareHashLookup asks the dashboard which file hashes are known malware.
+func malwareHashLookup(client *api.Client) func([]string) map[string]string {
+	return func(hashes []string) map[string]string {
+		resp, err := client.LookupMalwareHashes(hashes)
+		if err != nil {
+			log.Printf("[malware] hash lookup failed: %v", err)
+			return nil
+		}
+		result := make(map[string]string, resp.Found)
+		for sha, match := range resp.Matches {
+			name := match.Name
+			if name == "" {
+				name = match.Type
+			}
+			result[sha] = name
+		}
+		if resp.Found > 0 {
+			log.Printf("[malware] hash lookup: %d/%d matches found", resp.Found, resp.Checked)
+		}
+		return result
 	}
 }
 
@@ -1186,18 +1272,24 @@ const eventFlushTimeout = 5 * time.Second
 // onBanSchedule receives the next ban expiry after each sync (zero: none).
 var onBanSchedule func(time.Time)
 
+// fetchSync gets the sync: the dashboard's, or the standalone agent's
+// local one (standalone.go).
+var fetchSync = func(c *api.Client) (*api.SyncResponse, error) { return c.Sync() }
+
 func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatcher, mailW *watcher.MailWatcher, dbW *watcher.DBWatcher, ftpW *watcher.FTPWatcher, geo *geoip.Lookup, geoBlocker *firewall.GeoBlocker, reportUpdateEvent updater.EventReporter, wsType string) error {
 	// Before the request: rules applied or removed meanwhile are newer than
 	// what it returns (firewall.ReconcileRules).
 	rulesGen := firewall.RulesGeneration()
-	sync, err := client.Sync()
+	sync, err := fetchSync(client)
 	if err != nil {
 		return err
 	}
 	// The dashboard answers again: the bans made meanwhile first, so this
 	// sync's cleanup spares them (localBansToKeep) and the next one lists
-	// them.
-	flushLocalBans(client)
+	// them. Standalone: the local sync lists them itself.
+	if !standaloneMode.Load() {
+		flushLocalBans(client)
+	}
 	// Switched off after a long refusal: back on before this sync applies.
 	enableProtection(client.ReportEvents)
 
@@ -1431,7 +1523,9 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 	// was missed: the chain holds exactly the rules listed. Not on a sync
 	// that lists no rule at all, which could be a dashboard fault rather
 	// than every rule deleted (rule.removed still removes them one by one).
-	if len(sync.Rules) == 0 {
+	// Standalone: the local sync lists the policy's blocklist, and an empty
+	// one means every entry was removed (keepRulesOnEmptySync).
+	if len(sync.Rules) == 0 && keepRulesOnEmptySync() {
 		log.Printf("[firewall] sync lists no rules: rules in force kept")
 	} else if err := firewall.ReconcileRules(rulesGen, rulesInForce); err != nil {
 		log.Printf("[firewall] reconcile rules: %v", err)
@@ -1456,8 +1550,10 @@ func syncAndApply(client *api.Client, w *watcher.Watcher, webW *watcher.WebWatch
 		webW.UpdateBotFingerprints(fps)
 	}
 
-	// Apply dynamic WAF rules (virtual patches from panel)
-	if webW != nil {
+	// Apply dynamic WAF rules (virtual patches from panel). Standalone: the
+	// rules come from bundles only, and a local sync without any keeps the
+	// ones in force (a bundle need not carry them).
+	if webW != nil && (len(sync.WafRules) > 0 || !standaloneMode.Load()) {
 		rules := make([]watcher.WafRuleInput, len(sync.WafRules))
 		for i, r := range sync.WafRules {
 			rules[i] = watcher.WafRuleInput{
@@ -1749,6 +1845,9 @@ func applyAndAckRule(client *api.Client, r api.Rule) bool {
 
 	if err := firewall.ApplyRuleID(r.ID, spec); err != nil {
 		log.Printf("[firewall] failed to apply rule %d: %v", r.ID, err)
+		if standaloneMode.Load() {
+			return false // no dashboard to tell
+		}
 		errMsg := err.Error()
 		if ackErr := client.AckRule(r.ID, api.RuleAckRequest{
 			Status:       "failed",
@@ -1759,6 +1858,9 @@ func applyAndAckRule(client *api.Client, r api.Rule) bool {
 		return false
 	}
 
+	if standaloneMode.Load() {
+		return true
+	}
 	if err := client.AckRule(r.ID, api.RuleAckRequest{Status: "applied"}); err != nil {
 		log.Printf("[api] failed to ack rule %d: %v", r.ID, err)
 	}
@@ -2291,6 +2393,9 @@ func reportScanResult(client *api.Client, monitorType string, result monitor.Sca
 		}
 	}
 
+	if standaloneMode.Load() {
+		return // monitor runs are for the dashboard
+	}
 	req := api.MonitorRunRequest{
 		Monitor:    monitorType,
 		Detections: len(result.Events),
@@ -2305,6 +2410,9 @@ func reportScanResult(client *api.Client, monitorType string, result monitor.Sca
 // reportHealthCheck sends a summary monitor run (0 detections) so the panel
 // knows the monitor is active. Called every 5 min, much less noisy than every 60s.
 func reportHealthCheck(client *api.Client, monitorType string, result monitor.ScanResult) {
+	if standaloneMode.Load() {
+		return
+	}
 	req := api.MonitorRunRequest{
 		Monitor:    monitorType,
 		Detections: 0,
@@ -2440,6 +2548,11 @@ func runIntelUpdater(webW *watcher.WebWatcher) {
 	setDownloadedBots(webW, bots)
 	if !slices.ContainsFunc(bots, func(b watcher.BotFingerprintInput) bool { return b.Category == intel.AIAssistant }) {
 		botsAt = time.Time{} // cached by an agent older than 1.0.48: download it now
+	}
+	if standaloneMode.Load() {
+		// Standalone: the lists come from bundles only (loaded above at
+		// start; an import restarts the agent).
+		return
 	}
 	// The last list refused only for its change, and how many days in a row.
 	refusedKey, refusedDays := "", 0
@@ -2734,6 +2847,8 @@ func malwareScan(client *api.Client, intensityStr string, roots []malware.WebRoo
 			})
 		}
 
+		reportFindingsLocally(client, scanID, root.Path, chunkFindings, chunkFwFindings)
+
 		// Submit this root's results as a chunk
 		resp, err := client.SubmitMalwareScanChunk(api.MalwareScanChunkRequest{
 			ScanID: scanID, RootsTotal: len(webRoots),
@@ -2799,6 +2914,13 @@ func malwareScan(client *api.Client, intensityStr string, roots []malware.WebRoo
 		sysResult := malware.CheckSystemIntegrity()
 		allFindings = append(allFindings, sysResult.ModifiedBinaries...)
 		allFindings = append(allFindings, sysResult.RootkitIndicators...)
+		if standaloneMode.Load() {
+			var sysFindings []api.MalwareScanFinding
+			for _, f := range append(append(append([]malware.Finding{}, procFindings...), sysResult.ModifiedBinaries...), sysResult.RootkitIndicators...) {
+				sysFindings = append(sysFindings, api.MalwareScanFinding{FilePath: f.FilePath, SignatureID: f.SignatureID, Name: f.Name, Severity: f.Severity, Type: f.Type})
+			}
+			reportFindingsLocally(client, scanID, "", sysFindings, nil)
+		}
 
 		// Calculate final score
 		secScore := malware.CalculateScore(allFindings, allFwFindings)
@@ -2936,7 +3058,9 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 	if guarded(ip, "banning") {
 		return // an SSH login in the last 30 days (sshlogins.go)
 	}
-	if customerSpare(ip, reason) != nil {
+	// A peer's ban (mesh.go) was checked without side effects: its reason
+	// must not strike or end a customer's protection here.
+	if source != "mesh" && customerSpare(ip, reason) != nil {
 		return // a recent customer login (customerlogins.go)
 	}
 	if cdn := watcher.CDNProvider(ip); cdn != "" && source == "webwatcher" {
@@ -2956,6 +3080,10 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 		expiresAt = &exp
 	}
 	added, err := firewall.BanIPOnceUntil(ip, until)
+	if !added && source != "mesh" {
+		// Detected here too: no longer a peer's to lift (mesh.go).
+		meshForget(ip)
+	}
 	if !added {
 		if err != nil {
 			log.Printf("[%s] not banning %s: %v", source, ip, err)
@@ -2966,6 +3094,7 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 	}
 	tookStep()
 	log.Printf("[%s] banning %s: %s (count=%d)", source, ip, reason, count)
+	meshForwardBan(source, ip, reason, until, shared) // to the peer agents (mesh.go)
 	panelNoteLocalBan(ip, reason)
 	if err != nil {
 		log.Printf("[firewall] error: %v", err)

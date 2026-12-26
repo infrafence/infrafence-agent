@@ -14,6 +14,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/infrafence/infrafence-agent/internal/audit"
+	"github.com/infrafence/infrafence-agent/internal/config"
 )
 
 // auditUsage is printed for a wrong argument.
@@ -25,6 +26,7 @@ the attacks of the last 24 hours. Nothing on the server is changed.
 
   --upload URL  where to send the report (default ` + audit.DefaultUploadURL + `)
   --no-upload   send nothing: print the report as text and JSON only
+                (the default when the agent is standalone)
   --json        print only the JSON report on standard output
 `
 
@@ -46,6 +48,13 @@ var uploadInteractive = func() bool {
 	}
 	_ = tty.Close()
 	return true
+}
+
+// auditStandalone: this server's agent is standalone (no dashboard), so
+// the audit defaults to --no-upload. A variable for the tests.
+var auditStandalone = func() bool {
+	cfg, err := config.LoadAny()
+	return err == nil && cfg != nil && cfg.Standalone
 }
 
 type auditArgs struct {
@@ -75,6 +84,10 @@ func parseAuditArgs(args []string) (auditArgs, error) {
 	}
 	if a.noUpload && uploadSet {
 		return a, fmt.Errorf("--upload and --no-upload exclude each other")
+	}
+	// A standalone (air-gapped) server sends nothing unless told where.
+	if !uploadSet && auditStandalone() {
+		a.noUpload = true
 	}
 	if !a.noUpload {
 		if _, err := audit.CheckUploadURL(a.upload); err != nil {

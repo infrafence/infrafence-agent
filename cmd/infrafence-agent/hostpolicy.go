@@ -165,8 +165,8 @@ func autoUpdateChosen(cfg *api.MonitorConfig) bool {
 // update window (updatewindow.go) unless immediate: one a person asked for,
 // or a security release.
 func maybeUpdate(client *api.Client, latest, baseURL string, immediate bool, report updater.EventReporter) {
-	if latest == "" || latest == version {
-		return
+	if latest == "" || latest == version || standaloneMode.Load() {
+		return // standalone: updates come from offline bundles only
 	}
 	if !autoUpdate.Load() {
 		if _, seen := notifiedUpdate.LoadOrStore(latest, struct{}{}); !seen {

@@ -167,3 +167,75 @@ func TestResolveAlertCommandSymlinksAndDirectories(t *testing.T) {
 		t.Fatal("dangling symlink accepted")
 	}
 }
+
+func TestLoadStandalone(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("INFRAFENCE_CONFIG", p)
+	if c, err := LoadAny(); c != nil || err != nil {
+		t.Fatalf("no file: %v %v", c, err)
+	}
+	if err := os.WriteFile(p, []byte(`{"standalone": true, "policy": {"mode": "monitor"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load()
+	if err != nil || !c.Standalone || string(c.Policy) != `{"mode": "monitor"}` {
+		t.Fatalf("standalone config: %+v %v", c, err)
+	}
+	if err := os.WriteFile(p, []byte(`{"panel": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(); err == nil {
+		t.Fatal("config without registration or standalone accepted")
+	}
+	if c, err := LoadAny(); err != nil || c == nil || c.Standalone {
+		t.Fatalf("LoadAny: %+v %v", c, err)
+	}
+}
+
+func TestCheckTrustedFile(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "key.pub")
+	if err := os.WriteFile(good, []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.pub")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := CheckTrustedFile(link)
+	if err != nil {
+		t.Fatalf("good file refused: %v", err)
+	}
+	if want, _ := filepath.EvalSymlinks(good); resolved != want {
+		t.Fatalf("resolved %q, want %q", resolved, want)
+	}
+	bad := map[string]os.FileMode{"group writable": 0o664, "world writable": 0o646, "executable": 0o755}
+	for name, mode := range bad {
+		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+		if err := os.WriteFile(p, []byte("k"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CheckTrustedFile(p); err == nil {
+			t.Errorf("%s file accepted", name)
+		}
+	}
+	shared := filepath.Join(dir, "shared")
+	if err := os.Mkdir(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	inShared := filepath.Join(shared, "key.pub")
+	if err := os.WriteFile(inShared, []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]string{"relative": "key.pub", "missing": filepath.Join(dir, "nope"), "directory": dir, "in a writable directory": inShared} {
+		if _, err := CheckTrustedFile(p); err == nil {
+			t.Errorf("%s: %q accepted", name, p)
+		}
+	}
+}
