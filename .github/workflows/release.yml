@@ -33,6 +33,16 @@ jobs:
         id: version
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Offline keys are the real ones
+        # The agent must never ship trusting a test key for offline bundles or
+        # licences (internal/airgap/keys.go; tests inject keys of their own).
+        run: |
+          if grep -nE 'Test: true|TEST' internal/airgap/keys.go; then
+            echo "::error::internal/airgap/keys.go contains a test key"
+            exit 1
+          fi
+          go test -count=1 -run 'TestBuiltinKeys' ./internal/airgap/
+
       - name: Build binaries
         env:
           VERSION: ${{ steps.version.outputs.VERSION }}

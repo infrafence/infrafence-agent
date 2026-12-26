@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/infrafence/infrafence-agent/internal/airgap"
 	"github.com/infrafence/infrafence-agent/internal/api"
 	"github.com/infrafence/infrafence-agent/internal/firewall"
 )
@@ -61,6 +62,38 @@ type localStatus struct {
 	BlockedCountries int              `json:"blocked_countries"`
 	Events           statusEvents     `json:"events"`
 	Lists            []statusList     `json:"lists"`
+	// Connection: "connected" (to the dashboard) or "standalone"
+	// (standalone.go); absent from agents before 1.0.54 (connected).
+	Connection string `json:"connection,omitempty"`
+	// PolicyError: why the standalone policy was not applied ("" when it
+	// was).
+	PolicyError string `json:"policy_error,omitempty"`
+	// Licence (standalone agents) and Bundle (the last offline bundle
+	// imported) are read from their files by "status" itself.
+	Licence *statusLicence `json:"licence,omitempty"`
+	Bundle  *statusBundle  `json:"bundle,omitempty"`
+}
+
+// statusLicence is the offline licence as checked now.
+type statusLicence struct {
+	Valid     bool       `json:"valid"`
+	Org       string     `json:"org,omitempty"`
+	LicenceID string     `json:"licence_id,omitempty"`
+	Servers   int        `json:"servers,omitempty"`
+	Features  []string   `json:"features,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	DaysLeft  *int       `json:"days_left,omitempty"`
+	Problem   string     `json:"problem,omitempty"`
+}
+
+// statusBundle is the last offline bundle imported.
+type statusBundle struct {
+	Version    uint64     `json:"version"`
+	CreatedAt  *time.Time `json:"created_at,omitempty"`
+	ImportedAt *time.Time `json:"imported_at,omitempty"`
+	Applied    []string   `json:"applied,omitempty"`
+	Refused    []string   `json:"refused,omitempty"`
+	Incomplete bool       `json:"incomplete,omitempty"`
 }
 
 type statusProtection struct {
@@ -348,7 +381,14 @@ func evaluateStatus(st localStatus, now time.Time) (int, statusHealth) {
 	} else if !statusProcessRunning(st.PID) {
 		degrade("not_running", fmt.Sprintf("the agent process (pid %d) is not running", st.PID))
 	}
-	if !st.Dashboard.Online {
+	standalone := st.Connection == "standalone"
+	if st.PolicyError != "" {
+		degrade("degraded", "policy not applied ("+st.PolicyError+"): the settings applied last stay in force")
+	}
+	if standalone && st.Licence != nil && !st.Licence.Valid {
+		degrade("degraded", "offline licence: "+st.Licence.Problem+": protection continues; new lists and signatures cannot be imported from bundles")
+	}
+	if !st.Dashboard.Online && !standalone {
 		since := "an unknown time"
 		if st.Dashboard.OfflineSince != nil {
 			since = fmtAge(now.Sub(*st.Dashboard.OfflineSince))
@@ -369,6 +409,9 @@ func evaluateStatus(st localStatus, now time.Time) (int, statusHealth) {
 				p = fmt.Sprintf("%s is %s old (kept in use)", l.Name, fmtAge(now.Sub(*l.UpdatedAt)))
 			} else if l.Note != "" {
 				p = l.Name + ": " + l.Note
+			}
+			if standalone {
+				p += ": import a newer offline bundle"
 			}
 			degrade("degraded", p)
 		}
@@ -413,6 +456,7 @@ func runStatus(args []string, path string, stdout, stderr io.Writer, now time.Ti
 		}
 		return healthNoStatus
 	}
+	overlayOffline(&st, now)
 	code, h := evaluateStatus(st, now)
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -436,7 +480,16 @@ func printStatus(w io.Writer, st localStatus, h statusHealth, now time.Time) {
 		return fmt.Sprintf("%s (%s ago)", t.UTC().Format("2006-01-02 15:04:05 UTC"), fmtAge(now.Sub(*t)))
 	}
 	d := st.Dashboard
-	if d.Online {
+	if st.Connection == "standalone" {
+		if d.LastSync == nil {
+			fmt.Fprintln(w, "  Connection:    STANDALONE (no dashboard); policy pending (not applied yet)")
+		} else {
+			fmt.Fprintf(w, "  Connection:    STANDALONE (no dashboard); policy applied %s\n", at(d.LastSync))
+		}
+		if st.PolicyError != "" {
+			fmt.Fprintf(w, "                 policy error: %s\n", statusText(st.PolicyError, statusTextMax))
+		}
+	} else if d.Online {
 		fmt.Fprintf(w, "  Dashboard:     online; last sync %s; last heartbeat %s\n", at(d.LastSync), at(d.LastHeartbeat))
 	} else {
 		fmt.Fprintf(w, "  Dashboard:     OFFLINE since %s; last sync %s\n", at(d.OfflineSince), at(d.LastSync))
@@ -456,7 +509,37 @@ func printStatus(w io.Writer, st localStatus, h statusHealth, now time.Time) {
 	if st.FIPS != "" {
 		fmt.Fprintf(w, "  FIPS:          %s\n", st.FIPS)
 	}
-	fmt.Fprintf(w, "  Bans:          %d active (%d own not yet confirmed, %d from the dashboard)\n", st.Bans.Total, st.Bans.Own, st.Bans.Dashboard)
+	if st.Connection == "standalone" {
+		fmt.Fprintf(w, "  Bans:          %d active\n", st.Bans.Total)
+	} else {
+		fmt.Fprintf(w, "  Bans:          %d active (%d own not yet confirmed, %d from the dashboard)\n", st.Bans.Total, st.Bans.Own, st.Bans.Dashboard)
+	}
+	if l := st.Licence; l != nil {
+		switch {
+		case l.Org == "":
+			fmt.Fprintf(w, "  Licence:       NONE VALID (%s)\n", statusText(l.Problem, statusTextMax))
+		case !l.Valid:
+			fmt.Fprintf(w, "  Licence:       %s (%s): NOT VALID, %s\n", statusText(l.Org, 80), statusText(l.LicenceID, 60), statusText(l.Problem, statusTextMax))
+		default:
+			line := fmt.Sprintf("  Licence:       %s (%s), valid until %s", statusText(l.Org, 80), statusText(l.LicenceID, 60), l.ExpiresAt.UTC().Format("2006-01-02"))
+			if l.DaysLeft != nil {
+				line += ", " + daysLeftText(*l.DaysLeft)
+				if *l.DaysLeft <= licenceWarnDays {
+					line += "  WARNING: renew it"
+				}
+			}
+			fmt.Fprintln(w, line)
+		}
+	}
+	if b := st.Bundle; b != nil {
+		fmt.Fprintf(w, "  Last bundle:   version %d, created %s, imported %s\n", b.Version, at(b.CreatedAt), at(b.ImportedAt))
+		if b.Incomplete {
+			fmt.Fprintln(w, "                 INCOMPLETE: the import was stopped, import the bundle again")
+		}
+		if len(b.Refused) > 0 {
+			fmt.Fprintf(w, "                 refused (no licence): %s\n", strings.Join(b.Refused, ", "))
+		}
+	}
 	fmt.Fprintf(w, "  Allow list:    %d entries; blocked countries: %d\n", st.AllowList, st.BlockedCountries)
 	fmt.Fprintf(w, "  Event queue:   %d queued, %d dropped\n", st.Events.Queued, st.Events.Dropped)
 	if st.Events.OnDisk > 0 {
@@ -492,6 +575,16 @@ func printStatus(w io.Writer, st localStatus, h statusHealth, now time.Time) {
 	}
 }
 
+// overlayOffline adds what "status" reads itself, fresh: the offline
+// licence (standalone agents only: connected ones ignore licences) and
+// the last bundle imported.
+func overlayOffline(st *localStatus, now time.Time) {
+	if st.Connection == "standalone" {
+		st.Licence = licenceStatusOf(airgap.CheckLicence(airgap.LicencePath, trustedLicenceKeys(), now))
+	}
+	st.Bundle = bundleStatus()
+}
+
 // fmtAge: a short duration, "45s", "12m", "3h05m", "2d04h".
 func fmtAge(d time.Duration) string {
 	if d < 0 {
@@ -523,7 +616,10 @@ type serverStatusDeps struct {
 func collectServerStatus(d serverStatusDeps) localStatus {
 	now := time.Now()
 	st := localStatus{Version: version, AgentID: d.agentID, Kind: "server", PID: os.Getpid(), UpdatedAt: now.UTC(), Mode: "protect", FIPS: fipsStatus(),
-		Protection: statusProtection{Enabled: true}, Dashboard: dashboardStatus(d.link)}
+		Protection: statusProtection{Enabled: true}, Dashboard: dashboardStatus(d.link), Connection: "connected"}
+	if standaloneMode.Load() {
+		st.Connection, st.PolicyError = "standalone", standalonePolicyProblem()
+	}
 
 	prot.Lock()
 	settings := prot.settings
@@ -571,7 +667,11 @@ func collectServerStatus(d serverStatusDeps) localStatus {
 	if settings.SavedAt > 0 && saved.IsZero() {
 		saved = time.Unix(settings.SavedAt, 0)
 	}
-	st.Lists = append(st.Lists, dashboardList(lastSync, saved, now))
+	if st.Connection == "standalone" {
+		st.Lists = append(st.Lists, statusList{Name: "local_policy", UpdatedAt: timePtr(lastSync)})
+	} else {
+		st.Lists = append(st.Lists, dashboardList(lastSync, saved, now))
+	}
 	st.Lists = append(st.Lists, listStatuses(now)...)
 	intelState.Lock()
 	dashFeed := len(intelState.dashboardFeed)

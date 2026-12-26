@@ -68,6 +68,9 @@ func (c *Client) AttackMap(ctx context.Context, hours int) (*AttackMap, error) {
 // backoff runs. The answer is bounded in time (ctx and the client's 15 s)
 // and size; the caller checks it field by field.
 func (c *Client) getInfo(ctx context.Context, path string, out any) error {
+	if c.standalone.Load() {
+		return standaloneErr()
+	}
 	if wait := c.gate.Wait(); wait > 0 {
 		code, _ := c.gate.State()
 		return &statusError{code: code, held: true, retryAfter: wait}

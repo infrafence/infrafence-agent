@@ -8,6 +8,11 @@
 #   service, keeps the existing registration. Add --force-register to re-register.
 # FIPS 140-3 mode: add --fips (the service runs with GODEBUG=fips140=on; kept on
 #   re-runs and agent updates; --no-fips turns it off again).
+# Air-gapped server (no dashboard, no token, no network when the binary is
+#   copied in): sudo bash install.sh --standalone --binary ./infrafence-agent-linux-amd64
+#   [--policy policy.json]; the binary's .sha256 must sit next to it. Without
+#   --policy the agent starts in monitor mode (detects, bans nothing). See
+#   docs/airgapped.md.
 #
 # SSL Error fix (old servers — "Peer's Certificate issuer is not recognized"):
 #   This happens on CentOS 7 / RHEL 7 and systems with ca-certificates older than 2024.
@@ -118,6 +123,9 @@ parse_args() {
     NO_IPSET=false
     SKIP_CHECKSUM=false
     FIPS_MODE="keep"
+    STANDALONE=false
+    POLICY_FILE=""
+    LOCAL_BINARY=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --token)
@@ -154,6 +162,20 @@ parse_args() {
                 FIPS_MODE="off"
                 shift
                 ;;
+            --standalone)
+                STANDALONE=true
+                shift
+                ;;
+            --policy)
+                POLICY_FILE="${2:-}"
+                [[ -n "$POLICY_FILE" ]] || error "--policy requires a file."
+                shift 2
+                ;;
+            --binary)
+                LOCAL_BINARY="${2:-}"
+                [[ -n "$LOCAL_BINARY" ]] || error "--binary requires a file."
+                shift 2
+                ;;
             --uninstall)
                 check_root
                 uninstall
@@ -164,6 +186,18 @@ parse_args() {
                 ;;
         esac
     done
+    if [[ -n "$POLICY_FILE" ]] && [[ "$STANDALONE" != true ]]; then
+        error "--policy is for --standalone (a connected agent takes its settings from the dashboard)."
+    fi
+    if [[ "$STANDALONE" == true ]] && { [[ -n "$INSTALL_TOKEN" ]] || [[ "$INSTALL_ONLY" == true ]] || [[ "$FORCE_REGISTER" == true ]]; }; then
+        error "--standalone has no dashboard: it does not take --token, --install-only or --force-register."
+    fi
+    if [[ -n "$POLICY_FILE" ]] && [[ ! -f "$POLICY_FILE" ]]; then
+        error "Policy file not found: ${POLICY_FILE}"
+    fi
+    if [[ -n "$LOCAL_BINARY" ]] && [[ ! -f "$LOCAL_BINARY" ]]; then
+        error "Binary not found: ${LOCAL_BINARY}"
+    fi
 }
 
 # ─── Checks ────────────────────────────────────────────────────────────────────
@@ -252,13 +286,17 @@ dep_install_failed() {
 }
 
 check_deps() {
-    local missing=()
-    for cmd in curl iptables; do
+    local missing=() need=(curl iptables)
+    # A binary copied in (--binary) needs no download: no curl, no CA bundle.
+    [[ -n "$LOCAL_BINARY" ]] && need=(iptables)
+    for cmd in "${need[@]}"; do
         command -v "$cmd" &>/dev/null || missing+=("$cmd")
     done
 
     # Only add ca-certificates if not already installed
-    if command -v dpkg &>/dev/null; then
+    if [[ -n "$LOCAL_BINARY" ]]; then
+        :
+    elif command -v dpkg &>/dev/null; then
         dpkg -s ca-certificates &>/dev/null || missing+=("ca-certificates")
     elif command -v rpm &>/dev/null; then
         rpm -q ca-certificates &>/dev/null || missing+=("ca-certificates")
@@ -590,6 +628,63 @@ download_binary() {
     chmod +x "$tmp"
     DOWNLOADED_BINARY="$tmp"
     report_status "download_ok"
+}
+
+# use_local_binary takes the binary given with --binary instead of a
+# download: checked against the .sha256 next to it (the release's own file),
+# unless --skip-checksum, then copied to a temp file like a download.
+use_local_binary() {
+    local src="$LOCAL_BINARY" tmp
+    if [[ "$SKIP_CHECKSUM" == true ]]; then
+        warn "--skip-checksum: ${src} is NOT verified."
+    else
+        local expected="" actual=""
+        [[ -f "${src}.sha256" ]] || error "No ${src}.sha256 next to the binary: copy the release's .sha256 file too (or pass --skip-checksum, unsafe)."
+        expected="$(awk '{print $1}' "${src}.sha256" 2>/dev/null)"
+        actual="$(sha256sum "$src" 2>/dev/null | awk '{print $1}')"
+        if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] || [[ "$expected" != "$actual" ]]; then
+            error "Checksum mismatch: ${src} is not the published release and was not installed."
+        fi
+        success "Checksum verified."
+    fi
+    tmp="$(mktemp)"
+    cp -- "$src" "$tmp"
+    chmod +x "$tmp"
+    DOWNLOADED_BINARY="$tmp"
+}
+
+# write_standalone_config writes config.json for an agent with no dashboard:
+# the policy given with --policy (checked by the new binary first), else
+# monitor mode (detection only, no bans) until the administrator edits it.
+# An existing standalone config is kept; a dashboard registration is never
+# overwritten.
+write_standalone_config() {
+    local cfg="${CONFIG_DIR}/config.json" bin="${1:-${INSTALL_DIR}/${BINARY_NAME}}" policy tmp
+    if [[ -f "$cfg" ]]; then
+        if [[ "$(cat "$cfg")" =~ \"standalone\"[[:space:]]*:[[:space:]]*true ]]; then
+            [[ -n "$POLICY_FILE" ]] && warn "Existing standalone config kept: --policy not applied (edit the \"policy\" key of ${cfg})."
+            info "Existing standalone config kept at ${cfg}"
+            return 0
+        fi
+        error "${cfg} registers this server with a dashboard: not replaced by a standalone config. Uninstall first (--uninstall) to switch."
+    fi
+    if [[ -n "$POLICY_FILE" ]]; then
+        "$bin" policy check "$POLICY_FILE" || error "The policy in ${POLICY_FILE} was refused (above): nothing was configured."
+        policy="$(cat "$POLICY_FILE")"
+    else
+        policy='{"mode": "monitor"}'
+    fi
+    mkdir -p "$CONFIG_DIR"
+    chmod 750 "$CONFIG_DIR"
+    tmp="$(mktemp "${CONFIG_DIR}/.config.json.XXXXXX")"
+    printf '{\n  "standalone": true,\n  "policy": %s\n}\n' "$policy" > "$tmp"
+    chmod 600 "$tmp"
+    if ! INFRAFENCE_CONFIG="$tmp" "$bin" policy check >/dev/null; then
+        rm -f -- "$tmp"
+        error "The standalone config could not be written correctly: nothing was configured."
+    fi
+    mv -f -- "$tmp" "$cfg"
+    success "Standalone config written to ${cfg}"
 }
 
 install_binary() {
@@ -1194,10 +1289,15 @@ main() {
     # needed for that path).
     local already_registered=false
     [[ -f "${CONFIG_DIR}/config.json" ]] && already_registered=true
-    if [[ "$INSTALL_ONLY" != true ]] && [[ "$DRY_RUN" != true ]] && [[ -z "$INSTALL_TOKEN" ]]; then
+    if [[ "$STANDALONE" != true ]] && [[ "$INSTALL_ONLY" != true ]] && [[ "$DRY_RUN" != true ]] && [[ -z "$INSTALL_TOKEN" ]]; then
         if [[ "$already_registered" != true ]] || [[ "$FORCE_REGISTER" == true ]]; then
             error "Install token is required. Usage: curl -fsSL .../install.sh | sudo bash -s -- --token <TOKEN>"
         fi
+    fi
+
+    if [[ "$STANDALONE" == true ]] && [[ -f "${CONFIG_DIR}/config.json" ]] \
+        && [[ ! "$(cat "${CONFIG_DIR}/config.json")" =~ \"standalone\"[[:space:]]*:[[:space:]]*true ]]; then
+        error "This server is registered with a dashboard (${CONFIG_DIR}/config.json): not switched to standalone. Uninstall first (--uninstall) to switch."
     fi
 
     echo ""
@@ -1211,7 +1311,7 @@ main() {
     detect_init
     report_status "started"
     INSTALL_PHASE="ssl"
-    bootstrap_ssl
+    [[ -n "$LOCAL_BINARY" ]] || bootstrap_ssl
 
     local arch
     arch="$(detect_arch)"
@@ -1228,9 +1328,17 @@ main() {
 
     # Download binary (to a temp file) and scan the host before changing it
     INSTALL_PHASE="download"
-    download_binary "$arch"
+    if [[ -n "$LOCAL_BINARY" ]]; then
+        use_local_binary
+    else
+        download_binary "$arch"
+    fi
     INSTALL_PHASE="preflight"
     run_preflight
+    if [[ -n "$POLICY_FILE" ]] && ! "$DOWNLOADED_BINARY" policy check "$POLICY_FILE"; then
+        rm -f "$DOWNLOADED_BINARY"
+        error "The policy in ${POLICY_FILE} was refused (above): nothing was installed."
+    fi
 
     if [[ "$DRY_RUN" == true ]]; then
         rm -f "$DOWNLOADED_BINARY"
@@ -1246,7 +1354,9 @@ main() {
         echo "    • create the INFRAFENCE firewall chains (jumped to from INPUT, and DOCKER-USER if present)"
         [[ "$FIPS_MODE" == on ]] \
             && echo "    • run the agent in FIPS 140-3 mode (GODEBUG=fips140=on)"
-        if [[ "$INSTALL_ONLY" == true ]]; then
+        if [[ "$STANDALONE" == true ]]; then
+            echo "    • write a standalone config (no dashboard): ${POLICY_FILE:-monitor mode, detection only}"
+        elif [[ "$INSTALL_ONLY" == true ]]; then
             :
         elif [[ -z "$INSTALL_TOKEN" ]] && { [[ "$already_registered" != true ]] || [[ "$FORCE_REGISTER" == true ]]; }; then
             echo "    • register this server with your InfraFence dashboard (a real run needs --token <TOKEN>)"
@@ -1264,6 +1374,25 @@ main() {
     maybe_install_ipset
     INSTALL_PHASE="install"
     install_binary
+
+    # --standalone: no dashboard, no registration (docs/airgapped.md)
+    if [[ "$STANDALONE" == true ]]; then
+        INSTALL_PHASE="config"
+        write_standalone_config
+        INSTALL_PHASE="service"
+        install_service
+        check_service
+        echo ""
+        echo -e "${GREEN}${BOLD}  InfraFence Agent installed in standalone mode (no dashboard).${NC}"
+        echo ""
+        [[ -z "$POLICY_FILE" ]] \
+            && echo "  Monitor mode: it detects and logs, bans nothing. Set \"mode\": \"protect\" in the \"policy\" of ${CONFIG_DIR}/config.json."
+        echo "  Check a policy:  ${BINARY_NAME} policy check"
+        echo "  Status:          ${BINARY_NAME} status"
+        echo "  Updates:         ${BINARY_NAME} bundle import <file>.ifbundle"
+        echo ""
+        exit 0
+    fi
 
     # --install-only: install binary + systemd service, skip registration
     if [[ "$INSTALL_ONLY" == true ]]; then
@@ -1338,4 +1467,5 @@ main() {
     echo ""
 }
 
-main "$@"
+# INFRAFENCE_INSTALL_SOURCE_ONLY: the tests load the functions only.
+[[ -n "${INFRAFENCE_INSTALL_SOURCE_ONLY:-}" ]] || main "$@"

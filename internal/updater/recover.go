@@ -17,7 +17,8 @@ const recoveryScript = `#!/usr/bin/env bash
 # Called by systemd ExecStartPre to verify the binary before starting.
 # If the binary is corrupted or missing, attempts recovery:
 #   1. Restore from backup (.bak)
-#   2. Download fresh binary from GitHub releases
+#   2. Download fresh binary from GitHub releases (never on a standalone,
+#      air-gapped agent: "standalone": true in its config)
 
 BINARY="/usr/local/bin/infrafence-agent"
 BACKUP="/usr/local/bin/infrafence-agent.bak"
@@ -141,7 +142,9 @@ if restore_from_backup; then
     exit 0
 fi
 
-if download_fresh; then
+if grep -Eq '"standalone"[[:space:]]*:[[:space:]]*true' "${INFRAFENCE_CONFIG:-/etc/infrafence/config.json}" 2>/dev/null; then
+    log_msg "standalone agent: no download (install a signed offline bundle instead)"
+elif download_fresh; then
     exit 0
 fi
 

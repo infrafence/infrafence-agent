@@ -141,7 +141,9 @@ type flushWaiter struct {
 type eventSender struct {
 	send  func(context.Context, []EventRequest) error
 	clock eventClock
-	mu    sync.Mutex
+	// standalone, if set, says there is no dashboard (shutdown log wording).
+	standalone func() bool
+	mu         sync.Mutex
 	// spoolPath, if set, keeps the urgent events not delivered at shutdown
 	// when there is no journal.
 	spoolPath string
@@ -1062,7 +1064,11 @@ func (s *eventSender) spool(pending []EventRequest) {
 		}
 		rest, _, dropped, err := j.append(all)
 		if err == nil && len(rest) == 0 {
-			log.Printf("[api] %d events not delivered: kept in %s, sent when the dashboard takes them", len(all)-dropped, j.dir)
+			if s.standalone != nil && s.standalone() {
+				log.Printf("[api] %d events kept in %s (standalone: no dashboard to send them to)", len(all)-dropped, j.dir)
+			} else {
+				log.Printf("[api] %d events not delivered: kept in %s, sent when the dashboard takes them", len(all)-dropped, j.dir)
+			}
 			return
 		}
 		log.Printf("[api] event journal did not take %d events (%v): the urgent ones go to %s", len(rest), err, path)
@@ -1302,6 +1308,8 @@ type statusError struct {
 	// held: not sent at all, the dashboard refused the agent earlier and
 	// the backoff is still running (code is that refusal's).
 	held bool
+	// standalone: not sent, the agent has no dashboard (SetStandalone).
+	standalone bool
 }
 
 // IsHeld reports whether err is a request held back because the dashboard
@@ -1334,6 +1342,9 @@ func newStatusError(resp *http.Response) *statusError {
 func (e *statusError) isHeld() bool { return e != nil && e.held }
 
 func (e *statusError) Error() string {
+	if e.standalone {
+		return ErrStandalone.Error()
+	}
 	if e.held {
 		return "not sent: the dashboard refused the agent (" + strconv.Itoa(e.code) + "), next try in " + e.retryAfter.Round(time.Second).String()
 	}

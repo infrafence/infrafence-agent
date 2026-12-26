@@ -72,7 +72,8 @@ var syncCacheState struct {
 //   - Rules: a sync listing no rule keeps the rules in force (see
 //     syncAndApply: the dashboard's sync always sends an empty placeholder,
 //     the rules come over the WebSocket); a sync listing rules is the
-//     whole list and replaces them.
+//     whole list and replaces them. Standalone: always the whole list
+//     (keepRulesOnEmptySync).
 //   - Malware signatures: an empty list keeps the previous ones, as the
 //     scanner does: the sync sends an empty placeholder, the signatures
 //     come from their own endpoint.
@@ -95,7 +96,7 @@ func syncCacheOf(s *api.SyncResponse, prev *syncCache) syncCache {
 			c.Rules = append(c.Rules, r)
 		}
 	}
-	if len(s.Rules) == 0 && prev != nil {
+	if len(s.Rules) == 0 && prev != nil && keepRulesOnEmptySync() {
 		c.Rules = prev.Rules
 	}
 	for _, dr := range s.DetectionRules {

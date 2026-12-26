@@ -2,6 +2,17 @@
 
 All notable changes to the InfraFence Agent.
 
+## Unreleased
+
+Agent 1.0.54: air-gapped operation ([docs/airgapped.md](docs/airgapped.md)).
+
+- **Standalone mode** (Linux servers). `"standalone": true` with a local `policy` in `config.json`: the agent runs without the dashboard and never opens a connection to it, to GitHub or to any list publisher (no heartbeat, push, downloads, auto-update or uploads). The policy is read again every 5 minutes; a bad one is refused and the last applied stays, and an agent that never applied one stays in monitor mode. `infrafence-agent policy check [file]` checks a policy. Events, scheduled malware-scan findings included, are logged to the journal and passed to an optional `alert_command` (at most once a minute, from `alert_min_severity`). `audit` uploads nothing by default.
+- **Offline install.** `install.sh --standalone --binary <file> [--policy <file>]`: no token, no network (the binary is checked against its `.sha256`); without a policy the agent starts in monitor mode.
+- **Signed offline bundles.** `infrafence-agent bundle import|verify|build|keygen`: one `.ifbundle` (tar.gz, Ed25519-signed manifest with SHA-256 for every file) carries the sync lists, threat feeds, bot lists, YARA rules, country database and agent binaries. The signed manifest is checked first, then only the files it lists are unpacked, with their exact sizes and hashes, under size, file-count and free-space limits; no links or path tricks. Older bundles are refused (per signing key), one import runs at a time, files are replaced atomically, and agent binaries go through the updater (release signature, pre-flight check, backup, rollback). The agent trusts the InfraFence bundle key 2026, plus optionally one more signing key in `/etc/infrafence/bundle-signing.pub`.
+- **Signed offline licence.** `infrafence-agent license install|show` (InfraFence licence key 2026). On standalone agents a valid licence is needed to import a bundle's lists; a missing, invalid or expired licence never stops protection or binary updates. Connected agents ignore licences.
+- `status` / `status --json`: connection (standalone or connected, `policy pending` before the first local sync), local policy errors, licence (organization, expiry, days left, warning within 30 days) and last bundle (incomplete imports shown).
+- The release fails if `internal/airgap/keys.go` contains a test key.
+
 ## v1.0.53
 
 - Each batch of events carries `sent_at`, the host's clock at the send: the dashboard tells events sent late (queued or replayed after an outage) from it and stores them without alerting or starting AutoMode for them, whatever the host clock says.

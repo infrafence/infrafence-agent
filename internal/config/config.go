@@ -35,6 +35,23 @@ type Config struct {
 	// OfflineAlertAfterMinutes is how long the dashboard must be
 	// unreachable before the local warning; 0: DefaultOfflineAlertAfter.
 	OfflineAlertAfterMinutes int `json:"offline_alert_after_minutes,omitempty"`
+
+	// Standalone runs the agent with no dashboard and no registration (an
+	// air-gapped server): the protection settings come from Policy, lists
+	// and updates from signed offline bundles, and the agent never contacts
+	// the dashboard or GitHub. See docs/airgapped.md.
+	Standalone bool `json:"standalone,omitempty"`
+	// Policy is the standalone agent's protection settings (mode, allow
+	// list, countries...), parsed by the agent (cmd/infrafence-agent,
+	// standalone.go) and read again at each local sync.
+	Policy json.RawMessage `json:"policy,omitempty"`
+	// AlertCommand is run, as offline_alert_command is, for each security
+	// event of at least AlertMinSeverity on a standalone agent (rate
+	// limited). Empty: events only go to the log.
+	AlertCommand string `json:"alert_command,omitempty"`
+	// AlertMinSeverity: "critical", "high" (default), "medium"/"warning",
+	// "low" or "info".
+	AlertMinSeverity string `json:"alert_min_severity,omitempty"`
 }
 
 // DefaultOfflineAlertAfter is how long the dashboard may be unreachable
@@ -118,6 +135,56 @@ func ResolveAlertCommand(p string) (string, error) {
 		uid, _ := fileOwner(st)
 		return "", fmt.Errorf("%s is owned by uid %d (root or the agent's user expected)", resolved, uid)
 	}
+	if err := checkParents(resolved, st); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// CheckTrustedFile checks a file the agent trusts for what it holds (the
+// extra bundle signing key) and returns its path with every symlink
+// resolved, as ResolveAlertCommand does for the alert command: an absolute,
+// clean path; the resolved file regular, owned by root (or the agent's
+// user), not writable by group or others and not executable (0600 or
+// 0644); every directory above it owned by root (or the agent's user) and
+// not writable by group or others (sticky shared directories as there).
+// Read the path it returns.
+func CheckTrustedFile(p string) (string, error) {
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return "", fmt.Errorf("%q must be an absolute, clean path", p)
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(resolved) {
+		return "", fmt.Errorf("%s resolves to a relative path", p)
+	}
+	st, err := os.Lstat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", resolved)
+	}
+	if st.Mode().Perm()&^0o644 != 0 {
+		return "", fmt.Errorf("%s has mode %04o (0600 or 0644 expected)", resolved, st.Mode().Perm())
+	}
+	if !trustedOwner(st) {
+		uid, _ := fileOwner(st)
+		return "", fmt.Errorf("%s is owned by uid %d (root expected)", resolved, uid)
+	}
+	if err := checkParents(resolved, st); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// checkParents walks the directories above resolved (st: its Lstat), up to
+// /: each must be owned by root or this process's user and not writable by
+// group or others, unless it has the sticky bit and the entry under it is
+// owned by root or this process's user.
+func checkParents(resolved string, st os.FileInfo) error {
 	// Walk the directories above it: each one's mode decides whether the
 	// entry below it (child) can be replaced by someone else.
 	child, childSt := resolved, st
@@ -125,21 +192,21 @@ func ResolveAlertCommand(p string) (string, error) {
 		dir := filepath.Dir(child)
 		dst, err := os.Lstat(dir)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if !dst.IsDir() {
-			return "", fmt.Errorf("%s is not a directory", dir)
+			return fmt.Errorf("%s is not a directory", dir)
 		}
 		if !trustedOwner(dst) {
 			uid, _ := fileOwner(dst)
-			return "", fmt.Errorf("directory %s is owned by uid %d (root or the agent's user expected)", dir, uid)
+			return fmt.Errorf("directory %s is owned by uid %d (root or the agent's user expected)", dir, uid)
 		}
 		if dst.Mode().Perm()&0o022 != 0 {
 			if dst.Mode()&os.ModeSticky == 0 {
-				return "", fmt.Errorf("directory %s is writable by group or others", dir)
+				return fmt.Errorf("directory %s is writable by group or others", dir)
 			}
 			if !trustedOwner(childSt) {
-				return "", fmt.Errorf("%s is in the shared directory %s and not owned by root or the agent's user", child, dir)
+				return fmt.Errorf("%s is in the shared directory %s and not owned by root or the agent's user", child, dir)
 			}
 		}
 		if dir == child || dir == "/" {
@@ -147,7 +214,7 @@ func ResolveAlertCommand(p string) (string, error) {
 		}
 		child, childSt = dir, dst
 	}
-	return resolved, nil
+	return nil
 }
 
 // trustedOwner: owned by root or by this process's user (true where the
@@ -175,10 +242,29 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	if cfg.ServerURL == "" || cfg.AgentToken == "" {
-		return nil, errors.New("config is incomplete: server_url and agent_token are required")
+	// A standalone agent has no dashboard to register with.
+	if !cfg.Standalone && (cfg.ServerURL == "" || cfg.AgentToken == "") {
+		return nil, errors.New("config is incomplete: server_url and agent_token are required (or \"standalone\": true)")
 	}
 
+	return &cfg, nil
+}
+
+// LoadAny reads the config without requiring a registration: for the
+// commands that only need to know whether the agent is standalone. A
+// missing file is no error (nil, nil).
+func LoadAny() (*Config, error) {
+	data, err := os.ReadFile(path())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
 	return &cfg, nil
 }
 

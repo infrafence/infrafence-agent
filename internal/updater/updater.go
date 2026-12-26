@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -234,6 +235,62 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 	}
 	log.Printf("[updater] release signature verified")
 
+	installVerified(binary, latestVersion, "", versionDetails, reportEvent)
+}
+
+// ErrNotNewer: the binary offered is not newer than the one running.
+var ErrNotNewer = errors.New("not newer than the installed version")
+
+// InstallBundleBinary installs an agent binary from a signed offline bundle
+// (internal/airgap, already verified against its manifest): the same
+// checks and install path as a download — a plain x.y.z version newer than
+// the running one, the InfraFence release signature (sig, the release's
+// .sig file), the pre-flight "check" (which must report that version), the
+// backup, the atomic replace, the restart and the crash-loop rollback.
+// Not on Kubernetes (the image is updated instead) nor outside Linux (the
+// OPNsense package is updated by pkg).
+func InstallBundleBinary(currentVersion, version string, binary []byte, sig string, reportEvent EventReporter) error {
+	if !versionPattern.MatchString(version) {
+		return fmt.Errorf("not a release version: %q", version)
+	}
+	if !isNewer(currentVersion, version) {
+		return ErrNotNewer
+	}
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("on %s the agent is updated by its package, not from a bundle", runtime.GOOS)
+	}
+	if IsKubernetes() {
+		return errors.New("on Kubernetes the agent is updated through its image, not from a bundle")
+	}
+	if len(binary) > maxBinarySize {
+		return fmt.Errorf("binary larger than %d bytes", maxBinarySize)
+	}
+	if reportEvent == nil {
+		reportEvent = func(string, string, map[string]string) {}
+	}
+	details := map[string]string{"current_version": currentVersion, "target_version": version, "arch": runtime.GOARCH, "source": "offline_bundle"}
+	if err := verifyRelease(binary, sig); err != nil {
+		reportFailure(reportEvent, "critical", mergeDetails(details, map[string]string{"reason": "signature_invalid", "error": err.Error()}))
+		return fmt.Errorf("release signature: %w", err)
+	}
+	if !updateMu.TryLock() {
+		return errors.New("another update is in progress")
+	}
+	defer updateMu.Unlock()
+	reportEvent("update_started", "info", details)
+	return installVerified(binary, version, version, details, reportEvent)
+}
+
+// RestartAgent restarts the agent's service (systemd, upstart or sysvinit).
+func RestartAgent() error { return restartService() }
+
+// installVerified installs a binary whose checksum and release signature
+// were checked: staged next to the installed one, run with "check" (whose
+// output must also name wantVersion when it is set), the installed binary
+// backed up, the new one renamed over it, and the service restarted;
+// CheckStartupHealth rolls back after repeated crashes. Outcomes are
+// reported as for a download; the error says why nothing was installed.
+func installVerified(binary []byte, latestVersion, wantVersion string, versionDetails map[string]string, reportEvent EventReporter) error {
 	// 4. Write the verified bytes next to the installed binary (root-owned
 	// directory, same filesystem for the atomic rename below).
 	stagingPath := targetPath + ".new"
@@ -243,7 +300,7 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 		reportFailure(reportEvent, "critical", mergeDetails(versionDetails, map[string]string{
 			"reason": "replace_failed", "error": fmt.Sprintf("staging write: %v", err),
 		}))
-		return
+		return fmt.Errorf("staging write: %w", err)
 	}
 
 	// 5. PRE-FLIGHT CHECK: run the new binary with "check" to verify it works
@@ -252,6 +309,9 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, stagingPath, "check").CombinedOutput()
+	if err == nil && wantVersion != "" && !strings.Contains(string(out), "v"+wantVersion+" ") {
+		err = fmt.Errorf("the binary is not version %s", wantVersion)
+	}
 	if err != nil || !strings.Contains(string(out), "OK") {
 		errMsg := ""
 		if err != nil {
@@ -264,7 +324,7 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 			"error":  errMsg,
 			"output": strings.TrimSpace(string(out)),
 		}))
-		return
+		return fmt.Errorf("pre-flight check failed: %v %s", err, strings.TrimSpace(string(out)))
 	}
 	log.Printf("[updater] pre-flight check passed: %s", strings.TrimSpace(string(out)))
 
@@ -272,7 +332,7 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 	if err := copyFile(targetPath, backupPath); err != nil {
 		log.Printf("[updater] failed to backup current binary: %v", err)
 		os.Remove(stagingPath)
-		return
+		return fmt.Errorf("backup of the installed binary: %w", err)
 	}
 	log.Printf("[updater] backed up current binary to %s", backupPath)
 
@@ -286,7 +346,7 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 		reportFailure(reportEvent, "critical", mergeDetails(versionDetails, map[string]string{
 			"reason": "replace_failed", "error": fmt.Sprintf("staging rename: %v", err),
 		}))
-		return
+		return fmt.Errorf("staging rename: %w", err)
 	}
 
 	// 8. Verify the target binary exists
@@ -296,7 +356,7 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 		reportFailure(reportEvent, "critical", mergeDetails(versionDetails, map[string]string{
 			"reason": "binary_missing_after_replace", "error": err.Error(),
 		}))
-		return
+		return fmt.Errorf("binary missing after the replace: %w", err)
 	}
 
 	log.Printf("[updater] updated to v%s, restarting service...", latestVersion)
@@ -307,7 +367,8 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 
 	// 9. Report success BEFORE restart (restart kills the current process)
 	// Enrich with checksum for audit trail
-	versionDetails["checksum_sha256"] = expectedHash
+	sum := sha256.Sum256(binary)
+	versionDetails["checksum_sha256"] = hex.EncodeToString(sum[:])
 	reportEvent("update_completed", "info", versionDetails)
 
 	// 10. Restart the service.
@@ -317,6 +378,7 @@ func CheckAndUpdate(currentVersion, latestVersion, downloadBaseURL string, repor
 	// The binary is verified and in place. If the new binary fails to start,
 	// CheckStartupHealth() handles rollback via crash-loop detection.
 	restartService()
+	return nil
 }
 
 // reportFailure is a convenience wrapper that attaches recent service logs

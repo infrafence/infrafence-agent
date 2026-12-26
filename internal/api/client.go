@@ -54,6 +54,34 @@ type Client struct {
 	// gate holds every request back after the dashboard refused the agent
 	// (401, 403), with backoff; see internal/backoff.
 	gate *backoff.Gate
+
+	// standalone: no dashboard (SetStandalone); nothing is ever sent.
+	standalone atomic.Bool
+}
+
+// ErrStandalone is why nothing reaches a dashboard from a standalone agent.
+var ErrStandalone = errors.New("standalone agent: no dashboard")
+
+// standaloneWait is the retry delay the standalone error asks for (the
+// event queue waits it, at most eventRetryAfterMax, between local no-ops).
+const standaloneWait = time.Hour
+
+// SetStandalone makes the client refuse every request without touching the
+// network (a standalone agent has no dashboard): each one fails at once
+// with a held error (IsHeld, IsStandalone), so the callers that already
+// stay quiet while the dashboard refuses the agent stay quiet, and the
+// events stay in the queue and the journal (bounded as always). Call once
+// at startup, before any request.
+func (c *Client) SetStandalone() { c.standalone.Store(true) }
+
+// IsStandalone reports an error of a standalone client (SetStandalone).
+func IsStandalone(err error) bool {
+	var se *statusError
+	return errors.Is(err, ErrStandalone) || errors.As(err, &se) && se.standalone
+}
+
+func standaloneErr() *statusError {
+	return &statusError{held: true, standalone: true, retryAfter: standaloneWait}
 }
 
 // Kept-alive connections pin the dashboard's address: with a request every
@@ -74,6 +102,9 @@ func New(baseURL, token string) *Client {
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	var c *Client
 	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if c.standalone.Load() {
+			return nil, ErrStandalone // the last guard: no connection at all
+		}
 		conn, err := dialer.DialContext(ctx, network, addr)
 		if err == nil {
 			if a, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
@@ -95,6 +126,7 @@ func New(baseURL, token string) *Client {
 		gate:       backoff.New(),
 	}
 	c.events = newEventSender(c.sendEvents, realClock{})
+	c.events.standalone = c.standalone.Load
 	go c.events.run()
 	c.lastRecycle.Store(time.Now().UnixNano())
 	return c
@@ -136,6 +168,9 @@ func (c *Client) Gate() *backoff.Gate { return c.gate }
 // the dashboard refuses the agent (401, 403) nothing is sent until the
 // backoff ends: the request fails at once with a held error (IsHeld).
 func (c *Client) do(hc *http.Client, req *http.Request) (*http.Response, error) {
+	if c.standalone.Load() {
+		return nil, standaloneErr()
+	}
 	if wait := c.gate.Wait(); wait > 0 {
 		code, _ := c.gate.State()
 		return nil, &statusError{code: code, held: true, retryAfter: wait}
