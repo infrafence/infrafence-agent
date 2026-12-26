@@ -2,6 +2,12 @@
 
 All notable changes to the InfraFence Agent.
 
+## Unreleased
+
+- **The peer mesh needs an Enterprise licence.** The mesh starts only with an installed offline licence (`/etc/infrafence/license.json`, signed with the built-in licence key) whose features include `mesh` (or `enterprise`, all features), on standalone and connected agents alike; connected agents still ignore the licence for everything else. Without one the mesh does not start, the reason is logged once and shown in `mesh status` and `status` (a problem only when `mesh.enabled` is set). Only the signature and the feature gate the start: a licence that expires while the mesh runs, or had expired at a restart, never stops it (bans keep being shared and received); `status` and `mesh status` show a warning (`licence_warning` in the JSON) and the journal has one line a day until it is renewed, which takes effect within an hour without a restart. A licence expiring within 30 days is shown with a warning. Docs: [peer mesh, Licence](https://infrafence.com/docs/peer-ban-sharing).
+- `license issue --features` accepts the known features only: `mesh`, `airgapped`, `enterprise` (`airgap` is written as `airgapped`); `license show` lists the features and whether the licence allows the mesh.
+- **Kubernetes offline install.** Each release attaches the container image per architecture, `infrafence-agent-image-<version>-<amd64|arm64>.tar` (`docker-archive`, exported by digest after checking the image's cosign signature), with a `.sha256` and a cosign signature, to load into a private registry (`skopeo copy`) or a node's containerd (`ctr -n k8s.io images import`). `bundle import` on a Kubernetes agent skips a bundle's `agent_binary` with a message pointing to the image archive (the binary inside a pod cannot be replaced) and imports the lists as usual. Docs: [air-gapped, Kubernetes](https://infrafence.com/docs/air-gapped).
+
 ## v1.0.54
 
 Air-gapped operation ([docs](https://infrafence.com/docs/air-gapped)) and peer ban sharing between agents ([docs](https://infrafence.com/docs/peer-ban-sharing)), both for the Enterprise plan.

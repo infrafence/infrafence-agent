@@ -177,6 +177,7 @@ jobs:
             | Linux ARM64  | `infrafence-agent-linux-arm64` |
             | Linux x86_64 (K8s) | `infrafence-agent-linux-amd64-k8s` |
             | Linux ARM64 (K8s)  | `infrafence-agent-linux-arm64-k8s` |
+            | Container image, offline (x86_64 / ARM64) | `infrafence-agent-image-${{ steps.version.outputs.VERSION }}-amd64.tar` / `-arm64.tar` (attached a few minutes later) |
 
           files: |
             build/infrafence-agent-linux-amd64
@@ -208,6 +209,8 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      digest: ${{ steps.docker-build.outputs.digest }}
 
     steps:
       - name: Checkout
@@ -277,6 +280,57 @@ jobs:
           cosign sign --key env://COSIGN_PRIVATE_KEY \
             --yes \
             ghcr.io/infrafence/infrafence-agent@${{ steps.docker-build.outputs.digest }}
+
+  image-archives:
+    name: Image archives on the release
+    # Air-gapped Kubernetes: a bundle cannot replace the binary inside a
+    # container, so the released image itself is attached per architecture
+    # (docker-archive, loadable with skopeo, docker load or ctr), with its
+    # .sha256 and a cosign blob signature like the other assets. Exported
+    # by digest, after checking the image's own cosign signature.
+    needs: docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+      - name: Export, sign and attach the image archives
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.docker.outputs.digest }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          image=ghcr.io/infrafence/infrafence-agent
+          case "$DIGEST" in sha256:*) ;; *) echo "::error::no image digest from the docker job"; exit 1 ;; esac
+          command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # The image the docker job pushed and signed, nothing else.
+          cosign verify --key cosign.pub "$image@$DIGEST" > /dev/null
+          mkdir -p build/images
+          cd build/images
+          for arch in amd64 arm64; do
+            f="infrafence-agent-image-$version-$arch.tar"
+            skopeo copy --retry-times 3 --override-os linux --override-arch "$arch" \
+              "docker://$image@$DIGEST" "docker-archive:$f:$image:$version"
+            got="$(skopeo inspect --format '{{.Os}}/{{.Architecture}}' "docker-archive:$f")"
+            if [ "$got" != "linux/$arch" ]; then
+              echo "::error::$f holds a $got image"
+              exit 1
+            fi
+            sha256sum "$f" > "$f.sha256"
+            cosign sign-blob --key env://COSIGN_PRIVATE_KEY --yes --output-signature "$f.sig" "$f"
+          done
+          ls -l
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar ./*.tar.sha256 ./*.tar.sig
 
   helm:
     name: Helm Chart

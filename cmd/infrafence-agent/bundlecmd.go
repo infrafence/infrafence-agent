@@ -23,6 +23,7 @@ import (
 	"github.com/infrafence/infrafence-agent/internal/config"
 	"github.com/infrafence/infrafence-agent/internal/geoip"
 	"github.com/infrafence/infrafence-agent/internal/intel"
+	"github.com/infrafence/infrafence-agent/internal/kubernetes"
 	"github.com/infrafence/infrafence-agent/internal/malware"
 	"github.com/infrafence/infrafence-agent/internal/updater"
 	"github.com/infrafence/infrafence-agent/internal/watcher"
@@ -48,7 +49,10 @@ import (
 //	bot_list      /etc/infrafence/intel/bot_fingerprints.json
 //	yara_rules    /etc/infrafence/yara-rules/yara-forge-web.yar
 //	geoip         /etc/infrafence/geoip-country.mmdb
-//	agent_binary  through the updater's install and rollback path
+//	agent_binary  through the updater's install and rollback path; never
+//	              in Kubernetes (bundleInKubernetes): the agent runs from
+//	              its container image there, updated by loading the
+//	              release's image archive into a registry (docs/airgapped.md)
 //
 // and restarts the running agent so it loads them. On a standalone agent
 // the lists, rules and signatures need a valid offline licence; without
@@ -69,6 +73,7 @@ var (
 	bundleNow                = time.Now
 	agentRunning             = agentRunningNow
 	trustedLicenceKeys       = airgap.LicenceKeys
+	bundleInKubernetes       = func() bool { return kubernetesBuild || updater.IsKubernetes() || kubernetes.IsRunningInK8s() }
 )
 
 type yaraInstaller interface {
@@ -318,7 +323,11 @@ func importBundle(path string, restart bool, out io.Writer) error {
 
 	// The agent binary last: installing it restarts the agent.
 	binaryRestarted := false
-	if bin, ok := bundleBinaryFor(b, runtime.GOOS, runtime.GOARCH); ok {
+	if len(b.Files(airgap.KindAgentBinary)) > 0 && bundleInKubernetes() {
+		// Replacing the binary inside a container is lost at the next pod
+		// start, and the image's binary is the signed one.
+		fmt.Fprintf(out, "  SKIPPED agent_binary: %s\n", bundleK8sBinaryNote)
+	} else if bin, ok := bundleBinaryFor(b, runtime.GOOS, runtime.GOARCH); ok {
 		what := "agent_binary " + bin.Version
 		sigFile, _ := b.Lookup(bin.Path + ".sig")
 		data, err := os.ReadFile(b.Path(bin))
@@ -373,6 +382,11 @@ func importBundle(path string, restart bool, out io.Writer) error {
 	}
 	return nil
 }
+
+// bundleK8sBinaryNote: why a Kubernetes agent takes no binary from a bundle.
+const bundleK8sBinaryNote = "this agent runs in Kubernetes from its container image, which a bundle cannot replace. " +
+	"Load the release's image archive (infrafence-agent-image-<version>-<arch>.tar) into your registry and set the " +
+	"Helm values image.repository and image.tag (docs/airgapped.md, \"Kubernetes\"). Lists, rules and signatures are handled as usual."
 
 // agentRunningNow: the agent's status file is fresh and its process alive.
 func agentRunningNow() bool {

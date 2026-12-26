@@ -232,3 +232,47 @@ func mustB64(t *testing.T, s string) []byte {
 	}
 	return b
 }
+
+func TestLicenceHas(t *testing.T) {
+	var none *Licence
+	if none.Has(FeatureMesh) {
+		t.Error("nil licence grants mesh")
+	}
+	for _, c := range []struct {
+		features []string
+		want     bool
+	}{
+		{nil, false},
+		{[]string{"airgapped"}, false},
+		{[]string{"airgap", "meshy"}, false},
+		{[]string{"mesh"}, true},
+		{[]string{" Mesh "}, true},
+		{[]string{"airgapped", "enterprise"}, true},
+		{[]string{"ENTERPRISE"}, true},
+	} {
+		l := &Licence{Features: c.features}
+		if got := l.Has(FeatureMesh); got != c.want {
+			t.Errorf("%q: Has(mesh) = %v", c.features, got)
+		}
+	}
+	// Features survive the signature: a licence read back still has them,
+	// and a feature added to a signed licence breaks the signature.
+	k, priv := testKey(t)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	l := sampleLicence(now)
+	l.Features = []string{"airgapped"}
+	data, err := IssueLicence(priv, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := CheckLicenceData(data, []Key{k}, now); !st.Valid || st.Licence.Has(FeatureMesh) {
+		t.Fatalf("%+v", st)
+	}
+	forged := bytes.Replace(data, []byte(`"airgapped"`), []byte(`"airgapped", "mesh"`), 1)
+	if bytes.Equal(forged, data) {
+		t.Fatal("edit not applied")
+	}
+	if st := CheckLicenceData(forged, []Key{k}, now); st.Licence != nil {
+		t.Fatalf("feature added to a signed licence accepted: %+v", st)
+	}
+}

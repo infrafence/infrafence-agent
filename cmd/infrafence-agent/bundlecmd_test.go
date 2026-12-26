@@ -63,9 +63,9 @@ func setBundleTest(t *testing.T) *bundleTest {
 			bundleListsPath, airgap.StatePath, airgap.LicencePath, airgap.ExtraBundleKeyPath, localStatusPath, bundleNow = g, h, i, j, l, m
 			intel.SetCacheDir(k)
 		})
-		y, ib, ra, bc, ar, lk := bundleYara, installBundleBinary, restartAgent, bundleConfig, agentRunning, trustedLicenceKeys
+		y, ib, ra, bc, ar, lk, ik := bundleYara, installBundleBinary, restartAgent, bundleConfig, agentRunning, trustedLicenceKeys, bundleInKubernetes
 		save(func() {
-			bundleYara, installBundleBinary, restartAgent, bundleConfig, agentRunning, trustedLicenceKeys = y, ib, ra, bc, ar, lk
+			bundleYara, installBundleBinary, restartAgent, bundleConfig, agentRunning, trustedLicenceKeys, bundleInKubernetes = y, ib, ra, bc, ar, lk, ik
 		})
 	}
 	t.Cleanup(func() {
@@ -112,6 +112,7 @@ func setBundleTest(t *testing.T) *bundleTest {
 	}
 	restartAgent = func() error { bt.restarts++; return nil }
 	agentRunning = func() bool { return true }
+	bundleInKubernetes = func() bool { return false }
 	bundleConfig = func() (*config.Config, error) {
 		if bt.standalone {
 			return &config.Config{Standalone: true}, nil
@@ -335,6 +336,45 @@ func TestBundleImportStandaloneWithoutLicence(t *testing.T) {
 	}
 }
 
+// In Kubernetes the agent binary is never taken from a bundle (the pod runs
+// the image's): it is skipped with a pointer to the image archive, the
+// lists are imported, nothing fails.
+func TestBundleImportKubernetesSkipsBinary(t *testing.T) {
+	detect := bundleInKubernetes
+	for _, standalone := range []bool{false, true} {
+		bt := setBundleTest(t)
+		bt.standalone = standalone
+		if standalone {
+			bt.installLicence(t, 90)
+		}
+		bundleInKubernetes = func() bool { return true }
+		path := bt.writeBundle(t, "b.ifbundle", 100, binarySources("99.0.0")...)
+		var out bytes.Buffer
+		if err := importBundle(path, true, &out); err != nil {
+			t.Fatalf("standalone=%v: %v\n%s", standalone, err, out.String())
+		}
+		if len(bt.binaries) != 0 {
+			t.Fatalf("binary installed in Kubernetes: %v", bt.binaries)
+		}
+		for _, want := range []string{"SKIPPED agent_binary: this agent runs in Kubernetes", "infrafence-agent-image-<version>-<arch>.tar", "image.repository", "OK      sync_lists"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("standalone=%v: missing %q in:\n%s", standalone, want, out.String())
+			}
+		}
+		if _, err := os.Stat(wafRulesCachePath); err != nil {
+			t.Error("lists not installed in Kubernetes")
+		}
+		if st, _ := airgap.LoadState(airgap.StatePath); st.Version != 100 || st.Incomplete {
+			t.Errorf("state: %+v", st)
+		}
+	}
+	// The build tag alone counts: the real detection is true in a
+	// Kubernetes build.
+	if kubernetesBuild && !detect() {
+		t.Error("Kubernetes build not detected")
+	}
+}
+
 func TestBundleImportConnectedIgnoresLicence(t *testing.T) {
 	bt := setBundleTest(t)
 	path := bt.writeBundle(t, "b.ifbundle", 9)
@@ -494,17 +534,27 @@ func TestLicenseCommands(t *testing.T) {
 	}
 	trustedLicenceKeys = func() []airgap.Key { return []airgap.Key{{Name: "k", Pub: pub}} }
 	licPath := filepath.Join(bt.dir, "customer.lic")
-	if err := licenseIssueCmd([]string{"--key", keyPrefix + ".key", "--org", "Example Defence", "--id", "L-9", "--servers", "4", "--features", "airgap, fips", "--days", "365", "--out", licPath}, &out); err != nil {
+	if err := licenseIssueCmd([]string{"--key", keyPrefix + ".key", "--org", "Example Defence", "--id", "L-9", "--servers", "4", "--features", "airgap, Mesh,mesh", "--days", "365", "--out", licPath}, &out); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := licenseShowCmd(nil, &out); code != 1 {
 		t.Fatal("show without a licence: exit 0")
 	}
+	if !strings.Contains(out.String(), "features airgapped, mesh") {
+		t.Fatalf("issue output:\n%s", out.String())
+	}
+	if err := licenseIssueCmd([]string{"--key", keyPrefix + ".key", "--org", "X", "--id", "Y", "--features", "mesh,fips", "--days", "1", "--out", licPath + "4"}, &out); err == nil || !strings.Contains(err.Error(), `unknown feature "fips"`) {
+		t.Fatalf("unknown feature: %v", err)
+	}
+	if _, err := os.Stat(licPath + "4"); err == nil {
+		t.Fatal("licence with an unknown feature written")
+	}
 	out.Reset()
 	if err := licenseInstallCmd([]string{licPath}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Example Defence") || !strings.Contains(out.String(), "365 day(s) left") || !strings.Contains(out.String(), "not standalone") {
+	if !strings.Contains(out.String(), "Example Defence") || !strings.Contains(out.String(), "365 day(s) left") || !strings.Contains(out.String(), "not standalone") ||
+		!strings.Contains(out.String(), "Features: airgapped, mesh") || !strings.Contains(out.String(), "Mesh:     yes") {
 		t.Fatalf("install output:\n%s", out.String())
 	}
 	if fi, _ := os.Stat(airgap.LicencePath); fi.Mode().Perm() != 0o600 {

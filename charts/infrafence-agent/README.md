@@ -70,6 +70,24 @@ autoUpdate:
 
 The agent will not modify K8s resources. You control updates by bumping the image tag in your GitOps repo.
 
+### Private registry / offline nodes
+
+For nodes that cannot pull from `ghcr.io` or Docker Hub, every release (after 1.0.54) attaches the image per architecture: `infrafence-agent-image-<version>-<arch>.tar` (a `docker-archive`) with `.sha256` and a cosign signature (`cosign verify-blob --key cosign.pub --signature <file>.sig <file>`). Load it into your registry and point the chart at it:
+
+```bash
+skopeo copy docker-archive:infrafence-agent-image-1.0.55-amd64.tar \
+  docker://registry.example.internal/infrafence/infrafence-agent:1.0.55
+# or, per node, without a registry: ctr -n k8s.io images import infrafence-agent-image-1.0.55-amd64.tar
+
+helm upgrade --install infrafence-agent oci://ghcr.io/infrafence/charts/infrafence-agent \
+  --namespace infrafence --reuse-values \
+  --set image.repository=registry.example.internal/infrafence/infrafence-agent \
+  --set image.tag=1.0.55 --set image.pullPolicy=IfNotPresent \
+  --set autoUpdate.enabled=false
+```
+
+The agent never replaces its own binary in a pod, and an offline bundle's `agent_binary` is skipped in a cluster (its lists are imported). Full steps: [docs/airgapped.md → Kubernetes](https://github.com/infrafence/infrafence-agent/blob/main/docs/airgapped.md#kubernetes).
+
 ### Traefik / non-nginx ingress
 
 The chart works with any ingress controller. By default, no nginx-specific RBAC is created. IP blocking works at the **iptables/host level** regardless of ingress controller.

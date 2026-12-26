@@ -193,6 +193,9 @@ wait for a licence) and **protection is not affected**: detection, bans
 and the firewall go on with the lists already there. Agents connected to
 the dashboard import bundles without a licence.
 
+The peer mesh is the only other use of the licence, on every agent: see
+[mesh.md](mesh.md#licence).
+
 ### Trusted keys
 
 Bundles are signed with InfraFence's bundle key, built into the agent. An
@@ -251,8 +254,25 @@ signing key:
 
 ```sh
 infrafence-agent license issue --key <licence signing key> --org "Example Defence" --id L-7 \
-  --servers 10 --features airgap --days 365 --out example-defence.lic     # or --expires YYYY-MM-DD
+  --servers 10 --features airgapped,mesh --days 365 --out example-defence.lic     # or --expires YYYY-MM-DD
 ```
+
+### Features
+
+The licence's `features` name the Enterprise capabilities it grants.
+`license issue` accepts only these (a typo would issue a licence that grants
+nothing; `airgap`, the spelling of the 1.0.54 docs, is written as
+`airgapped`):
+
+| Feature | Grants |
+|---|---|
+| `airgapped` | Air-gapped operation: bundle imports of lists, rules and signatures on a standalone agent. Today any valid licence allows them, whatever its features (licences issued with 1.0.54 keep working). |
+| `mesh` | The [peer mesh](mesh.md#licence), on standalone **and** connected agents: the mesh starts only with an installed licence that has this feature. |
+| `enterprise` | Every feature, present and future. |
+
+`license show` lists the features and says whether the licence allows the
+mesh (`Mesh: yes`). An agent ignores the features it does not know (a
+licence from a newer issuer still works for the features it knows).
 
 ## `infrafence-agent status`
 
@@ -282,4 +302,79 @@ Before the first local sync after a start the connection line says
 reported degraded (exit 1) when the policy was refused, when the licence is
 missing, invalid or expired (protection continues), or when a list is
 stale (import a newer bundle); a licence expiring within 30 days is shown
-with a warning. Connected agents show no licence.
+with a warning. Connected agents show no licence (a mesh licence warning, if
+any, is on the `Mesh:` line and in `mesh status`).
+
+## Kubernetes
+
+A Kubernetes agent runs from its container image: a bundle cannot replace
+the binary inside a pod (the next pod start would bring back the image's).
+`bundle import` on a Kubernetes agent (the image's `kubernetes` build, or
+any binary running in a pod) therefore skips a bundle's `agent_binary` with
+a message pointing here, and imports the lists, rules and signatures as
+usual (`kubectl exec -n infrafence <pod> -- infrafence-agent bundle import
+/path/in/the/pod.ifbundle`, on each node's pod).
+
+To install or update the agent in a cluster that cannot pull from
+`ghcr.io` or Docker Hub, every release (from the one after 1.0.54) carries
+the image itself, per architecture, as a `docker-archive` file next to the
+binaries:
+
+```
+infrafence-agent-image-<version>-amd64.tar   .tar.sha256   .tar.sig
+infrafence-agent-image-<version>-arm64.tar   .tar.sha256   .tar.sig
+```
+
+1. **Verify** on the machine that carries them in (the same `cosign.pub`
+   as for the binaries, in the repository root):
+
+   ```sh
+   sha256sum -c infrafence-agent-image-1.0.55-amd64.tar.sha256
+   cosign verify-blob --key cosign.pub \
+     --signature infrafence-agent-image-1.0.55-amd64.tar.sig infrafence-agent-image-1.0.55-amd64.tar
+   ```
+
+2. **Load** it into the private registry the nodes pull from (one archive
+   per architecture of your nodes; for a mixed cluster push both and make a
+   multi-arch manifest list, or keep each architecture on its own tag):
+
+   ```sh
+   skopeo copy docker-archive:infrafence-agent-image-1.0.55-amd64.tar \
+     docker://registry.example.internal/infrafence/infrafence-agent:1.0.55
+   ```
+
+   or straight into each node's containerd, with no registry:
+
+   ```sh
+   ctr -n k8s.io images import infrafence-agent-image-1.0.55-amd64.tar
+   ```
+
+   (`docker load -i <file>` also works.) The image is stored under the
+   name `ghcr.io/infrafence/infrafence-agent:<version>`; with `ctr import`
+   keep that name and `image.pullPolicy=IfNotPresent`.
+
+3. **Point the chart** at it, and turn the agent's own DaemonSet update off:
+
+   ```sh
+   helm upgrade --install infrafence-agent ./infrafence-agent-<chart version>.tgz \
+     --namespace infrafence --create-namespace \
+     --set apiKey="IFK-..." \
+     --set image.repository=registry.example.internal/infrafence/infrafence-agent \
+     --set image.tag=1.0.55 \
+     --set image.pullPolicy=IfNotPresent \
+     --set autoUpdate.enabled=false
+   ```
+
+   The chart is published as an OCI artifact (`oci://ghcr.io/infrafence/charts/infrafence-agent`):
+   `helm pull` it on the connected machine and carry the `.tgz` in with the
+   image.
+
+The agent never replaces its own binary in a pod. Its only self-update in a
+cluster moves its DaemonSet to the new release image on `ghcr.io`; a
+DaemonSet using another registry is left alone anyway, and
+`autoUpdate.enabled=false` turns it off completely. An update is the same
+three steps with the new release's archive and `image.tag`.
+
+The Helm chart has no standalone mode: the nodes' agents still register with
+the dashboard at `serverUrl`. The image archive is for clusters whose nodes
+cannot pull public images, not for a cluster with no dashboard at all.

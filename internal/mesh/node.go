@@ -1130,14 +1130,20 @@ func (n *Node) resolve(literalsOnly bool) {
 
 // Status is the mesh part of the local status (status.json).
 type Status struct {
-	Enabled            bool         `json:"enabled"`
-	NodeID             string       `json:"node_id"`
-	Listen             string       `json:"listen"`
-	KeyID              string       `json:"key_id"`
-	ActiveBans         int          `json:"active_bans"`
-	RefusedConnections uint64       `json:"refused_connections,omitempty"`
-	Error              string       `json:"error,omitempty"`
-	Peers              []PeerStatus `json:"peers,omitempty"`
+	Enabled            bool   `json:"enabled"`
+	NodeID             string `json:"node_id"`
+	Listen             string `json:"listen"`
+	KeyID              string `json:"key_id"`
+	ActiveBans         int    `json:"active_bans"`
+	RefusedConnections uint64 `json:"refused_connections,omitempty"`
+	Error              string `json:"error,omitempty"`
+	// LicenceWarning: the licence the mesh started with expires soon, has
+	// expired or is no longer valid; LicenceProblem when it is no longer
+	// valid (not only soon). Filled in by the agent: the mesh keeps
+	// running either way.
+	LicenceWarning string       `json:"licence_warning,omitempty"`
+	LicenceProblem bool         `json:"licence_problem,omitempty"`
+	Peers          []PeerStatus `json:"peers,omitempty"`
 }
 
 // PeerStatus is one peer: what was sent to it and taken from it.
