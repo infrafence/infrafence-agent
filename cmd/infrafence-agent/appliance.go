@@ -171,6 +171,7 @@ func runAppliance() {
 		enrichEvent(e, country)
 	})
 	log.Printf("Starting InfraFence agent v%s, appliance mode (%s %s, agent_id=%d)", version, info.Product, info.Version, cfg.AgentID)
+	log.Printf("[fips] %s", fipsStatus())
 
 	a.geo = geoip.New(os.Getenv("GEOIP_DB_PATH"))
 	geoLookup.Store(a.geo)
@@ -1043,7 +1044,7 @@ func (a *appliance) heartbeat(push *pushListener) {
 	req := api.HeartbeatRequest{
 		Status: "online", Version: version, Timestamp: a.now().UTC().Format(time.RFC3339), IPAddress: detectOutboundIP(),
 		FirewallMode: "pf", BanCapacity: st.Tables.Limit, ActiveBans: st.Tables.ActiveBans,
-		Kind: platform.KindOPNsense, Capabilities: applianceCapabilities, Appliance: st,
+		Kind: platform.KindOPNsense, Capabilities: withFIPSCapability(applianceCapabilities, fipsEnabled()), Appliance: st,
 		Metrics: &m.SystemMetrics,
 		Runtime: &api.RuntimeStats{GoroutineCount: runtime.NumGoroutine(), HeapAllocBytes: ms.HeapAlloc, HeapSysBytes: ms.HeapSys,
 			RSSBytes: m.RSS, UptimeSeconds: m.Uptime, EventQueueLen: depth, EventDropped: dropped},

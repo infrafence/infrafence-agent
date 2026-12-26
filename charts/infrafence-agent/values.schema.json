@@ -88,6 +88,16 @@
         }
       }
     },
+    "fips": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Run the agent in FIPS 140-3 mode (GODEBUG=fips140=on): TLS and the agent's cryptography restricted to FIPS-approved algorithms.",
+          "default": false
+        }
+      }
+    },
     "ingressFirewall": {
       "type": "object",
       "properties": {

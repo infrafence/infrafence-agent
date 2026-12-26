@@ -43,6 +43,7 @@ helm uninstall infrafence-agent --namespace infrafence
 | `image.tag` | Image tag (defaults to chart `appVersion`) | `""` |
 | `image.pullPolicy` | Image pull policy | `Always` |
 | `autoUpdate.enabled` | Lets the agent move its own DaemonSet to a new release image when an update is allowed (dashboard → Settings → Agent → Agent updates set to Install automatically, or Install now). **Disable if using GitOps (ArgoCD, Flux).** | `true` |
+| `fips.enabled` | Run the agent in FIPS 140-3 mode (`GODEBUG=fips140=on`): TLS and the agent's cryptography restricted to FIPS-approved algorithms. The image uses a FIPS 140-3 validated cryptographic module (Go Cryptographic Module v1.26.0, CMVP certificate #5581) either way. | `false` |
 | `ingressFirewall.enabled` | Create nginx-ingress RBAC for ConfigMap-level IP blocking. **Disable if not using nginx-ingress.** | `false` |
 | `ingressFirewall.namespace` | Namespace where nginx-ingress runs | `ingress-nginx` |
 | `ingressFirewall.configMapName` | nginx-ingress ConfigMap name | `ingress-nginx-controller` |

@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"crypto/fips140"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -209,7 +210,13 @@ func (c *Client) connect() error {
 	// Append Pusher protocol query params
 	wsURL := fmt.Sprintf("%s?protocol=7&client=infrafence-agent&version=0.1.0", c.reverbURL)
 
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	// The handshake's Sec-WebSocket-Accept is SHA-1 by protocol (RFC 6455),
+	// not a security function: allowed under fips140=only too.
+	var conn *websocket.Conn
+	var err error
+	fips140.WithoutEnforcement(func() {
+		conn, _, err = websocket.DefaultDialer.Dial(wsURL, nil)
+	})
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}

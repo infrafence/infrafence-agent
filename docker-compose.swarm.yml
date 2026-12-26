@@ -22,6 +22,8 @@ services:
     environment:
       - INFRAFENCE_TOKEN_FILE=/run/secrets/infrafence_token
       - INFRAFENCE_SERVER_URL=${INFRAFENCE_SERVER_URL:-https://infrafence.com}
+      # FIPS 140-3 mode (opt-in): INFRAFENCE_FIPS=true
+      - INFRAFENCE_FIPS=${INFRAFENCE_FIPS:-false}
     volumes:
       - /var/log:/var/log:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro

@@ -236,6 +236,7 @@ curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/downlo
 |---|---|
 | `--dry-run` | Check the server and print the plan; change nothing. No token needed |
 | `--no-ipset` | Don't install `ipset` (bans still work, up to 500; country and threat-list blocking need it) |
+| `--fips` | Run the agent in FIPS 140-3 mode ([FIPS 140-3](#fips-140-3)); kept on re-runs and updates, `--no-fips` turns it off |
 | `--skip-checksum` | **Unsafe.** Install even when the release checksum can't be downloaded (the binary is not verified). Only for a network that blocks the `.sha256` file and nothing else |
 | `--uninstall` | Remove the agent and everything it added |
 
@@ -380,8 +381,22 @@ The agent is a single static Go binary (~9 MB, no dependencies), running as a sy
 | **Firewall** | Its own `INFRAFENCE` chains; your existing rules are never modified. |
 | **Signed binaries** | Every release is built by GitHub Actions with [Cosign](https://github.com/sigstore/cosign) signatures and [build provenance attestation](https://github.com/infrafence/infrafence-agent/attestations). |
 | **Clean uninstall** | `install.sh --uninstall` removes the agent and everything it added. |
+| **FIPS 140-3** | The agent uses a FIPS 140-3 validated cryptographic module (the Go Cryptographic Module v1.26.0, CMVP certificate #5581); FIPS mode is opt-in. See below. |
 
 Details in [SECURITY.md](SECURITY.md).
+
+### FIPS 140-3
+
+Release builds (Linux amd64 and arm64, the Kubernetes builds and image, and the FreeBSD/OPNsense build) are compiled against the frozen **Go Cryptographic Module v1.26.0** (snapshot `v1.26.0-cd900eea`, Go 1.27.5 or later), NIST CMVP certificate [#5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581): the agent uses a FIPS 140-3 validated cryptographic module. FIPS mode is **off by default**, so the agent behaves as before; turn it on with:
+
+| Install | Option |
+|---|---|
+| Linux (`install.sh`) | `--fips` (a systemd drop-in, `infrafence-agent.service.d/fips.conf`, with `GODEBUG=fips140=on`; kept on re-runs and agent updates; `--no-fips` removes it) |
+| Docker / Compose / Swarm | `-e INFRAFENCE_FIPS=true` |
+| Helm | `--set fips.enabled=true` |
+| OPNsense | `infrafence_fips="YES"` in `/usr/local/etc/rc.conf.d/infrafence`, then restart the service |
+
+In FIPS mode TLS uses only FIPS-approved versions, cipher suites, key exchanges and certificates (TLS 1.2 and 1.3 with AES-GCM, NIST curves and ML-KEM hybrids), and the agent's cryptography runs the module's self-tests and approved algorithms. The agent logs the mode and the module version at start (`[fips] FIPS 140-3 mode on; Go Cryptographic Module v1.26.0 (v1.26.0-cd900eea)`). The validation covers the cryptographic module, not the agent or InfraFence as a product. More in [docs/fips.md](docs/fips.md).
 
 ---
 
