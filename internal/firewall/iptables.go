@@ -185,6 +185,15 @@ func protectedList() []string {
 	for ip := range protectedIPs {
 		out = append(out, ip)
 	}
+	seen := map[string]bool{}
+	for _, g := range protectedGroups { // protgroup.go
+		for ip := range g {
+			if !protectedIPs[ip] && !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
+			}
+		}
+	}
 	return out
 }
 
@@ -241,7 +250,7 @@ func isReservedIP(ip net.IP) bool {
 // isSafeIP returns true if the IP must not be banned (reserved, own server, or protected).
 func isSafeIP(ip net.IP) bool {
 	protMu.RLock()
-	protected := protectedIPs[ip.String()]
+	protected := protectedIPs[ip.String()] || inProtectedGroupLocked(ip.String())
 	protMu.RUnlock()
 	return isReservedIP(ip) || isLocalIP(ip) || protected
 }

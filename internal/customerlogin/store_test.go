@@ -326,3 +326,26 @@ func TestSaveLoad(t *testing.T) {
 		t.Error("the first strike was forgotten")
 	}
 }
+
+// Recent only asks: no reason, no strike, the protection never lost.
+func TestRecentHasNoSideEffects(t *testing.T) {
+	s, now := newStore(t)
+	if _, ok := s.Recent(ip); ok {
+		t.Fatal("recent without a login")
+	}
+	s.Login(Login{ip, "bob@example.com", "webmail"})
+	for range 20 {
+		if e, ok := s.Recent("::ffff:" + ip); !ok || e.Service != "webmail" {
+			t.Fatalf("%+v %v", e, ok)
+		}
+	}
+	// Spare with a reason no customer sets off ends the protection; Recent
+	// asked many times before did not.
+	if !spared(s, "mail_brute_force") {
+		t.Fatal("protection lost by Recent")
+	}
+	*now = now.Add(Window)
+	if _, ok := s.Recent(ip); ok {
+		t.Error("recent after the window")
+	}
+}

@@ -52,6 +52,9 @@ type Config struct {
 	// AlertMinSeverity: "critical", "high" (default), "medium"/"warning",
 	// "low" or "info".
 	AlertMinSeverity string `json:"alert_min_severity,omitempty"`
+	// Mesh shares bans with other agents directly (mesh.go); nil or not
+	// enabled: off.
+	Mesh *MeshConfig `json:"mesh,omitempty"`
 }
 
 // DefaultOfflineAlertAfter is how long the dashboard may be unreachable

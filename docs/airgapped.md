@@ -114,6 +114,16 @@ count), so they reach the log and `alert_command` like the rest.
 `infrafence-agent audit` sends nothing on a standalone server unless given
 `--upload URL`.
 
+### Sharing bans between air-gapped servers
+
+Standalone agents on the same network can share their bans with each other
+through the **peer mesh**, which needs no dashboard: add a `mesh` section
+at the top level of `config.json` (next to `policy`, not inside it), the
+same as on a connected server, and restart the agent. It is off by default.
+A ban from a peer follows the policy's `mode` (in `monitor`, or before a
+policy has applied, it is logged, not applied) and its `allowlist`. See
+[mesh.md](mesh.md).
+
 ## Offline bundles
 
 A bundle (`.ifbundle`) is one gzip-compressed tar archive:

@@ -136,6 +136,9 @@ func main() {
 	case "policy":
 		cmdPolicy(os.Args[2:])
 
+	case "mesh":
+		cmdMesh(os.Args[2:])
+
 	case "version", "--version", "-v":
 		fmt.Printf("infrafence-agent v%s\n", version)
 
@@ -164,6 +167,8 @@ func printUsage() {
 	fmt.Println("                                        signed offline update bundles (air-gapped servers)")
 	fmt.Println("  infrafence-agent license install <file> | show [--json]")
 	fmt.Println("                                        offline licence of an air-gapped Enterprise install")
+	fmt.Println("  infrafence-agent mesh status [--json] | mesh keygen --out <file>")
+	fmt.Println("                                        bans shared with peer agents, no dashboard (docs/mesh.md)")
 	fmt.Println("  infrafence-agent preflight [--json]   read-only host compatibility scan")
 	fmt.Println("  infrafence-agent audit [--upload URL | --no-upload] [--json]")
 	fmt.Println("                                        free read-only security audit of this server")
@@ -886,6 +891,9 @@ func runAgent() {
 	// Initial sync (applies config, whitelists, rules, bans)
 	_ = syncs.Now("initial")
 
+	// Bans shared with peer agents, when the config enables it (mesh.go).
+	closeMesh := startMesh(cfg, apiClient, webW)
+
 	// Local socket for the WHM and Plesk plugins (panel.go).
 	closePanel := func() {}
 	if panelEnabled {
@@ -937,12 +945,14 @@ func runAgent() {
 			if err := firewall.BanIPUntil(p.IPAddress, expires); err != nil {
 				log.Printf("[firewall] error: %v", err)
 			}
+			meshForget(p.IPAddress) // the dashboard's now: a peer can't lift it
 		},
 		OnBanRemoved: func(p ws.BanRemovedPayload) {
 			log.Printf("[reverb] ban.removed: %s", p.IPAddress)
 			if err := firewall.UnbanIP(p.IPAddress); err != nil {
 				log.Printf("[firewall] error: %v", err)
 			}
+			meshForwardUnban(p.IPAddress) // peers lift it too, if it came from here
 		},
 		OnRuleCreated: func(p ws.RuleCreatedPayload) {
 			log.Printf("[reverb] rule.created: id=%d type=%s", p.ID, p.Type)
@@ -1220,6 +1230,7 @@ func runAgent() {
 
 	log.Println("Shutting down...")
 	closePanel()
+	closeMesh()
 	saveProtectionState()
 	dbClientLog.Load().Save()
 	ctx, cancel := context.WithTimeout(context.Background(), eventFlushTimeout)
@@ -3047,7 +3058,9 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 	if guarded(ip, "banning") {
 		return // an SSH login in the last 30 days (sshlogins.go)
 	}
-	if customerSpare(ip, reason) != nil {
+	// A peer's ban (mesh.go) was checked without side effects: its reason
+	// must not strike or end a customer's protection here.
+	if source != "mesh" && customerSpare(ip, reason) != nil {
 		return // a recent customer login (customerlogins.go)
 	}
 	if cdn := watcher.CDNProvider(ip); cdn != "" && source == "webwatcher" {
@@ -3067,6 +3080,10 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 		expiresAt = &exp
 	}
 	added, err := firewall.BanIPOnceUntil(ip, until)
+	if !added && source != "mesh" {
+		// Detected here too: no longer a peer's to lift (mesh.go).
+		meshForget(ip)
+	}
 	if !added {
 		if err != nil {
 			log.Printf("[%s] not banning %s: %v", source, ip, err)
@@ -3077,6 +3094,7 @@ func banAndReportFor(client *api.Client, source, ip, reason string, count int, d
 	}
 	tookStep()
 	log.Printf("[%s] banning %s: %s (count=%d)", source, ip, reason, count)
+	meshForwardBan(source, ip, reason, until, shared) // to the peer agents (mesh.go)
 	panelNoteLocalBan(ip, reason)
 	if err != nil {
 		log.Printf("[firewall] error: %v", err)
