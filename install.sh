@@ -6,6 +6,8 @@
 # Install only (no registration): curl -fsSL ... | sudo bash -s -- --install-only
 # Re-run on an already-registered server: updates the binary and restarts the
 #   service, keeps the existing registration. Add --force-register to re-register.
+# FIPS 140-3 mode: add --fips (the service runs with GODEBUG=fips140=on; kept on
+#   re-runs and agent updates; --no-fips turns it off again).
 #
 # SSL Error fix (old servers — "Peer's Certificate issuer is not recognized"):
 #   This happens on CentOS 7 / RHEL 7 and systems with ca-certificates older than 2024.
@@ -36,6 +38,10 @@ SERVICE_NAME="infrafence-agent"
 INIT_SYSTEM=""
 GITHUB_REPO="${GITHUB_REPO:-infrafence/infrafence-agent}"
 RELEASE_BASE="${RELEASE_BASE:-https://github.com/${GITHUB_REPO}/releases/latest/download}"
+# FIPS 140-3 mode lives in a systemd drop-in of its own: install.sh rewrites
+# the unit on every run and the agent edits it on updates, the drop-in stays.
+FIPS_DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
+FIPS_DROPIN="${FIPS_DROPIN_DIR}/fips.conf"
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 info()    { echo -e "${CYAN}[infrafence]${NC} $*"; }
@@ -111,6 +117,7 @@ parse_args() {
     DRY_RUN=false
     NO_IPSET=false
     SKIP_CHECKSUM=false
+    FIPS_MODE="keep"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --token)
@@ -137,6 +144,14 @@ parse_args() {
             --skip-checksum)
                 # Unsafe: installs a binary that was not verified.
                 SKIP_CHECKSUM=true
+                shift
+                ;;
+            --fips)
+                FIPS_MODE="on"
+                shift
+                ;;
+            --no-fips)
+                FIPS_MODE="off"
                 shift
                 ;;
             --uninstall)
@@ -675,9 +690,25 @@ register_agent() {
 }
 
 # ─── Service install ──────────────────────────────────────────────────────────
+# resolve_fips_mode turns FIPS_MODE "keep" (neither --fips nor --no-fips)
+# into the current state: on when an earlier --fips set it up.
+resolve_fips_mode() {
+    if [[ "$FIPS_MODE" == keep ]]; then
+        if grep -qs 'fips140=on' "$FIPS_DROPIN" "/etc/init/${SERVICE_NAME}.conf" "/etc/init.d/${SERVICE_NAME}"; then
+            FIPS_MODE="on"
+        else
+            FIPS_MODE="off"
+        fi
+    fi
+    if [[ "$FIPS_MODE" == on ]]; then
+        info "FIPS 140-3 mode: on (the service runs with GODEBUG=fips140=on)"
+    fi
+}
+
 install_service() {
     local auth_log
     auth_log="$(detect_auth_log)"
+    resolve_fips_mode
 
     # Install recovery script for systemd (auto-heals corrupted binaries)
     if [[ "$INIT_SYSTEM" == "systemd" ]]; then
@@ -900,6 +931,18 @@ ProtectHome=no
 WantedBy=multi-user.target
 EOF
 
+    if [[ "$FIPS_MODE" == on ]]; then
+        mkdir -p "$FIPS_DROPIN_DIR"
+        cat > "$FIPS_DROPIN" <<EOF
+# Written by install.sh --fips: FIPS 140-3 mode (install.sh --no-fips removes it).
+[Service]
+Environment=GODEBUG=fips140=on
+EOF
+    else
+        rm -f "$FIPS_DROPIN"
+        rmdir "$FIPS_DROPIN_DIR" 2>/dev/null || true
+    fi
+
     systemctl daemon-reload
     systemctl enable "${SERVICE_NAME}"
 
@@ -918,6 +961,8 @@ EOF
 install_service_upstart() {
     local auth_log="$1"
     local conf_file="/etc/init/${SERVICE_NAME}.conf"
+    local UPSTART_FIPS_ENV=""
+    [[ "$FIPS_MODE" == on ]] && UPSTART_FIPS_ENV="env GODEBUG=fips140=on"
     info "Installing Upstart service..."
 
     cat > "$conf_file" <<EOF
@@ -932,6 +977,7 @@ respawn limit 10 30
 env INFRAFENCE_CONFIG=${CONFIG_DIR}/config.json
 env AUTH_LOG_PATH=${auth_log}
 ${_SSL_CA_ENV:+env SSL_CERT_FILE=${CONFIG_DIR}/ca-bundle.pem}
+${UPSTART_FIPS_ENV}
 
 exec ${INSTALL_DIR}/${BINARY_NAME} start
 EOF
@@ -970,6 +1016,7 @@ PIDFILE=/var/run/infrafence-agent.pid
 export INFRAFENCE_CONFIG=CONFIG_DIR_PLACEHOLDER/config.json
 export AUTH_LOG_PATH=AUTH_LOG_PLACEHOLDER
 [ -f CONFIG_DIR_PLACEHOLDER/ca-bundle.pem ] && export SSL_CERT_FILE=CONFIG_DIR_PLACEHOLDER/ca-bundle.pem
+#FIPS_ENV
 
 case "$1" in
     start)
@@ -1004,6 +1051,11 @@ INITEOF
     sed -i "s|INSTALL_DIR_PLACEHOLDER|${INSTALL_DIR}|g" "$init_script"
     sed -i "s|CONFIG_DIR_PLACEHOLDER|${CONFIG_DIR}|g" "$init_script"
     sed -i "s|AUTH_LOG_PLACEHOLDER|${auth_log}|g" "$init_script"
+    if [[ "$FIPS_MODE" == on ]]; then
+        sed -i 's|^#FIPS_ENV$|export GODEBUG=fips140=on|' "$init_script"
+    else
+        sed -i '/^#FIPS_ENV$/d' "$init_script"
+    fi
 
     chmod +x "$init_script"
     update-rc.d "${SERVICE_NAME}" defaults 2>/dev/null || true
@@ -1088,6 +1140,8 @@ uninstall() {
         systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
         systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
         rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+        rm -f "$FIPS_DROPIN"
+        rmdir "$FIPS_DROPIN_DIR" 2>/dev/null || true
         systemctl disable infrafence-ipsets.service 2>/dev/null || true
         rm -f /etc/systemd/system/infrafence-ipsets.service
         systemctl daemon-reload 2>/dev/null || true
@@ -1185,6 +1239,8 @@ main() {
         command -v ipset &>/dev/null || [[ "$NO_IPSET" == true ]] \
             || echo "    • install the ipset package (skip with --no-ipset)"
         echo "    • create the INFRAFENCE firewall chains (jumped to from INPUT, and DOCKER-USER if present)"
+        [[ "$FIPS_MODE" == on ]] \
+            && echo "    • run the agent in FIPS 140-3 mode (GODEBUG=fips140=on)"
         if [[ "$INSTALL_ONLY" == true ]]; then
             :
         elif [[ -z "$INSTALL_TOKEN" ]] && { [[ "$already_registered" != true ]] || [[ "$FORCE_REGISTER" == true ]]; }; then

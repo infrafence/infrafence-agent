@@ -15,6 +15,9 @@ load_rc_config $name
 
 : ${infrafence_enable:="NO"}
 : ${infrafence_config:="/usr/local/etc/infrafence/config.json"}
+# FIPS 140-3 mode (opt-in): infrafence_fips="YES" in
+# /usr/local/etc/rc.conf.d/infrafence (configd does not render that file).
+: ${infrafence_fips:="NO"}
 
 pidfile="/var/run/${name}.pid"
 procname="/usr/sbin/daemon"
@@ -32,6 +35,9 @@ infrafence_prestart()
 		return 1
 	fi
 	export INFRAFENCE_CONFIG="${infrafence_config}"
+	if checkyesno infrafence_fips; then
+		export GODEBUG="${GODEBUG:+${GODEBUG},}fips140=on"
+	fi
 }
 
 run_rc_command "$1"

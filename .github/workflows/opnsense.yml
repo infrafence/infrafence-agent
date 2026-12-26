@@ -53,7 +53,7 @@ jobs:
           mkdir -p dist
           v=$(sed -n 's/^var version = "\(.*\)"/\1/p' cmd/infrafence-agent/main.go)
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=freebsd GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$v" \
+            CGO_ENABLED=0 GOFIPS140=v1.26.0 GOOS=freebsd GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$v" \
               -o dist/infrafence-agent-freebsd-$arch ./cmd/infrafence-agent
           done
           CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -o dist/mockapi-freebsd-amd64 ./test/distro/mockapi

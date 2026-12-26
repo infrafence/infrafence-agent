@@ -252,6 +252,7 @@ func runAgent() {
 	}
 
 	log.Printf("Starting InfraFence agent v%s (agent_id=%d)", version, cfg.AgentID)
+	log.Printf("[fips] %s", fipsStatus())
 
 	// Dashboard reachability and the local offline warning (offline.go).
 	link := startLinkMonitor(cfg, apiClient.EventQueueStats)

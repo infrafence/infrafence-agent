@@ -34,6 +34,12 @@ nodeSelector: {}
 # Priority class (optional — ensure agent isn't evicted first)
 priorityClassName: ""
 
+# FIPS 140-3 mode: runs the agent with GODEBUG=fips140=on (TLS and the
+# agent's cryptography restricted to FIPS-approved algorithms). The image ships
+# the Go Cryptographic Module v1.26.0 (CMVP certificate #5581) either way.
+fips:
+  enabled: false
+
 # Extra environment variables
 extraEnv: []
 #  - name: GEOIP_DB_PATH   # your own country database: nothing is downloaded

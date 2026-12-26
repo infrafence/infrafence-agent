@@ -10,11 +10,13 @@ package realtime
 
 import (
 	"context"
+	"crypto/fips140"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"math/rand"
+	"net/http"
 	"net/url"
 	"strconv"
 	"sync/atomic"
@@ -110,7 +112,13 @@ func (c *Client) session(ctx context.Context) error {
 	u.RawQuery = q.Encode()
 
 	dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	conn, resp, err := websocket.DefaultDialer.DialContext(dialCtx, u.String(), nil)
+	// The WebSocket handshake's Sec-WebSocket-Accept is SHA-1 by protocol
+	// (RFC 6455), not a security function: allowed under fips140=only too.
+	var conn *websocket.Conn
+	var resp *http.Response
+	fips140.WithoutEnforcement(func() {
+		conn, resp, err = websocket.DefaultDialer.DialContext(dialCtx, u.String(), nil)
+	})
 	cancel()
 	if err != nil {
 		if resp != nil {

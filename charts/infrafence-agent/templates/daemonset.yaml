@@ -66,6 +66,10 @@ spec:
             - name: DISABLE_K8S_AUTO_UPDATE
               value: "true"
             {{- end }}
+            {{- if .Values.fips.enabled }}
+            - name: INFRAFENCE_FIPS
+              value: "true"
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

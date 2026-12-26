@@ -24,6 +24,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "1.27"
+          # The newest 1.27.x, not an older one cached on the runner: the
+          # validated FIPS module snapshot needs Go 1.27.5 or later.
+          check-latest: true
           cache-dependency-path: go.sum
 
       - name: Extract version from tag
@@ -36,29 +39,42 @@ jobs:
         run: |
           mkdir -p build
 
+          # GOFIPS140: every agent binary is built against the frozen Go
+          # Cryptographic Module v1.26.0 (CMVP certificate #5581). FIPS mode
+          # stays off unless the service sets GODEBUG=fips140=on
+          # (cmd/infrafence-agent/fips.go). The check below fails the release
+          # if a binary was built without the validated snapshot
+          # (v1.26.0-cd900eea, from Go 1.27.5; earlier Go 1.27 releases carry
+          # an earlier iteration of v1.26.0 that the certificate does not cover).
+
           # Bare metal binaries (no client-go, ~7MB)
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+          CGO_ENABLED=0 GOFIPS140=v1.26.0 GOOS=linux GOARCH=amd64 go build \
             -ldflags "-s -w -X main.version=${VERSION}" \
             -o build/infrafence-agent-linux-amd64 \
             ./cmd/infrafence-agent
 
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+          CGO_ENABLED=0 GOFIPS140=v1.26.0 GOOS=linux GOARCH=arm64 go build \
             -ldflags "-s -w -X main.version=${VERSION}" \
             -o build/infrafence-agent-linux-arm64 \
             ./cmd/infrafence-agent
 
           # K8s binaries (includes client-go, ~33MB)
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+          CGO_ENABLED=0 GOFIPS140=v1.26.0 GOOS=linux GOARCH=amd64 go build \
             -tags kubernetes \
             -ldflags "-s -w -X main.version=${VERSION}" \
             -o build/infrafence-agent-linux-amd64-k8s \
             ./cmd/infrafence-agent
 
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+          CGO_ENABLED=0 GOFIPS140=v1.26.0 GOOS=linux GOARCH=arm64 go build \
             -tags kubernetes \
             -ldflags "-s -w -X main.version=${VERSION}" \
             -o build/infrafence-agent-linux-arm64-k8s \
             ./cmd/infrafence-agent
+
+          for b in build/infrafence-agent-linux-*; do
+            go version -m "$b" | grep -E '^\s+build\s+GOFIPS140=v1\.26\.0-cd900eea$' \
+              || { echo "::error::$b was not built with the validated module (GOFIPS140=v1.26.0-cd900eea: Go 1.27.5 or later)"; exit 1; }
+          done
 
           # Built-in WAF rules, read by the dashboard's WAF page
           go run ./cmd/wafcatalog -version "${VERSION}" > build/waf-catalog.json
@@ -409,13 +425,16 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.27"
+          check-latest: true # validated FIPS module snapshot: Go 1.27.5 or later
           cache-dependency-path: go.sum
       - name: FreeBSD binaries
         run: |
           mkdir -p dist
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=freebsd GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+            CGO_ENABLED=0 GOFIPS140=v1.26.0 GOOS=freebsd GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
               -o dist/infrafence-agent-freebsd-$arch ./cmd/infrafence-agent
+            go version -m dist/infrafence-agent-freebsd-$arch | grep -E '^\s+build\s+GOFIPS140=v1\.26\.0-cd900eea$' \
+              || { echo "::error::infrafence-agent-freebsd-$arch was not built with the validated module (GOFIPS140=v1.26.0-cd900eea: Go 1.27.5 or later)"; exit 1; }
           done
       - name: Repository key
         env:
