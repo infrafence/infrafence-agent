@@ -9,7 +9,8 @@
 # reach the table, a ruleset reload keeps it, an empty table ("reboot") is
 # refilled from the agent's state, a brute force in the auth log is banned,
 # Learning empties the tables, a ruleset without the tables makes the agent
-# detect-only, and "appliance flush" empties them.
+# detect-only, and "appliance flush" empties them; then the agent runs
+# standalone (no dashboard) from a local policy.
 #
 #   AGENT_BIN=./infrafence-agent MOCKAPI=./mockapi sh test/opnsense/pf-freebsd.sh
 # Needs curl (pkg install curl).
@@ -125,7 +126,31 @@ n=0
 for t in infrafence_bans infrafence_threat infrafence_geo; do n=$((n + $(pfctl -t $t -T show | wc -l))); done
 if [ "$n" -eq 0 ]; then ok "flush empties the tables"; else ko "flush left $n entries"; fi
 
+# Standalone (air-gapped, docs/airgapped.md): no dashboard, the local
+# policy's blocklist in the threat table, local bans, events in the log,
+# nothing sent to the dashboard.
+before=$(state)
+rm -f /var/db/infrafence/sync-settings.json
+cat > "$INFRAFENCE_CONFIG" <<'EOF'
+{"standalone": true, "policy": {"mode": "protect", "blocklist": ["198.51.100.0/24"], "bf_threshold": 5, "bf_window": 600}}
+EOF
+chmod 600 "$INFRAFENCE_CONFIG"
+daemon -o "$W/agent-standalone.log" /usr/local/sbin/infrafence-agent start
+until_ok "standalone: policy blocklist in the threat table" 60 in_table infrafence_threat 198.51.100.0/24
+until_ok "standalone: status says STANDALONE" 60 sh -c "infrafence-agent status | grep -q 'STANDALONE (no dashboard); policy applied'"
+for i in 1 2 3 4 5 6; do
+	echo "<38>1 $(date -u +%Y-%m-%dT%H:%M:%SZ) ci sshd 4242 - [meta sequenceId=\"s$i\"] Failed password for root from 45.155.205.240 port 6$i ssh2" >> /var/log/audit/latest.log
+done
+until_ok "standalone: brute force banned" 60 in_table infrafence_bans 45.155.205.240
+until_ok "standalone: event in the log" 30 grep -q '\[event\] severity=critical type=brute_force ip=45.155.205.240' "$W/agent-standalone.log"
+if [ "$(state)" = "$before" ]; then ok "standalone: nothing reached the dashboard"; else ko "standalone: the dashboard got requests"; fi
+kill "$(cat /var/run/infrafence/agent.pid)"
+sleep 2
+infrafence-agent appliance flush
+
 echo "--- agent log (tail)"
 tail -n 40 "$W/agent.log" || true
+echo "--- standalone agent log (tail)"
+tail -n 20 "$W/agent-standalone.log" || true
 echo "result: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

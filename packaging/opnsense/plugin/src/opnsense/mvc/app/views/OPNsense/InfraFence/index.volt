@@ -15,16 +15,29 @@
             ajaxGet("/api/infrafence/service/agentStatus", {}, function (d) {
                 var a = d.appliance || {}, t = a.tables || {};
                 var tb = $("#if_status").empty();
-                tb.append(row("{{ lang._('Registered') }}", d.registered ? "{{ lang._('yes') }}" : "{{ lang._('no') }}"));
+                var standalone = !!d.standalone;
+                if (standalone) {
+                    tb.append(row("{{ lang._('Connection') }}", "{{ lang._('Standalone (air-gapped): no dashboard, settings from the local policy') }}"));
+                    if (d.policy_error) {
+                        tb.append(row("{{ lang._('Policy refused') }}", d.policy_error + " ({{ lang._('the settings applied last stay in force') }})"));
+                    }
+                } else {
+                    tb.append(row("{{ lang._('Registered') }}", d.registered ? "{{ lang._('yes') }}" : "{{ lang._('no') }}"));
+                }
                 tb.append(row("{{ lang._('Agent running') }}", d.running ? "{{ lang._('yes') }}" : "{{ lang._('no') }}"));
                 tb.append(row("{{ lang._('Mode') }}", a.mode === "monitor" ? "{{ lang._('Learning') }}" : (a.mode === "protect" ? "{{ lang._('Full protection') }}" : "-")));
                 tb.append(row("{{ lang._('Protection') }}", (a.protection || "-") + (a.protection_reason ? " (" + a.protection_reason + ")" : "")));
                 tb.append(row("{{ lang._('Active bans') }}", t.active_bans));
-                tb.append(row("{{ lang._('Last heartbeat') }}", d.last_heartbeat));
-                tb.append(row("{{ lang._('Last sync') }}", d.last_sync_error ? d.last_sync_error : d.last_sync));
+                if (!standalone) {
+                    tb.append(row("{{ lang._('Last heartbeat') }}", d.last_heartbeat));
+                }
+                tb.append(row(standalone ? "{{ lang._('Policy applied') }}" : "{{ lang._('Last sync') }}", d.last_sync_error ? d.last_sync_error : d.last_sync));
                 tb.append(row("{{ lang._('Agent version') }}", d.version + (a.update_available ? " ({{ lang._('update available in System: Firmware') }}: " + a.update_available + ")" : "")));
-                $("#if_mode_protect").toggle(a.mode === "monitor");
-                $("#if_mode_monitor").toggle(a.mode === "protect");
+                /* Standalone: the mode is the policy's, no dashboard to ask. */
+                $("#if_mode_protect").toggle(!standalone && a.mode === "monitor");
+                $("#if_mode_monitor").toggle(!standalone && a.mode === "protect");
+                $("#if_connect").toggle(!standalone);
+                $("#if_standalone_note").toggle(standalone);
                 var fl = $("#if_findings").empty();
                 (a.findings || []).forEach(function (f) {
                     fl.append($("<tr/>").append($("<td/>").text(f.severity)).append($("<td/>").text(f.title))
@@ -103,10 +116,15 @@
         {{ partial("layout_partials/base_form", ['fields': generalForm, 'id': 'frm_general']) }}
         <div class="col-md-12">
             <hr/>
-            <p>{{ lang._('Paste the install token from the InfraFence dashboard (Servers, Add server, OPNsense). It is used once to register this firewall and is not stored.') }}</p>
+            <p id="if_standalone_note" style="display:none">{{ lang._('This firewall runs standalone (air-gapped): no dashboard. Its protection settings are the policy in /usr/local/etc/infrafence/config.json (an edit applies within 5 minutes); lists and agent updates come from signed offline bundles (infrafence-agent bundle import). Enable and Save start the agent.') }}</p>
+            <div id="if_connect">
+                <p>{{ lang._('Paste the install token from the InfraFence dashboard (Servers, Add server, OPNsense). It is used once to register this firewall and is not stored.') }}</p>
+                <div class="form-inline">
+                    <input type="password" class="form-control" id="if_token" autocomplete="off" placeholder="{{ lang._('Install token') }}" style="width:420px"/>
+                    <button class="btn btn-primary" id="connectAct" type="button">{{ lang._('Save and connect') }}</button>
+                </div>
+            </div>
             <div class="form-inline">
-                <input type="password" class="form-control" id="if_token" autocomplete="off" placeholder="{{ lang._('Install token') }}" style="width:420px"/>
-                <button class="btn btn-primary" id="connectAct" type="button">{{ lang._('Save and connect') }}</button>
                 <button class="btn btn-default" id="saveAct" type="button">{{ lang._('Save') }}</button>
             </div>
             <br/>

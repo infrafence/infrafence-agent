@@ -49,6 +49,13 @@ import (
 //	yara_rules    /etc/infrafence/yara-rules/yara-forge-web.yar
 //	geoip         /etc/infrafence/geoip-country.mmdb
 //	agent_binary  through the updater's install and rollback path
+//	agent_pkg     on a firewall appliance (FreeBSD/OPNsense): through pkg(8),
+//	              with a rollback (appliancepkg.go)
+//
+// On an appliance the paths are its own (airgap_paths_freebsd.go), the
+// lists it does not use (bot lists, YARA rules) are skipped, sync_lists
+// only feeds the standalone local sync, and agent binaries are skipped: the
+// agent belongs to its package.
 //
 // and restarts the running agent so it loads them. On a standalone agent
 // the lists, rules and signatures need a valid offline licence; without
@@ -69,6 +76,9 @@ var (
 	bundleNow                = time.Now
 	agentRunning             = agentRunningNow
 	trustedLicenceKeys       = airgap.LicenceKeys
+	installBundlePkgFn       = installBundlePkg
+	// bundleAppliance: this is the firewall appliance build.
+	bundleAppliance = runtime.GOOS == "freebsd"
 )
 
 type yaraInstaller interface {
@@ -105,13 +115,13 @@ const bundleUsage = `usage:
   infrafence-agent bundle verify <file.ifbundle>
   infrafence-agent bundle build --out <file.ifbundle> --key <private key file> [--version N]
         [--min-agent-version x.y.z] [--from-sync-cache] [--agent-dir dir --agent-version x.y.z]
-        [--yara dir] [--geoip file]
+        [--yara dir] [--geoip file] [--pkg [arch=]infrafence-agent-x.y.z.pkg ...]
   infrafence-agent bundle keygen --out <prefix>     writes <prefix>.key (0600) and <prefix>.pub`
 
 // ── import and verify ─────────────────────────────────────────────────
 
 // staleStaging names the staging directories airgap.Open makes.
-var staleStaging = regexp.MustCompile(`^bundle-[0-9]+$`)
+var staleStaging = regexp.MustCompile(`^(bundle|pkgcheck)-[0-9]+$`)
 
 // lockBundles takes the bundle lock (flock on bundleStagingDir/bundle.lock,
 // across processes) for a whole import or verify, and removes the staging
@@ -297,12 +307,16 @@ func importBundle(path string, restart bool, out io.Writer) error {
 	}
 	listsChanged := false
 	for _, f := range b.Manifest.Files {
-		if f.Kind == airgap.KindAgentBinary || f.Kind == airgap.KindAgentSignature {
+		if f.Kind == airgap.KindAgentBinary || f.Kind == airgap.KindAgentSignature || f.Kind == airgap.KindAgentPkg {
 			continue
 		}
 		what := f.Kind
 		if f.Version != "" {
 			what += " " + f.Version
+		}
+		if why := unusedKind(f.Kind); why != "" {
+			fmt.Fprintf(out, "  SKIPPED %s: %s\n", what, why)
+			continue
 		}
 		if refusal != "" {
 			refused = append(refused, what)
@@ -318,7 +332,9 @@ func importBundle(path string, restart bool, out io.Writer) error {
 
 	// The agent binary last: installing it restarts the agent.
 	binaryRestarted := false
-	if bin, ok := bundleBinaryFor(b, runtime.GOOS, runtime.GOARCH); ok {
+	if bundleAppliance {
+		binaryRestarted = importAppliancePkg(b, out, note)
+	} else if bin, ok := bundleBinaryFor(b, runtime.GOOS, runtime.GOARCH); ok {
 		what := "agent_binary " + bin.Version
 		sigFile, _ := b.Lookup(bin.Path + ".sig")
 		data, err := os.ReadFile(b.Path(bin))
@@ -354,7 +370,7 @@ func importBundle(path string, restart bool, out io.Writer) error {
 		fmt.Fprintln(out, "The new agent was installed and the service restarted.")
 	case !listsChanged:
 	case !restart:
-		fmt.Fprintln(out, "Restart the agent to load the new lists: systemctl restart infrafence-agent")
+		fmt.Fprintf(out, "Restart the agent to load the new lists: %s\n", restartHint())
 	case agentRunning():
 		if err := restartAgent(); err != nil {
 			fmt.Fprintf(out, "WARNING: the agent was not restarted (%v): restart it to load the new lists\n", err)
@@ -385,6 +401,53 @@ func agentRunningNow() bool {
 		return false
 	}
 	return time.Since(st.UpdatedAt) <= statusStaleAfter && statusProcessRunning(st.PID)
+}
+
+// unusedKind says why this agent skips a payload kind ("" when it uses it):
+// a firewall appliance has no bot detection and no malware scan.
+func unusedKind(kind string) string {
+	if bundleAppliance && (kind == airgap.KindBotList || kind == airgap.KindYaraRules) {
+		return "not used on a firewall appliance"
+	}
+	return ""
+}
+
+func restartHint() string {
+	if bundleAppliance {
+		return "service infrafence restart"
+	}
+	return "systemctl restart infrafence-agent"
+}
+
+// importAppliancePkg installs the bundle's agent package for this
+// appliance's architecture (appliancepkg.go); agent binaries are skipped.
+// Returns whether the agent was replaced and restarted.
+func importAppliancePkg(b *airgap.Bundle, out io.Writer, note func(string, error)) bool {
+	p, ok := bundlePkgFor(b, runtime.GOARCH)
+	if !ok {
+		if len(b.Files(airgap.KindAgentPkg))+len(b.Files(airgap.KindAgentBinary)) > 0 {
+			fmt.Fprintf(out, "  SKIPPED agent: no agent_pkg for freebsd/%s in the bundle (a firewall appliance is updated by its package, not its binary)\n", runtime.GOARCH)
+		}
+		return false
+	}
+	what := "agent_pkg " + p.Version
+	err := installBundlePkgFn(version, p.Version, runtime.GOARCH, b.Path(p), out)
+	if errors.Is(err, updater.ErrNotNewer) {
+		fmt.Fprintf(out, "  SKIPPED %s: this agent is %s\n", what, version)
+		return false
+	}
+	note(what, err)
+	return err == nil
+}
+
+// bundlePkgFor is the bundle's FreeBSD agent package for goarch.
+func bundlePkgFor(b *airgap.Bundle, goarch string) (airgap.File, bool) {
+	for _, f := range b.Files(airgap.KindAgentPkg) {
+		if f.OS == "freebsd" && f.Arch == goarch {
+			return f, true
+		}
+	}
+	return airgap.File{}, false
 }
 
 // bundleBinaryFor is the bundle's agent binary for goos/goarch.
@@ -445,6 +508,19 @@ func applySyncLists(data []byte) error {
 	if len(l.ThreatFeed)+len(l.BotFingerprints)+len(l.WafRules)+len(l.MalwareSignatures) == 0 {
 		return errors.New("lists: all empty")
 	}
+	// A firewall appliance reads none of the server's caches: its local
+	// sync takes the lists from bundleListsPath only.
+	if !bundleAppliance {
+		if err := writeSyncListCaches(l); err != nil {
+			return err
+		}
+	}
+	return mergeBundleLists(l)
+}
+
+// writeSyncListCaches installs each list into the cache the server agent
+// loads at start.
+func writeSyncListCaches(l bundleSyncLists) error {
 	if len(l.ThreatFeed) > 0 {
 		if err := writeFileAtomic(threatFeedCache, l.ThreatFeed); err != nil {
 			return err
@@ -473,6 +549,12 @@ func applySyncLists(data []byte) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// mergeBundleLists merges l into bundleListsPath: a list l does not carry
+// (or carries empty) keeps the one an earlier bundle gave.
+func mergeBundleLists(l bundleSyncLists) error {
 	merged, err := loadBundleLists()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "WARNING: %v: replaced by this bundle's lists\n", err)
@@ -571,6 +653,8 @@ func bundleBuildCmd(args []string, out io.Writer) error {
 	agentVersion := fs.String("agent-version", "", "version of the binaries in --agent-dir")
 	yaraDir := fs.String("yara", "", "YARA rules directory (with yara-forge-web.yar)")
 	geoPath := fs.String("geoip", "", "country database (.mmdb)")
+	var pkgs repeated
+	fs.Var(&pkgs, "pkg", "FreeBSD agent package for OPNsense, [arch=]infrafence-agent-x.y.z.pkg (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -614,8 +698,20 @@ func bundleBuildCmd(args []string, out io.Writer) error {
 		}
 		sources = append(sources, airgap.Source{File: airgap.File{Path: "geoip/geoip-country.mmdb", Kind: airgap.KindGeoIP}, Data: data})
 	}
+	for _, arg := range pkgs {
+		src, err := pkgSource(arg)
+		if err != nil {
+			return fmt.Errorf("--pkg %s: %w", arg, err)
+		}
+		sources = append(sources, src)
+	}
+	if len(pkgs) > 0 && (*minAgent == "" || updater.IsNewer(*minAgent, agentPkgMinVersion)) {
+		// Older agents refuse the whole bundle on the unknown kind anyway;
+		// this says why.
+		*minAgent = agentPkgMinVersion
+	}
 	if len(sources) == 0 {
-		return errors.New("nothing to put in the bundle: give --from-sync-cache, --agent-dir, --yara or --geoip")
+		return errors.New("nothing to put in the bundle: give --from-sync-cache, --agent-dir, --yara, --geoip or --pkg")
 	}
 	if *ver == 0 {
 		*ver, _ = strconv.ParseUint(bundleNow().UTC().Format("20060102150405"), 10, 64)
@@ -637,6 +733,71 @@ func bundleBuildCmd(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "  %-14s %s (%d bytes)\n", f.Kind, f.Path, f.Size)
 	}
 	return nil
+}
+
+// agentPkgMinVersion is the first agent that reads agent_pkg payloads.
+const agentPkgMinVersion = "1.0.55"
+
+// repeated is a flag given any number of times.
+type repeated []string
+
+func (r *repeated) String() string     { return strings.Join(*r, ",") }
+func (r *repeated) Set(v string) error { *r = append(*r, v); return nil }
+
+var agentPkgName = regexp.MustCompile(`^infrafence-agent-([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6})\.pkg$`)
+
+// pkgSource takes a FreeBSD agent package, "[arch=]file": the version from
+// its name (infrafence-agent-x.y.z.pkg, as the release names it), the
+// architecture given (amd64, arm64) or else from the path (the repository's
+// FreeBSD:14:amd64/... or a pkgs-aarch64 directory). The import checks
+// both against the package itself before installing it.
+func pkgSource(arg string) (airgap.Source, error) {
+	arch, path := "", arg
+	if i := strings.IndexByte(arg, '='); i > 0 {
+		arch, path = arg[:i], arg[i+1:]
+	}
+	m := agentPkgName.FindStringSubmatch(filepath.Base(path))
+	if m == nil {
+		return airgap.Source{}, errors.New("not an agent package: the file must be named infrafence-agent-x.y.z.pkg")
+	}
+	switch arch {
+	case "amd64", "arm64":
+	case "aarch64":
+		arch = "arm64"
+	case "":
+		a := strings.Contains(path, "amd64")
+		r := strings.Contains(path, "aarch64") || strings.Contains(path, "arm64")
+		switch {
+		case a && !r:
+			arch = "amd64"
+		case r && !a:
+			arch = "arm64"
+		default:
+			return airgap.Source{}, errors.New("cannot tell the architecture from the path: give it as amd64=FILE or arm64=FILE")
+		}
+	default:
+		return airgap.Source{}, fmt.Errorf("architecture %q (amd64 or arm64)", arch)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return airgap.Source{}, err
+	}
+	head := make([]byte, 6)
+	_, err = io.ReadFull(f, head)
+	f.Close()
+	if err != nil || !pkgArchive(head) {
+		return airgap.Source{}, errors.New("not a pkg(8) archive (zstd, xz or gzip)")
+	}
+	return airgap.Source{File: airgap.File{Path: fmt.Sprintf("agent/infrafence-agent-freebsd-%s-%s.pkg", arch, m[1]), Kind: airgap.KindAgentPkg,
+		OS: "freebsd", Arch: arch, Version: m[1]}, FromPath: path}, nil
+}
+
+// pkgArchive: head starts a compressed archive as pkg create writes them.
+func pkgArchive(head []byte) bool {
+	s := string(head)
+	return strings.HasPrefix(s, "\x28\xb5\x2f\xfd") || // zstd (tzst, the default)
+		strings.HasPrefix(s, "\xfd7zXZ\x00") || // xz (txz)
+		strings.HasPrefix(s, "\x1f\x8b") // gzip (tgz)
 }
 
 // syncCacheSources collects the lists this agent has: the sync's (threat

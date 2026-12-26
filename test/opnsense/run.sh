@@ -117,7 +117,7 @@ until_vm "the host is reachable" 120 "fetch -q -o /dev/null http://10.0.2.2:1808
 log "build the packages in the VM and publish a signed local repository"
 vm "mkdir -p /root/if && cd /root/if && fetch -q http://10.0.2.2:18081/infrafence-agent http://10.0.2.2:18081/packaging.tar && tar -xf packaging.tar && chmod 755 infrafence-agent && ./infrafence-agent version" | tee "$WORK/artifacts/agent-version.txt"
 check "packages built" vm "cd /root/if && sh opnsense/build-pkgs.sh -b ./infrafence-agent -v $VERSION -a amd64 -o /root/if/pkgs" 600
-vm "ls -l /root/if/pkgs; pkg info -F /root/if/pkgs/os-infrafence-0.1.pkg | head -30; pkg info -l -F /root/if/pkgs/os-infrafence-0.1.pkg" > "$WORK/artifacts/pkg-info.txt" || true
+vm "ls -l /root/if/pkgs; pkg info -F /root/if/pkgs/os-infrafence-0.2.pkg | head -30; pkg info -l -F /root/if/pkgs/os-infrafence-0.2.pkg" > "$WORK/artifacts/pkg-info.txt" || true
 check "signed repository built" vm "cd /root/if && openssl genrsa -out repo.key 2048 2>/dev/null && openssl rsa -in repo.key -pubout -out repo.pub 2>/dev/null && sh opnsense/make-repo.sh -k repo.key -r /root/if/repo -a amd64 pkgs/*.pkg"
 vm "ls -lR /root/if/repo | head -40" > "$WORK/artifacts/repo-layout.txt" || true
 vm "install -d /usr/local/etc/pkg/repos /usr/local/etc/pkg/keys && cp /root/if/repo.pub /usr/local/etc/pkg/keys/infrafence.pub && printf 'InfraFence: {\n  url: \"file:///root/if/repo/\${ABI}/latest\",\n  signature_type: \"pubkey\",\n  pubkey: \"/usr/local/etc/pkg/keys/infrafence.pub\",\n  enabled: yes\n}\n' > /usr/local/etc/pkg/repos/InfraFence.conf"

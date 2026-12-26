@@ -2,6 +2,14 @@
 
 All notable changes to the InfraFence Agent.
 
+## Unreleased
+
+- **Air-gapped OPNsense firewalls.** Standalone mode now runs on OPNsense/FreeBSD too (it refused to start before): no dashboard, no heartbeat, push or downloads, the API client refuses every request; the local policy goes into the agent's pf tables (the `blocklist` into `infrafence_threat`), Learning until a policy applied once, a refused policy keeps the last one across restarts, events to syslog (`/var/log/infrafence/`) and `alert_command`. `infrafence-agent status` and the GUI show STANDALONE.
+- **Offline install on OPNsense.** `opnsense-install.sh --standalone --repo <copy of pkg.infrafence.com> [--policy <file>]`: pkg checks the copy's signature against the pinned repository key; without a policy the firewall starts in Learning.
+- **Agent packages in bundles.** New payload kind `agent_pkg` (`bundle build --pkg [arch=]infrafence-agent-x.y.z.pkg`, repeatable; such bundles need agent 1.0.55): `bundle import` on a firewall checks the package (name, version, architecture, its binary's `check`), keeps the installed one, installs with `pkg add`, restarts the service and rolls back if the new agent does not start. Bundle imports on a firewall use its own paths (`/usr/local/etc/infrafence`, `/var/db/infrafence`), skip what it does not use (bot lists, YARA rules) and restart through `service infrafence`; `license install` writes to `/usr/local/etc/infrafence/license.json` there.
+- **os-infrafence 0.2.** Shows the standalone state, hides the token and mode controls on a standalone firewall, and refuses a registration that would replace a standalone config (the agent refuses too). The plugin version was stuck at 0.1, so installed firewalls never picked up plugin changes.
+- The appliance now loads the country database it downloaded (`/var/db/infrafence/country.mmdb`) at start instead of downloading it again.
+
 ## v1.0.54
 
 Air-gapped operation ([docs](https://infrafence.com/docs/air-gapped)) and peer ban sharing between agents ([docs](https://infrafence.com/docs/peer-ban-sharing)), both for the Enterprise plan.

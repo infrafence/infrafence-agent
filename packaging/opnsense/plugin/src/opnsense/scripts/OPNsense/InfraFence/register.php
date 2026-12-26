@@ -26,6 +26,14 @@ if (!preg_match('#^[A-Za-z0-9_.:+/=\-]{8,512}$#', $token)) {
     exit(0);
 }
 
+/* An air-gapped (standalone) firewall keeps its config: a registration
+ * would replace it, policy included (the agent refuses too). */
+$cfg = @json_decode((string)@file_get_contents('/usr/local/etc/infrafence/config.json'), true);
+if (is_array($cfg) && !empty($cfg['standalone'])) {
+    echo json_encode(['status' => 'error', 'message' => 'This firewall runs standalone (air-gapped): its settings are the policy in /usr/local/etc/infrafence/config.json. Remove that file first to connect it to a dashboard.']) . PHP_EOL;
+    exit(0);
+}
+
 $mdl = new General();
 $mode = (string)$mdl->mode;
 if (!in_array($mode, ['protect', 'monitor'], true)) {
