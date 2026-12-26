@@ -348,6 +348,7 @@ func noteLocalBanUntil(ip, reason string, count int, expiresAt *string) {
 		log.Printf("[protection] %d bans waiting to be reported: the oldest (%s) will not be", maxBanOutbox, oldest)
 		delete(prot.outbox, oldest)
 	}
+	localBansTotal.Add(1) // the outage summary (offline.go)
 	p := &pendingBan{IP: ip, Reason: reason, Count: count, At: protNow().Unix()}
 	if expiresAt != nil {
 		p.ExpiresAt = *expiresAt

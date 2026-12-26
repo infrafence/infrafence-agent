@@ -1,6 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# FIPS 140-3 mode (opt-in): INFRAFENCE_FIPS=true runs the agent with
+# GODEBUG=fips140=on (the binary ships the Go Cryptographic Module v1.26.0;
+# FIPS mode is off by default). Kept in the pod/container spec, so it
+# survives the agent's image updates.
+case "${INFRAFENCE_FIPS:-}" in
+    1|true|TRUE|True|yes|on)
+        # A fips140 setting already in GODEBUG (e.g. fips140=only) is kept:
+        # Go uses the last one, so appending would weaken it.
+        case ",${GODEBUG:-}," in
+            *,fips140=*)
+                echo "[infrafence] FIPS 140-3 mode: GODEBUG already sets fips140, kept as is (${GODEBUG})."
+                ;;
+            *)
+                export GODEBUG="${GODEBUG:+${GODEBUG},}fips140=on"
+                echo "[infrafence] FIPS 140-3 mode requested (GODEBUG=fips140=on)."
+                ;;
+        esac
+        ;;
+esac
+
 # Allow running arbitrary commands (e.g. `docker run ... infrafence-agent check`)
 if [[ "${1:-}" == "infrafence-agent" ]]; then
     exec "$@"

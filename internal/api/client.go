@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"sync"
@@ -211,13 +212,51 @@ func (c *Client) recycleConns(now int64) {
 	c.transport.CloseIdleConnections()
 }
 
-// EventQueueStats returns how many events wait for delivery and how many
-// were dropped (queue full) since the start.
+// EventQueueStats returns how many events wait for delivery in memory and
+// how many were dropped (queue or journal full) since the start.
 func (c *Client) EventQueueStats() (depth int, dropped uint64) {
 	depth = c.events.depth()
 	c.events.mu.Lock()
 	defer c.events.mu.Unlock()
 	return depth, c.events.droppedTotal
+}
+
+// EventQueueInfo describes the event queue, in memory and on disk.
+type EventQueueInfo struct {
+	Queued int // in memory, including the batch being sent
+	// OnDisk and DiskBytes: the events in the journal and the bytes it
+	// takes; DiskLimit the most it may take now (zero: no journal).
+	OnDisk    int
+	DiskBytes int64
+	DiskLimit int64
+	// Oldest is when the oldest event waiting was queued (zero: none).
+	Oldest time.Time
+	// Dropped and Merged count the events dropped and the attack events
+	// merged into others since the start.
+	Dropped uint64
+	Merged  uint64
+}
+
+// EventQueueInfo returns the state of the event queue (for status and the
+// heartbeat).
+func (c *Client) EventQueueInfo() EventQueueInfo {
+	s := c.events
+	info := EventQueueInfo{Queued: s.depth()}
+	s.mu.Lock()
+	info.Dropped, info.Merged = s.droppedTotal, s.mergedTotal
+	if len(s.queue) > 0 {
+		info.Oldest = s.queue[0].at
+	}
+	j := s.journal
+	s.mu.Unlock()
+	if j != nil {
+		st := j.stats()
+		info.OnDisk, info.DiskBytes, info.DiskLimit = st.records, st.bytes, st.limit
+		if !st.oldest.IsZero() && (info.Oldest.IsZero() || st.oldest.Before(info.Oldest)) {
+			info.Oldest = st.oldest
+		}
+	}
+	return info
 }
 
 // FlushEvents sends the queued events now and waits until they are
@@ -232,13 +271,34 @@ func (c *Client) CloseEvents(ctx context.Context) error {
 	return c.events.Close(ctx)
 }
 
-// SetEventSpool sets the file that keeps the urgent events not delivered at
-// shutdown, and queues the events a previous run kept there. Call once at
-// startup.
-func (c *Client) SetEventSpool(path string) {
+// SetEventSpool sets where the events not delivered are kept: the journal
+// (journal.go) in the directory event-journal next to path, which keeps them
+// across outages and restarts; path itself only when the journal is not
+// available, for the urgent events at shutdown. The events a previous run
+// kept are sent, path's once (an older agent wrote it too), unless another
+// agent or dashboard left them (spoolowner.go: agentID is this agent's id).
+// Call once at startup.
+func (c *Client) SetEventSpool(path string, agentID int64) {
+	dir := filepath.Join(filepath.Dir(path), eventJournalDir)
+	owner := c.Owner(agentID)
+	checkJournalOwner(dir, path, owner)
+	j, err := openJournal(dir, eventJournalMaxBytes)
+	if err != nil {
+		log.Printf("[api] event journal %s not available, undelivered events wait in memory: %v", dir, err)
+		j = nil
+	} else if err := writeJournalOwner(dir, owner); err != nil {
+		log.Printf("[api] event journal %s: owner not recorded: %v", dir, err)
+	}
 	c.events.mu.Lock()
 	c.events.spoolPath = path
+	c.events.journal = j
 	c.events.mu.Unlock()
+	if j != nil {
+		if st := j.stats(); st.records > 0 {
+			log.Printf("[api] %d events not delivered by an earlier run (%d MB in %s): sending them", st.records, (st.bytes+1<<20-1)>>20, dir)
+			c.events.poke()
+		}
+	}
 	events, err := readSpool(path)
 	if err != nil {
 		log.Printf("[api] %s ignored: %v", path, err)
@@ -412,6 +472,12 @@ type RuntimeStats struct {
 	UptimeSeconds  int64  `json:"uptime_seconds"`
 	EventQueueLen  int    `json:"event_queue_len,omitempty"`
 	EventDropped   uint64 `json:"event_dropped,omitempty"`
+	// EventSpooled and EventSpooledBytes: the events waiting in the journal
+	// on disk and the bytes it takes (EventQueueInfo).
+	EventSpooled      int   `json:"event_spooled,omitempty"`
+	EventSpooledBytes int64 `json:"event_spooled_bytes,omitempty"`
+	// FIPS: the agent runs in FIPS 140-3 mode (GODEBUG=fips140=on).
+	FIPS bool `json:"fips,omitempty"`
 }
 
 // ListeningService represents a TCP port in LISTEN state with its process.
@@ -988,9 +1054,13 @@ func (c *Client) DeliverEvents(events []EventRequest) error {
 	return c.sendEvents(context.Background(), c.prepareEvents(events))
 }
 
-// sendEvents posts one batch of events.
+// sendEvents posts one batch of events. sent_at is this host's clock at the
+// send, like each event's occurred_at: the dashboard tells a late event (sent
+// long after it happened: queued or replayed from the journal after an
+// outage) from these two times, so a host clock that is off does not matter.
 func (c *Client) sendEvents(ctx context.Context, events []EventRequest) error {
-	return c.postContext(ctx, "/api/v1/agent/events", c.token, map[string]any{"events": events}, nil)
+	body := map[string]any{"events": events, "sent_at": time.Now().UTC().Format(time.RFC3339Nano)}
+	return c.postContext(ctx, "/api/v1/agent/events", c.token, body, nil)
 }
 
 // SoftwareAuditRequest sends software audit results to the server.

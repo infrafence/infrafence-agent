@@ -3518,13 +3518,15 @@ func (w *WebWatcher) UpdateBotFingerprints(fps []BotFingerprintInput) {
 	w.botFingerprints = bots
 	log.Printf("[webwatcher] loaded %d bot fingerprints", len(bots))
 
-	// Persist to cache so fingerprints survive agent restarts
+	// Persist to cache so fingerprints survive agent restarts (never an
+	// empty list over a good copy).
 	const cachePath = "/etc/infrafence/bot_fingerprints.json"
+	if len(fps) == 0 {
+		return
+	}
 	if data, err := json.Marshal(fps); err == nil {
-		if err := os.MkdirAll("/etc/infrafence", 0755); err == nil {
-			if err := os.WriteFile(cachePath, data, 0600); err != nil {
-				log.Printf("[webwatcher] failed to save bot fingerprints cache: %v", err)
-			}
+		if err := writeCacheFile(cachePath, data); err != nil {
+			log.Printf("[webwatcher] failed to save bot fingerprints cache: %v", err)
 		}
 	}
 }
@@ -3641,10 +3643,8 @@ func (w *WebWatcher) UpdateWafRules(rules []WafRuleInput) {
 
 	const cachePath = "/etc/infrafence/waf_rules.json"
 	if data, err := json.Marshal(rules); err == nil {
-		if err := os.MkdirAll("/etc/infrafence", 0755); err == nil {
-			if err := os.WriteFile(cachePath, data, 0600); err != nil {
-				log.Printf("[webwatcher] failed to save WAF rules cache: %v", err)
-			}
+		if err := writeCacheFile(cachePath, data); err != nil {
+			log.Printf("[webwatcher] failed to save WAF rules cache: %v", err)
 		}
 	}
 }

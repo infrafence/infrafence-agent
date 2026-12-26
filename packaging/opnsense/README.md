@@ -49,7 +49,7 @@ The install token is used once:
 `build-pkgs.sh` needs `pkg(8)`, so run it on FreeBSD or OPNsense. CI runs it in a FreeBSD 14 VM.
 
 ```sh
-CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=1.0.44" \
+CGO_ENABLED=0 GOFIPS140=v1.26.0 GOOS=freebsd GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=1.0.44" \
     -o infrafence-agent ./cmd/infrafence-agent
 # on FreeBSD:
 sh packaging/opnsense/build-pkgs.sh -b ./infrafence-agent -v 1.0.44 -a amd64 -o ./pkgs

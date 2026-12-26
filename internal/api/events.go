@@ -44,8 +44,17 @@ import (
 //     room by dropping another event, so a flood never drops the malware,
 //     quarantine, update and agent events. One warning event reports what
 //     was dropped and merged;
-//   - on shutdown, the urgent events not delivered are kept in a file and
-//     sent at the next start.
+//   - with a journal (journal.go, set by SetEventSpool), events do not wait
+//     in memory while the dashboard is unreachable: once it has been for
+//     eventSpillOffline, every event queued eventSpillAge ago goes to disk,
+//     and so do the oldest events whenever the queue is half full. The
+//     journal is sent back in order, a batch at least eventBacklogGap after
+//     the last one, taking turns with the events queued since (urgent ones
+//     go first), through the same retries and backoff. It has its own caps
+//     and makes room by merging and dropping attack events, never others;
+//   - on shutdown, the events not delivered are written to the journal (all
+//     of them) or, without one, the urgent ones to a file, and sent at the
+//     next start.
 //
 // Detection and blocking never wait for delivery: they happen before the
 // event is queued.
@@ -89,6 +98,17 @@ const (
 	eventDetailKeys     = 64
 	eventDetailKeyMax   = 128
 	eventSpoolMaxBytes  = 32 << 20
+
+	// The journal: events go there once the dashboard has been unreachable
+	// for eventSpillOffline and they have waited eventSpillAge (the memory
+	// queue sends them at eventFlushEvery when it is back).
+	eventSpillOffline = 30 * time.Second
+	eventSpillAge     = 2 * eventFlushEvery
+	// eventBacklogGap separates the batches sent from the journal.
+	eventBacklogGap = 500 * time.Millisecond
+	// eventJournalRetry: after a write to the journal failed or found it
+	// full, the next one waits this long.
+	eventJournalRetry = time.Minute
 )
 
 var errEventsStopped = errors.New("event delivery stopped")
@@ -122,11 +142,24 @@ type eventSender struct {
 	send  func(context.Context, []EventRequest) error
 	clock eventClock
 	mu    sync.Mutex
-	// spoolPath, if set, keeps the urgent events not delivered at shutdown.
+	// spoolPath, if set, keeps the urgent events not delivered at shutdown
+	// when there is no journal.
 	spoolPath string
-	queue     []queuedEvent
-	urgent    int // urgent events in queue
-	bytes     int // estimated size of queue
+	// journal, if set, keeps the events the dashboard cannot take yet.
+	journal *journal
+	// spilling: events taken from queue and being written to the journal.
+	spilling int
+	// offlineSince is when sends started failing; zero: the last succeeded.
+	offlineSince time.Time
+	// backlogAt: the next batch from the journal is not sent before.
+	backlogAt time.Time
+	// journalBusyUntil: no write to the journal before (it failed or was
+	// full).
+	journalBusyUntil time.Time
+	journalLogAt     time.Time
+	queue            []queuedEvent
+	urgent           int // urgent events in queue
+	bytes            int // estimated size of queue
 	// attack and attackBytes: the attack events in queue, their size.
 	attack      int
 	attackBytes int
@@ -144,6 +177,7 @@ type eventSender struct {
 	aggregated    int
 	firstDrop     time.Time
 	droppedTotal  uint64
+	mergedTotal   uint64
 	dropLogAt     time.Time
 	dropLogN      int
 	mergeLogAt    time.Time
@@ -156,6 +190,9 @@ type eventSender struct {
 	flush  chan flushWaiter
 	stop   chan struct{}
 	done   chan struct{}
+	// spillWake wakes spillLoop, which closes spillDone as it ends.
+	spillWake chan struct{}
+	spillDone chan struct{}
 }
 
 func newEventSender(send func(context.Context, []EventRequest) error, clock eventClock) *eventSender {
@@ -169,6 +206,9 @@ func newEventSender(send func(context.Context, []EventRequest) error, clock even
 		flush:  make(chan flushWaiter),
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
+
+		spillWake: make(chan struct{}, 1),
+		spillDone: make(chan struct{}),
 	}
 }
 
@@ -199,11 +239,30 @@ func (s *eventSender) add(events []EventRequest) error {
 		s.bytes += size
 		wake = wake || u || len(s.queue) == 1 || len(s.queue) >= eventBatchMax
 	}
+	// While the dashboard is unreachable spillLoop times the move of each
+	// event to the journal.
+	spill := s.journal != nil && (s.pressed() || !s.offlineSince.IsZero() || s.backlogged())
 	s.mu.Unlock()
 	if wake {
 		s.poke()
 	}
+	if spill {
+		s.pokeSpill()
+	}
 	return nil
+}
+
+func (s *eventSender) pokeSpill() {
+	select {
+	case s.spillWake <- struct{}{}:
+	default:
+	}
+}
+
+// pressed reports a queue half full: its oldest events go to the journal.
+// Called with mu held.
+func (s *eventSender) pressed() bool {
+	return len(s.queue) >= eventQueueMax/2 || s.bytes >= eventQueueBytes/2
 }
 
 func (s *eventSender) poke() {
@@ -318,52 +377,70 @@ func (s *eventSender) drop(now time.Time, roomy func(n, b, an, ab int) bool, pas
 // events it stands for, and aggregated_since, the time of the oldest. Called
 // with mu held.
 func (s *eventSender) aggregate(now time.Time) {
+	kept, merged, urgent, delta := mergeAttacks(s.queue)
+	clear(s.queue[len(kept):])
+	s.queue = kept
+	s.bytes += delta
+	s.attackBytes += delta
+	s.attack -= merged
+	s.urgent -= urgent
+	if merged == 0 {
+		return
+	}
+	s.noteMerged(now, merged)
+	s.mergeLogN += merged
+	if now.Sub(s.mergeLogAt) >= eventDropLogEvery {
+		log.Printf("[api] attack events fill their share of the event queue: merged %d of one type and address", s.mergeLogN)
+		s.mergeLogAt, s.mergeLogN = now, 0
+	}
+}
+
+// noteMerged counts attack events merged into others. Called with mu held.
+func (s *eventSender) noteMerged(now time.Time, n int) {
+	if n == 0 {
+		return
+	}
+	if s.dropped == 0 && s.aggregated == 0 {
+		s.firstDrop = now
+	}
+	s.aggregated += n
+	s.mergedTotal += uint64(n)
+}
+
+// mergeAttacks merges the attack events of q as aggregate describes, in
+// place, and returns the events kept (a prefix of q), how many were merged,
+// how many of those were urgent and the change in the events' size.
+func mergeAttacks(q []queuedEvent) (kept []queuedEvent, merged, urgent, delta int) {
 	type key struct {
 		typ, ip, severity string
 		urgent            bool
 		window            int64
 	}
 	group := map[key]int{} // index in kept
-	merged := 0
-	kept := s.queue[:0]
-	for _, q := range s.queue {
-		if !q.attack {
-			kept = append(kept, q)
+	kept = q[:0]
+	for _, e := range q {
+		if !e.attack {
+			kept = append(kept, e)
 			continue
 		}
-		k := key{q.ev.Type, q.ev.SourceIP, q.ev.Severity, q.urgent, q.at.Truncate(eventAggregateWindow).Unix()}
+		k := key{e.ev.Type, e.ev.SourceIP, e.ev.Severity, e.urgent, e.at.Truncate(eventAggregateWindow).Unix()}
 		i, ok := group[k]
 		if !ok {
 			group[k] = len(kept)
-			kept = append(kept, q)
+			kept = append(kept, e)
 			continue
 		}
 		g := &kept[i]
-		ev := mergeEvents(g.ev, q.ev)
+		ev := mergeEvents(g.ev, e.ev)
 		size := eventSize(ev)
-		s.bytes += size - g.size - q.size
-		s.attackBytes += size - g.size - q.size
-		s.attack--
-		if q.urgent {
-			s.urgent--
+		delta += size - g.size - e.size
+		if e.urgent {
+			urgent++
 		}
 		g.ev, g.size = ev, size
 		merged++
 	}
-	clear(s.queue[len(kept):])
-	s.queue = kept
-	if merged == 0 {
-		return
-	}
-	if s.dropped == 0 && s.aggregated == 0 {
-		s.firstDrop = now
-	}
-	s.aggregated += merged
-	s.mergeLogN += merged
-	if now.Sub(s.mergeLogAt) >= eventDropLogEvery {
-		log.Printf("[api] attack events fill their share of the event queue: merged %d of one type and address", s.mergeLogN)
-		s.mergeLogAt, s.mergeLogN = now, 0
-	}
+	return kept, merged, urgent, delta
 }
 
 // mergeEvents returns newer standing for older too (see aggregate). The
@@ -435,7 +512,9 @@ func (s *eventSender) refusedOne(now time.Time) {
 }
 
 // take returns the next batch when one is due (or force is set), otherwise
-// nil and when the next one is due (zero: queue empty).
+// nil and when the next one is due (zero: queue empty). While the journal
+// holds events, only urgent ones are taken: the others go behind the
+// journal's (spillTake), so they are delivered in order.
 func (s *eventSender) take(now time.Time, force bool) ([]EventRequest, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -469,6 +548,22 @@ func (s *eventSender) take(now time.Time, force bool) ([]EventRequest, time.Time
 		s.queue = nil
 		return nil, time.Time{}
 	}
+	if s.backlogged() {
+		if s.urgent == 0 {
+			return nil, time.Time{}
+		}
+		if due := s.lastUrgent.Add(eventUrgentGap); !force && now.Before(due) {
+			return nil, due
+		}
+		qs := s.extract(func(q queuedEvent) bool { return q.urgent }, eventBatchMax)
+		batch := make([]EventRequest, len(qs))
+		for i, q := range qs {
+			batch[i] = q.ev
+		}
+		s.lastUrgent = now
+		s.sending = len(qs)
+		return batch, time.Time{}
+	}
 	due := s.queue[0].at.Add(eventFlushEvery)
 	if gap := s.lastUrgent.Add(eventUrgentGap); s.urgent > 0 && gap.Before(due) {
 		due = gap
@@ -497,6 +592,36 @@ func (s *eventSender) take(now time.Time, force bool) ([]EventRequest, time.Time
 	return batch, time.Time{}
 }
 
+// backlogged reports a journal holding events. Called with mu held.
+func (s *eventSender) backlogged() bool {
+	return s.journal != nil && s.journal.nonEmpty.Load()
+}
+
+// extract removes from the queue, in order, the first max events pick
+// accepts and returns them. Called with mu held.
+func (s *eventSender) extract(pick func(queuedEvent) bool, max int) []queuedEvent {
+	var out []queuedEvent
+	kept := s.queue[:0]
+	for _, q := range s.queue {
+		if len(out) >= max || !pick(q) {
+			kept = append(kept, q)
+			continue
+		}
+		out = append(out, q)
+		s.bytes -= q.size
+		if q.urgent {
+			s.urgent--
+		}
+		if q.attack {
+			s.attack--
+			s.attackBytes -= q.size
+		}
+	}
+	clear(s.queue[len(kept):])
+	s.queue = kept
+	return out
+}
+
 func (s *eventSender) sent(n int) {
 	s.mu.Lock()
 	s.sending -= n
@@ -506,14 +631,208 @@ func (s *eventSender) sent(n int) {
 func (s *eventSender) depth() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.queue) + s.sending
+	return len(s.queue) + s.sending + s.spilling
+}
+
+// urgentDue reports an urgent event queued that may be sent now.
+func (s *eventSender) urgentDue(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.urgent > 0 && !now.Before(s.lastUrgent.Add(eventUrgentGap))
+}
+
+// setOffline records whether the last send failed (the dashboard is
+// unreachable or refuses the agent) or succeeded.
+func (s *eventSender) setOffline(now time.Time, offline bool) {
+	s.mu.Lock()
+	was := !s.offlineSince.IsZero()
+	switch {
+	case offline && !was:
+		s.offlineSince = now
+	case !offline:
+		s.offlineSince = time.Time{}
+	}
+	spill := offline && !was && s.journal != nil
+	s.mu.Unlock()
+	if spill {
+		s.pokeSpill()
+	}
+}
+
+// backlog returns the next batch of the journal when one may be sent (see
+// eventBacklogGap), otherwise nil and when it may (zero: none).
+func (s *eventSender) backlog(now time.Time) ([]EventRequest, journalPos, time.Time) {
+	s.mu.Lock()
+	j, at := s.journal, s.backlogAt
+	s.mu.Unlock()
+	if j == nil || j.empty() {
+		return nil, journalPos{}, time.Time{}
+	}
+	if now.Before(at) {
+		return nil, journalPos{}, at
+	}
+	qs, pos, err := j.peek(eventBatchMax)
+	if err != nil {
+		log.Printf("[api] event journal not readable, next try in %s: %v", eventJournalRetry, err)
+		at = now.Add(eventJournalRetry)
+		s.mu.Lock()
+		s.backlogAt = at
+		s.mu.Unlock()
+		return nil, journalPos{}, at
+	}
+	if len(qs) == 0 {
+		return nil, journalPos{}, time.Time{}
+	}
+	batch := make([]EventRequest, len(qs))
+	for i, q := range qs {
+		batch[i] = q.ev
+	}
+	return batch, pos, time.Time{}
+}
+
+// spillLoop moves queued events to the journal (see events.go) until the
+// sender stops.
+func (s *eventSender) spillLoop() {
+	defer close(s.spillDone)
+	for {
+		batch, j, next := s.spillTake(s.clock.Now())
+		if batch != nil {
+			s.spillWrite(j, batch)
+			continue
+		}
+		var due <-chan time.Time
+		if !next.IsZero() {
+			due = s.clock.At(next)
+		}
+		select {
+		case <-s.spillWake:
+		case <-due:
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+// spillTake takes from the queue the events due for the journal, at most
+// eventDropChunk, in order, otherwise returns nil and when to look again
+// (zero: when woken). They are, once the dashboard has been unreachable for
+// eventSpillOffline, every event queued eventSpillAge ago; while the journal
+// holds events, the others than urgent queued eventUrgentGap ago (written a
+// few at a time); and when the queue is half full, the oldest down to a
+// quarter.
+func (s *eventSender) spillTake(now time.Time) ([]queuedEvent, *journal, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.journal == nil || s.stopped {
+		return nil, nil, time.Time{}
+	}
+	if now.Before(s.journalBusyUntil) {
+		return nil, nil, s.journalBusyUntil
+	}
+	var next time.Time
+	later := func(t time.Time) {
+		if next.IsZero() || t.Before(next) {
+			next = t
+		}
+	}
+	offline := false
+	switch {
+	case s.offlineSince.IsZero():
+	case now.Sub(s.offlineSince) < eventSpillOffline:
+		later(s.offlineSince.Add(eventSpillOffline))
+	default:
+		offline = true
+	}
+	backlog := s.backlogged()
+	// pressed: the oldest events to move so a quarter of the queue is left.
+	pressed := 0
+	if s.pressed() {
+		left, b := len(s.queue), s.bytes
+		for _, q := range s.queue {
+			if left <= eventQueueMax/4 && b <= eventQueueBytes/4 {
+				break
+			}
+			left--
+			b -= q.size
+			pressed++
+		}
+	}
+	i := 0
+	batch := s.extract(func(q queuedEvent) bool {
+		i++
+		switch {
+		case i <= pressed:
+			return true
+		case offline && !q.at.After(now.Add(-eventSpillAge)):
+			return true
+		case backlog && !q.urgent && !q.at.After(now.Add(-eventUrgentGap)):
+			return true
+		case offline:
+			later(q.at.Add(eventSpillAge))
+		case backlog && !q.urgent:
+			later(q.at.Add(eventUrgentGap))
+		}
+		return false
+	}, eventDropChunk)
+	if len(batch) == 0 {
+		return nil, nil, next
+	}
+	s.spilling += len(batch)
+	return batch, s.journal, time.Time{}
+}
+
+// spillWrite writes batch to the journal; what it cannot take goes back to
+// the head of the queue.
+func (s *eventSender) spillWrite(j *journal, batch []queuedEvent) {
+	rest, merged, dropped, err := j.append(batch)
+	// run sends the journal: it may be idle.
+	defer s.poke()
+	now := s.clock.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.spilling -= len(batch)
+	s.noteMerged(now, merged)
+	s.noteDropped(now, dropped, 0)
+	if err == nil && len(rest) == 0 {
+		return
+	}
+	s.journalBusyUntil = now.Add(eventJournalRetry)
+	if now.Sub(s.journalLogAt) >= eventDropLogEvery {
+		if err != nil {
+			log.Printf("[api] event journal not writable, events kept in memory: %v", err)
+		} else {
+			log.Printf("[api] event journal full of events that are not attacks: %d kept in memory", len(rest))
+		}
+		s.journalLogAt = now
+	}
+	for _, q := range rest {
+		s.bytes += q.size
+		if q.urgent {
+			s.urgent++
+		}
+		if q.attack {
+			s.attack++
+			s.attackBytes += q.size
+		}
+	}
+	s.queue = append(rest[:len(rest):len(rest)], s.queue...)
+	s.drop(now, func(n, b, _, _ int) bool {
+		return n <= eventQueueMax && b <= eventQueueBytes
+	}, attackNotUrgent, attackAny, systemNotUrgent, anyEvent)
 }
 
 // run delivers the queue until stop is closed.
 func (s *eventSender) run() {
 	defer close(s.done)
+	go s.spillLoop()
 	var (
 		pending []EventRequest // taken from the queue, not delivered yet
+		// fromJournal: pending was read from the journal, at jpos.
+		fromJournal bool
+		jpos        journalPos
+		// backlogTurn: the next batch is the journal's, unless an urgent
+		// event waits.
+		backlogTurn bool
 		// parts are the sizes of the parts of pending still to send: one
 		// normally, halves after a refusal.
 		parts []int
@@ -530,6 +849,33 @@ func (s *eventSender) run() {
 		}
 		waiters = nil
 	}
+	// sent: n events of pending are done with.
+	sent := func(n int) {
+		if !fromJournal {
+			s.sent(n)
+		}
+		pending, parts, fails = pending[n:], parts[1:], 0
+		if len(parts) == 0 {
+			if fromJournal {
+				s.mu.Lock()
+				j := s.journal
+				s.backlogAt = s.clock.Now().Add(eventBacklogGap)
+				s.mu.Unlock()
+				if err := j.commit(jpos); err != nil {
+					log.Printf("[api] event journal cursor not saved (the batch may be sent again): %v", err)
+				}
+			}
+			pending, fromJournal = nil, false
+		}
+	}
+	stop := func() {
+		<-s.spillDone
+		if fromJournal {
+			pending = nil // still in the journal
+		}
+		s.spool(pending)
+		release(errEventsStopped)
+	}
 	for {
 		// Flush callers that gave up stop the fast shutdown retries.
 		live := waiters[:0]
@@ -545,8 +891,26 @@ func (s *eventSender) run() {
 		var due <-chan time.Time
 		if retry == nil {
 			if pending == nil {
-				var at time.Time
-				pending, at = s.take(s.clock.Now(), len(waiters) > 0)
+				now := s.clock.Now()
+				force := len(waiters) > 0
+				var at, bat time.Time
+				if !force && backlogTurn && !s.urgentDue(now) {
+					pending, jpos, bat = s.backlog(now)
+					fromJournal = pending != nil
+				}
+				if pending == nil {
+					pending, at = s.take(now, force)
+					backlogTurn = pending != nil
+				}
+				if pending == nil && !force && bat.IsZero() {
+					// A Flush does not wait for the journal: it is kept
+					// across restarts.
+					pending, jpos, bat = s.backlog(now)
+					fromJournal = pending != nil
+				}
+				if !bat.IsZero() && (at.IsZero() || bat.Before(at)) {
+					at = bat
+				}
 				if pending != nil {
 					parts, fails, someDelivered = []int{len(pending)}, 0, false
 				} else if !at.IsZero() {
@@ -558,8 +922,7 @@ func (s *eventSender) run() {
 				err := s.send(s.ctx, pending[:n])
 				if err != nil && s.ctx.Err() != nil {
 					// Stopping: what was not delivered is kept in the spool.
-					s.spool(pending)
-					release(errEventsStopped)
+					stop()
 					return
 				}
 				var se *statusError
@@ -573,6 +936,7 @@ func (s *eventSender) run() {
 				case delivered:
 					backoff = 0
 					someDelivered = true
+					s.setOffline(s.clock.Now(), false)
 				case (refused || poisoned) && n > 1:
 					log.Printf("[api] %d events not accepted (%v): sending them in halves", n, err)
 					parts = append([]int{n / 2, n - n/2}, parts[1:]...)
@@ -586,14 +950,11 @@ func (s *eventSender) run() {
 						log.Printf("[api] event %s not accepted, dropped: %v", pending[0].Type, err)
 						s.refusedOne(s.clock.Now())
 					}
-					s.sent(n)
-					pending, parts, fails = pending[n:], parts[1:], 0
-					if len(parts) == 0 {
-						pending = nil
-					}
+					sent(n)
 					retry = s.clock.At(s.clock.Now().Add(eventSplitGap))
 				default:
 					fails++
+					s.setOffline(s.clock.Now(), true)
 					backoff = min(max(2*backoff, eventRetryMin), eventRetryMax)
 					wait := backoff
 					if isStatus && se.retryAfter > wait {
@@ -621,11 +982,7 @@ func (s *eventSender) run() {
 					retry = s.clock.At(s.clock.Now().Add(wait))
 				}
 				if delivered {
-					s.sent(n)
-					pending, parts, fails = pending[n:], parts[1:], 0
-					if len(parts) == 0 {
-						pending = nil
-					}
+					sent(n)
 					continue
 				}
 			} else if len(waiters) > 0 {
@@ -642,8 +999,7 @@ func (s *eventSender) run() {
 			waiters = append(waiters, w)
 			retry = nil
 		case <-s.stop:
-			s.spool(pending)
-			release(errEventsStopped)
+			stop()
 			return
 		}
 	}
@@ -685,24 +1041,39 @@ func (s *eventSender) Close(ctx context.Context) error {
 	return err
 }
 
-// spool writes the urgent events of pending and of the queue to spoolPath
-// (0600, replaced atomically), for replay at the next start: at most
+// spool keeps the events of pending and of the queue for the next start:
+// all of them in the journal, if there is one (and it takes them), else the
+// urgent ones in spoolPath (0600, replaced atomically), at most
 // eventQueueMax (spoolLimit). Called by run as it stops.
 func (s *eventSender) spool(pending []EventRequest) {
-	var keep []EventRequest
-	for _, e := range pending {
-		if urgentEvent(e) {
-			keep = append(keep, e)
-		}
-	}
+	now := s.clock.Now()
 	s.mu.Lock()
-	for _, q := range s.queue {
+	all := make([]queuedEvent, 0, len(pending)+len(s.queue))
+	for _, e := range pending {
+		all = append(all, queuedEvent{ev: e, urgent: urgentEvent(e), attack: attackEvent(e), size: eventSize(e), at: now})
+	}
+	all = append(all, s.queue...)
+	path, j := s.spoolPath, s.journal
+	s.mu.Unlock()
+	if j != nil {
+		defer j.close()
+		if len(all) == 0 {
+			return
+		}
+		rest, _, dropped, err := j.append(all)
+		if err == nil && len(rest) == 0 {
+			log.Printf("[api] %d events not delivered: kept in %s, sent when the dashboard takes them", len(all)-dropped, j.dir)
+			return
+		}
+		log.Printf("[api] event journal did not take %d events (%v): the urgent ones go to %s", len(rest), err, path)
+		all = rest
+	}
+	var keep []EventRequest
+	for _, q := range all {
 		if q.urgent {
 			keep = append(keep, q.ev)
 		}
 	}
-	path := s.spoolPath
-	s.mu.Unlock()
 	if len(keep) == 0 || path == "" {
 		return
 	}
@@ -748,31 +1119,10 @@ func writeSpool(path string, events []EventRequest) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	_, err = tmp.Write(data)
-	if err == nil {
-		err = tmp.Chmod(0o600)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), path)
-	}
-	if err != nil {
-		os.Remove(tmp.Name())
-	}
-	return err
+	return writeFileAtomic(path, data)
 }
 
 // readSpool returns the events saved at the last shutdown and removes the

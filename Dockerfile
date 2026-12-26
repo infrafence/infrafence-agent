@@ -10,11 +10,18 @@ COPY . .
 
 ARG VERSION=0.0.0
 ARG BUILD_TAGS=""
-RUN CGO_ENABLED=0 GOOS=linux go build \
+# The frozen Go Cryptographic Module (CMVP certificate #5581). FIPS mode stays
+# off unless the container sets INFRAFENCE_FIPS=true (docker-entrypoint.sh).
+# The check after the build refuses an earlier iteration of v1.26.0 (Go before
+# 1.27.5): only the v1.26.0-cd900eea snapshot is the validated one.
+ARG GOFIPS140=v1.26.0
+ARG GOFIPS140_SNAPSHOT=v1.26.0-cd900eea
+RUN CGO_ENABLED=0 GOFIPS140=${GOFIPS140} GOOS=linux go build \
     -tags "${BUILD_TAGS}" \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /infrafence-agent \
-    ./cmd/infrafence-agent
+    ./cmd/infrafence-agent \
+ && { [ "${GOFIPS140}" = off ] || go version -m /infrafence-agent | grep -E "^[[:space:]]+build[[:space:]]+GOFIPS140=${GOFIPS140_SNAPSHOT}\$"; }
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
 FROM alpine:3.24

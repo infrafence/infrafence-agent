@@ -2,6 +2,7 @@ package realtime
 
 import (
 	"context"
+	"crypto/fips140"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -28,7 +29,10 @@ type fakeServer struct {
 
 func (s *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 	up := websocket.Upgrader{}
-	c, err := up.Upgrade(w, r, nil)
+	var c *websocket.Conn
+	var err error
+	// The handshake's SHA-1 (RFC 6455) also under GODEBUG=fips140=only.
+	fips140.WithoutEnforcement(func() { c, err = up.Upgrade(w, r, nil) })
 	if err != nil {
 		return
 	}
