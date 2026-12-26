@@ -348,9 +348,12 @@ func TestBuildFromPathAndChecks(t *testing.T) {
 		t.Fatalf("build: %+v %v", m, err)
 	}
 	for name, src := range map[string]Source{
-		"bad name":     {File: File{Path: "../x", Kind: KindGeoIP}, Data: []byte("x")},
-		"unknown kind": {File: File{Path: "a/x", Kind: "shell"}, Data: []byte("x")},
-		"missing file": {File: File{Path: "a/x", Kind: KindGeoIP}, FromPath: filepath.Join(dir, "nope")},
+		"bad name":       {File: File{Path: "../x", Kind: KindGeoIP}, Data: []byte("x")},
+		"unknown kind":   {File: File{Path: "a/x", Kind: "shell"}, Data: []byte("x")},
+		"missing file":   {File: File{Path: "a/x", Kind: KindGeoIP}, FromPath: filepath.Join(dir, "nope")},
+		"pkg for linux":  {File: File{Path: "agent/x.pkg", Kind: KindAgentPkg, OS: "linux", Arch: "amd64", Version: "1.0.55"}, Data: []byte("x")},
+		"pkg no arch":    {File: File{Path: "agent/x.pkg", Kind: KindAgentPkg, OS: "freebsd", Version: "1.0.55"}, Data: []byte("x")},
+		"pkg no version": {File: File{Path: "agent/x.pkg", Kind: KindAgentPkg, OS: "freebsd", Arch: "amd64"}, Data: []byte("x")},
 	} {
 		if _, err := Build(io.Discard, priv, BuildOptions{Version: 1}, []Source{src}); err == nil {
 			t.Errorf("%s: built", name)
@@ -358,6 +361,11 @@ func TestBuildFromPathAndChecks(t *testing.T) {
 	}
 	if _, err := Build(io.Discard, priv, BuildOptions{Version: 0}, []Source{{File: File{Path: "a/x", Kind: KindGeoIP}, Data: []byte("x")}}); err == nil {
 		t.Error("bundle without version built")
+	}
+	// An agent package needs no signature file: the bundle's vouches for it.
+	pkg := Source{File: File{Path: "agent/infrafence-agent-freebsd-amd64-1.0.55.pkg", Kind: KindAgentPkg, OS: "freebsd", Arch: "amd64", Version: "1.0.55"}, Data: []byte("pkg")}
+	if _, err := Build(io.Discard, priv, BuildOptions{Version: 1, CreatedAt: time.Now()}, []Source{pkg}); err != nil {
+		t.Errorf("agent package: %v", err)
 	}
 }
 

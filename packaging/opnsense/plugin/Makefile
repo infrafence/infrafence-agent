@@ -4,7 +4,7 @@
 # Our own repository builds it with packaging/opnsense/build-pkgs.sh,
 # which generates the same package scripts as Mk/plugins.mk.
 PLUGIN_NAME=		infrafence
-PLUGIN_VERSION=		0.1
+PLUGIN_VERSION=		0.2
 PLUGIN_COMMENT=		InfraFence: network-wide bans, IDS and login attack reporting
 PLUGIN_DEPENDS=		infrafence-agent
 PLUGIN_MAINTAINER=	support@infrafence.com

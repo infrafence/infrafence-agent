@@ -3,6 +3,7 @@ reads the pf filter log, Suricata alerts, SSH, web GUI and OpenVPN login
 failures, reports them, and blocks attackers (local and network-wide
 bans, threat feed, blocked countries) through three pf tables behind
 the infrafence_* aliases. The plugin only adds block rules; it never
-opens anything.
+opens anything. On air-gapped networks the agent runs standalone, from
+a local policy and signed offline bundles, with no dashboard.
 
 WWW: https://infrafence.com

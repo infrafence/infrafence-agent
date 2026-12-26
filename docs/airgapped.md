@@ -1,9 +1,9 @@
 # Air-gapped servers
 
-From agent 1.0.54, on Linux servers (not on OPNsense/FreeBSD firewall
-appliances, where the agent refuses to start with `"standalone": true`). A
-server with no network to the outside can run the agent without the
-dashboard: **standalone mode**. The same detection and
+From agent 1.0.54 on Linux servers, and from 1.0.55 on OPNsense/FreeBSD
+firewalls ([below](#opnsense-and-freebsd-firewalls)). A server or firewall
+with no network to the outside can run the agent without the dashboard:
+**standalone mode**. The same detection and
 blocking engine runs; its settings come from a local policy, and its lists,
 signatures, rules and agent updates from **signed offline bundles** carried
 in on removable media. Enterprise air-gapped installs also get a **signed
@@ -141,6 +141,7 @@ A bundle (`.ifbundle`) is one gzip-compressed tar archive:
 | `yara_rules` | `/etc/infrafence/yara-rules/yara-forge-web.yar` (compile-checked when `yara` is installed) |
 | `geoip` | `/etc/infrafence/geoip-country.mmdb` (checked as a download is) |
 | `agent_binary` + `agent_signature` | the agent for one OS/architecture, with its InfraFence release signature |
+| `agent_pkg` | the agent's FreeBSD package for one architecture (`infrafence-agent-x.y.z.pkg`, as published in the OPNsense repository), for firewalls: [below](#agent-updates-on-a-firewall). Needs agent 1.0.55 or later to import: older agents refuse a bundle that holds one |
 
 ### Import
 
@@ -215,9 +216,10 @@ can build its own with a key of its own (trusted as above):
 infrafence-agent bundle keygen --out bundle-signing      # once: bundle-signing.key (0600) and .pub
 infrafence-agent bundle build --out infrafence-20261226.ifbundle --key bundle-signing.key \
   --from-sync-cache \
-  --agent-dir ./release --agent-version 1.0.54 \
+  --agent-dir ./release --agent-version 1.0.55 \
   --yara /etc/infrafence/yara-rules \
-  --geoip /etc/infrafence/geoip-country.mmdb
+  --geoip /etc/infrafence/geoip-country.mmdb \
+  --pkg ./release/infrafence-agent-1.0.55-freebsd-amd64.pkg
 ```
 
 - `--from-sync-cache`: the lists an online, connected agent on this
@@ -228,6 +230,20 @@ infrafence-agent bundle build --out infrafence-20261226.ifbundle --key bundle-si
 - `--yara`: a rules directory with `yara-forge-web.yar` (and
   `yara-forge.version`);
 - `--geoip`: a country database (checked before it is added);
+- `--pkg [arch=]<file>` (repeatable): the agent's FreeBSD package for
+  OPNsense firewalls. Each release from 1.0.55 attaches them to its GitHub
+  release, `infrafence-agent-<version>-freebsd-amd64.pkg` and `-arm64.pkg`
+  (one file serves every FreeBSD major), each with a `.sha256` and a cosign
+  signature (`.sig`): check them before building, as for the binaries
+  (`cosign verify-blob --key cosign.pub --signature <file>.sig <file>`). The
+  same packages are in the repository as `infrafence-agent-<version>.pkg`
+  (`https://pkg.infrafence.com/opnsense/FreeBSD:14:amd64/latest/All/`, or
+  `FreeBSD:14:aarch64` for arm64). The version comes from the file name; the
+  architecture (`amd64`, `arm64`) from the release file name, else from
+  `arch=`, else from the path. A bundle with a package gets
+  `min_agent_version` 1.0.55 at least. The release also attaches the
+  plugin package, `os-infrafence-<version>.pkg`, for offline installs by
+  hand;
 - `--version N` (default: the UTC time, `YYYYMMDDHHMMSS`),
   `--min-agent-version x.y.z`.
 
@@ -273,6 +289,114 @@ nothing; `airgap`, the spelling of the 1.0.54 docs, is written as
 `license show` lists the features and says whether the licence allows the
 mesh (`Mesh: yes`). An agent ignores the features it does not know (a
 licence from a newer issuer still works for the features it knows).
+
+## OPNsense and FreeBSD firewalls
+
+From 1.0.55 the agent on an OPNsense firewall (or plain FreeBSD with pf)
+runs standalone too, with the same guarantees: no heartbeat, real-time
+push, threat-feed or country database download and no lookup of the
+dashboard's name; the API client refuses every request without opening a
+connection.
+
+### Install
+
+Copy in a copy of the package repository: `https://pkg.infrafence.com/keys/infrafence-repo.pub`
+and the directory `https://pkg.infrafence.com/opnsense/<ABI>/latest/`
+(`FreeBSD:14:amd64` for OPNsense 26.1, `FreeBSD:15:amd64` for 26.7;
+`aarch64` on arm64), laid out as on the server, plus `opnsense-install.sh`
+and optionally a policy file. Then, as root on the firewall:
+
+```sh
+sh opnsense-install.sh --standalone --repo /media/usb/infrafence [--policy /media/usb/policy.json]
+```
+
+- The repository key must match the fingerprint pinned in the script, and
+  `pkg` checks the repository's signature with it, as for a download.
+- It installs `os-infrafence` and the agent, and writes
+  `/usr/local/etc/infrafence/config.json` (0600) with `"standalone": true`
+  and the policy (checked with `infrafence-agent policy check` first).
+  **Without `--policy` the policy is `{"mode": "monitor"}`**. An existing
+  standalone config is kept; a dashboard registration is never replaced.
+- Then open Services › InfraFence in the GUI, tick **Enable** and **Save**:
+  no token. The page says the firewall runs standalone, hides the token
+  field and the mode buttons (the mode is the policy's), and **Save and
+  connect** is refused (it would replace the standalone config).
+- To switch an installed firewall to standalone, remove
+  `/usr/local/etc/infrafence/config.json` first (the agent then forgets its
+  dashboard registration) and run the script with `--standalone`.
+
+### What applies
+
+The same `policy` keys as on a server, as far as a firewall has them:
+`mode`, `allowlist`, `blocklist`, `blocked_countries`, `bf_threshold` and
+`bf_window` (brute force on the GUI, SSH and VPN logins), and in
+`monitor_config` `block_threat_feeds` and `port_scan_detection` (port
+scans in the filter log are reported, never banned: blocked packets can be
+forged). The others (WAF, bots, malware scans, sessions) are accepted and
+do nothing on a firewall. The policy goes into the agent's own
+pf tables, as the dashboard's settings do:
+
+- `blocklist` → the `infrafence_threat` table, always (whatever
+  `block_threat_feeds` says), where the plugin's block rules drop it; at
+  least /8 (IPv4) or /19 (IPv6) there: a wider network, or one that covers
+  the firewall's own, internal or allow-listed addresses, is left out;
+- the threat feeds of the last bundle (`sync_lists`, `threat_feeds`) →
+  `infrafence_threat` with `block_threat_feeds`;
+- `blocked_countries` → `infrafence_geo`, from OPNsense's own GeoIP alias
+  data when it is there, else from the country database of a bundle
+  (IPv4 only);
+- the agent's own bans (brute force) → `infrafence_bans`, 24 hours.
+
+`monitor` (and a first start before a policy applied) is Learning: the
+tables hold no blocking entry, the blocklist included. A refused policy
+keeps the settings applied last, across restarts
+(`/var/db/infrafence/sync-settings.json`).
+
+Events go to the log, which daemon(8) passes to syslog and the plugin to
+`/var/log/infrafence/` (the GUI's Log tab), and to `alert_command`, with the
+same rules as on a server. `infrafence-agent status` and the GUI's Status
+tab show `STANDALONE`.
+
+### Paths on a firewall
+
+| What | Path |
+|---|---|
+| config, policy | `/usr/local/etc/infrafence/config.json` |
+| offline licence | `/usr/local/etc/infrafence/license.json` |
+| extra bundle key | `/usr/local/etc/infrafence/bundle-signing.pub` |
+| bundle state, lock and staging | `/var/db/infrafence/` (`bundle-state.json`) |
+| bundle lists | `/var/db/infrafence/bundle-lists.json` |
+| threat feeds | `/var/db/infrafence/intel/threat_feeds.json` |
+| country database | `/var/db/infrafence/country.mmdb` |
+
+`bundle import` skips what a firewall does not use (bot lists, YARA rules)
+and restarts the agent with `service infrafence restart`.
+
+### Agent updates on a firewall
+
+The agent on a firewall belongs to its package: a bundle updates it with the
+package (`agent_pkg`, `bundle build --pkg`), never with the bare binary
+(`agent_binary` for FreeBSD is skipped). `pkg` signs repositories, not
+single package files, and `pkg add` checks no signature on a local file:
+what vouches for the package is the bundle's Ed25519 signature and the
+file's SHA-256 in the signed manifest. On top of that, before anything
+changes, the package must be `infrafence-agent` of the version the
+manifest says, for this architecture (`pkg query -F`), newer than the
+running agent, and its binary, unpacked aside, must pass `check`. Then:
+
+1. the installed package is saved for a rollback (`pkg create`, in
+   `/var/db/infrafence/pkg-rollback/`, with a copy of the binary);
+2. the new one is installed with `pkg add -I` (without its scripts, so the
+   agent is not restarted before the checks);
+3. `pkg` must report the new version and the installed binary pass `check`;
+4. the service is restarted (`service infrafence restart`, if enabled) and
+   the agent must come back on the new version within 90 seconds.
+
+Any failure reinstalls the saved package (`pkg add -f`), or failing that
+puts the saved binary back, and restarts the service. With a mirror of the
+repository on removable media, `pkg upgrade -r InfraFence` (repository
+configured by `opnsense-install.sh --repo`) is another way, with `pkg`'s
+own signature check: replace the copy with a newer one first.
 
 ## `infrafence-agent status`
 

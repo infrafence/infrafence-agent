@@ -3,11 +3,14 @@ package main
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"runtime"
 	"strings"
 
 	"github.com/infrafence/infrafence-agent/internal/api"
+	"github.com/infrafence/infrafence-agent/internal/config"
 	"github.com/infrafence/infrafence-agent/internal/platform"
 )
 
@@ -62,7 +65,21 @@ func applianceRegister(req *api.RegisterRequest, mode string) string {
 	if runtime.GOOS != "freebsd" {
 		return ""
 	}
+	// The GUI's "Save and connect" must not replace an air-gapped
+	// appliance's standalone config (its policy) with a registration.
+	if err := standaloneRegisterRefusal(config.LoadAny); err != nil {
+		log.Fatalf("Registration refused: %v", err)
+	}
 	return fillApplianceRegister(req, mode, platform.Detect("/", platform.FreeBSDKernel))
+}
+
+// standaloneRegisterRefusal: the config in place is a standalone one,
+// which a registration would overwrite.
+func standaloneRegisterRefusal(load func() (*config.Config, error)) error {
+	if c, err := load(); err == nil && c != nil && c.Standalone {
+		return fmt.Errorf("this firewall runs standalone (air-gapped, %s): remove that config first to connect it to a dashboard", config.Path())
+	}
+	return nil
 }
 
 func fillApplianceRegister(req *api.RegisterRequest, mode string, info platform.Info) string {

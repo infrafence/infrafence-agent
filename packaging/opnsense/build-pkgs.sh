@@ -10,7 +10,7 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-bin= ver= arch= out= pver=0.1
+bin= ver= arch= out= pver=0.2
 while getopts b:v:a:o:p: opt; do
 	case $opt in
 	b) bin=$OPTARG ;;

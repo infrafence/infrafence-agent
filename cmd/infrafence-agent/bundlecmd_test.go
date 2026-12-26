@@ -67,7 +67,12 @@ func setBundleTest(t *testing.T) *bundleTest {
 		save(func() {
 			bundleYara, installBundleBinary, restartAgent, bundleConfig, agentRunning, trustedLicenceKeys, bundleInKubernetes = y, ib, ra, bc, ar, lk, ik
 		})
+		ba, ip := bundleAppliance, installBundlePkgFn
+		save(func() { bundleAppliance, installBundlePkgFn = ba, ip })
 	}
+	// The server agent's import unless a test says otherwise (the FreeBSD
+	// build is the appliance's).
+	bundleAppliance = false
 	t.Cleanup(func() {
 		for _, r := range saved {
 			r()
