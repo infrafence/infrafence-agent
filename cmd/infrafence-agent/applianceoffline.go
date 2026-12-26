@@ -127,7 +127,13 @@ func (a *appliance) collectApplianceStatus() localStatus {
 		}
 	}
 	st.Bans.Dashboard = st.Bans.Total - st.Bans.Own
-	st.Events.Queued, st.Events.Dropped = a.client.EventQueueStats()
+	q := a.client.EventQueueInfo()
+	st.Events.Queued, st.Events.Dropped, st.Events.Merged = q.Queued, q.Dropped, q.Merged
+	st.Events.OnDisk, st.Events.DiskBytes = q.OnDisk, q.DiskBytes
+	if !q.Oldest.IsZero() {
+		oldest := q.Oldest.UTC()
+		st.Events.Oldest = &oldest
+	}
 	a.mu.Lock()
 	if a.protection == "detect_only" {
 		st.Protection = statusProtection{Enabled: false, Reason: a.protWhy}

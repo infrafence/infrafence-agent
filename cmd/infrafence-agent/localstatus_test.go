@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/infrafence/infrafence-agent/internal/api"
 	"os"
 	"path/filepath"
 	"strings"
@@ -178,8 +179,10 @@ func TestServerStatusCollect(t *testing.T) {
 	m := newLinkMonitor(clock.now, 0)
 	m.note("sync", nil)
 	m.note("heartbeat", errors.New("refused"))
-	st := collectServerStatus(serverStatusDeps{agentID: 5, link: m, queue: func() (int, uint64) { return 9, 2 }})
-	if st.Mode != "monitor" || st.AllowList < 2 || st.BlockedCountries != 2 || st.Events.Queued != 9 || st.Events.Dropped != 2 {
+	st := collectServerStatus(serverStatusDeps{agentID: 5, link: m, queue: func() api.EventQueueInfo {
+		return api.EventQueueInfo{Queued: 9, Dropped: 2, OnDisk: 40, DiskBytes: 3 << 20}
+	}})
+	if st.Mode != "monitor" || st.AllowList < 2 || st.BlockedCountries != 2 || st.Events.Queued != 9 || st.Events.Dropped != 2 || st.Events.OnDisk != 40 || st.Events.DiskBytes != 3<<20 {
 		t.Fatalf("%+v", st)
 	}
 	if st.Dashboard.Online || st.Dashboard.OfflineSince == nil || st.Kind != "server" || st.AgentID != 5 {

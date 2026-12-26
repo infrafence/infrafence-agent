@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/infrafence/infrafence-agent/internal/api"
 	"github.com/infrafence/infrafence-agent/internal/firewall"
 )
 
@@ -88,6 +89,13 @@ type statusBans struct {
 type statusEvents struct {
 	Queued  int    `json:"queued"`
 	Dropped uint64 `json:"dropped"`
+	// OnDisk and DiskBytes: the events kept in the disk journal while the
+	// dashboard is unreachable (internal/api/journal.go); Oldest: when the
+	// oldest event waiting was queued.
+	OnDisk    int        `json:"on_disk,omitempty"`
+	DiskBytes int64      `json:"disk_bytes,omitempty"`
+	Merged    uint64     `json:"merged,omitempty"`
+	Oldest    *time.Time `json:"oldest,omitempty"`
 }
 
 // statusList is one list kept on disk and in use.
@@ -447,6 +455,13 @@ func printStatus(w io.Writer, st localStatus, h statusHealth, now time.Time) {
 	fmt.Fprintf(w, "  Bans:          %d active (%d own not yet confirmed, %d from the dashboard)\n", st.Bans.Total, st.Bans.Own, st.Bans.Dashboard)
 	fmt.Fprintf(w, "  Allow list:    %d entries; blocked countries: %d\n", st.AllowList, st.BlockedCountries)
 	fmt.Fprintf(w, "  Event queue:   %d queued, %d dropped\n", st.Events.Queued, st.Events.Dropped)
+	if st.Events.OnDisk > 0 {
+		line := fmt.Sprintf("  On disk:       %d events (%.1f MiB) waiting for the dashboard", st.Events.OnDisk, float64(st.Events.DiskBytes)/(1<<20))
+		if st.Events.Oldest != nil {
+			line += ", oldest " + st.Events.Oldest.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		fmt.Fprintln(w, line)
+	}
 	if len(st.Lists) > 0 {
 		fmt.Fprintln(w, "  Lists in use:")
 		for _, l := range st.Lists {
@@ -496,7 +511,7 @@ func fmtAge(d time.Duration) string {
 type serverStatusDeps struct {
 	agentID  int64
 	link     *linkMonitor
-	queue    func() (int, uint64)
+	queue    func() api.EventQueueInfo
 	geoPath  func() string
 	feedPath string
 }
@@ -535,7 +550,13 @@ func collectServerStatus(d serverStatusDeps) localStatus {
 	}
 	st.Bans.Dashboard = st.Bans.Total - st.Bans.Own
 	if d.queue != nil {
-		st.Events.Queued, st.Events.Dropped = d.queue()
+		q := d.queue()
+		st.Events.Queued, st.Events.Dropped, st.Events.Merged = q.Queued, q.Dropped, q.Merged
+		st.Events.OnDisk, st.Events.DiskBytes = q.OnDisk, q.DiskBytes
+		if !q.Oldest.IsZero() {
+			oldest := q.Oldest.UTC()
+			st.Events.Oldest = &oldest
+		}
 	}
 
 	var lastSync time.Time

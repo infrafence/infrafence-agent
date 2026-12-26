@@ -811,7 +811,7 @@ func runAgent() {
 		return collectServerStatus(serverStatusDeps{
 			agentID:  cfg.AgentID,
 			link:     link,
-			queue:    apiClient.EventQueueStats,
+			queue:    apiClient.EventQueueInfo,
 			geoPath:  geo.Path,
 			feedPath: threatFeedCache,
 		})
