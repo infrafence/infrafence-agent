@@ -35,6 +35,9 @@ type Config struct {
 	// OfflineAlertAfterMinutes is how long the dashboard must be
 	// unreachable before the local warning; 0: DefaultOfflineAlertAfter.
 	OfflineAlertAfterMinutes int `json:"offline_alert_after_minutes,omitempty"`
+	// Mesh shares bans with other agents directly (mesh.go); nil or not
+	// enabled: off.
+	Mesh *MeshConfig `json:"mesh,omitempty"`
 }
 
 // DefaultOfflineAlertAfter is how long the dashboard may be unreachable

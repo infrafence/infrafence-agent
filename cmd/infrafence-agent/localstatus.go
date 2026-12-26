@@ -17,6 +17,7 @@ import (
 
 	"github.com/infrafence/infrafence-agent/internal/api"
 	"github.com/infrafence/infrafence-agent/internal/firewall"
+	"github.com/infrafence/infrafence-agent/internal/mesh"
 )
 
 // The local status: what the administrator can check on the server itself,
@@ -61,6 +62,7 @@ type localStatus struct {
 	BlockedCountries int              `json:"blocked_countries"`
 	Events           statusEvents     `json:"events"`
 	Lists            []statusList     `json:"lists"`
+	Mesh             *mesh.Status     `json:"mesh,omitempty"`
 }
 
 type statusProtection struct {
@@ -373,6 +375,9 @@ func evaluateStatus(st localStatus, now time.Time) (int, statusHealth) {
 			degrade("degraded", p)
 		}
 	}
+	for _, p := range meshProblems(st.Mesh, now) {
+		degrade("degraded", p)
+	}
 	return code, h
 }
 
@@ -459,6 +464,9 @@ func printStatus(w io.Writer, st localStatus, h statusHealth, now time.Time) {
 	fmt.Fprintf(w, "  Bans:          %d active (%d own not yet confirmed, %d from the dashboard)\n", st.Bans.Total, st.Bans.Own, st.Bans.Dashboard)
 	fmt.Fprintf(w, "  Allow list:    %d entries; blocked countries: %d\n", st.AllowList, st.BlockedCountries)
 	fmt.Fprintf(w, "  Event queue:   %d queued, %d dropped\n", st.Events.Queued, st.Events.Dropped)
+	if line := meshStatusLine(st.Mesh); line != "" {
+		fmt.Fprintf(w, "  Mesh:          %s\n", line)
+	}
 	if st.Events.OnDisk > 0 {
 		line := fmt.Sprintf("  On disk:       %d events (%.1f MiB) waiting for the dashboard", st.Events.OnDisk, float64(st.Events.DiskBytes)/(1<<20))
 		if st.Events.Oldest != nil {
@@ -596,5 +604,6 @@ func collectServerStatus(d serverStatusDeps) localStatus {
 			st.Lists = append(st.Lists, statusList{Name: "geoip_countries", Stale: true, Note: "no country database: countries cannot be blocked yet"})
 		}
 	}
+	st.Mesh = meshStatusNow()
 	return st
 }

@@ -344,6 +344,22 @@ func (s *Store) otherAccounts(a *attacker, e *Entry, except string, now time.Tim
 	return n
 }
 
+// Recent reports whether a customer logged in from ip within Window and the
+// address has not lost its protection, and the last login. Unlike Spare it
+// changes nothing (no strike, no loss): for a ban whose reason this server
+// did not see itself (a mesh peer's).
+func (s *Store) Recent(ip string) (Entry, bool) {
+	ip = keyIP(ip)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	e := s.entries[ip]
+	if e == nil || e.lost(now) || now.Sub(e.Last) >= Window {
+		return Entry{}, false
+	}
+	return Entry{IP: e.IP, Service: e.Service, Last: e.Last}, true
+}
+
 // Spare reports whether ip is not to be banned for reason, and its last
 // login. Asking counts: the detection is a strike (see MaxStrikes), and one
 // that no customer sets off by mistake ends the protection. key names the
