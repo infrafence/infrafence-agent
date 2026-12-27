@@ -37,6 +37,8 @@ type applianceSaved struct {
 	ScanBan     bool     `json:"scan_ban"`
 	BFThreshold int      `json:"bf_threshold,omitempty"`
 	BFWindow    int      `json:"bf_window,omitempty"`
+	// Blocklist: a standalone appliance's policy blocklist (threat table).
+	Blocklist []string `json:"blocklist,omitempty"`
 }
 
 // saveSettings stores the settings of a successful sync when they changed.
@@ -67,7 +69,7 @@ func savedEqual(x, y applianceSaved) bool {
 	return x.AgentID == y.AgentID && x.Dashboard == y.Dashboard &&
 		slices.Equal(x.Allow, y.Allow) && slices.Equal(x.Countries, y.Countries) &&
 		x.Learning == y.Learning && x.ThreatOn == y.ThreatOn && x.ScanOn == y.ScanOn && x.ScanBan == y.ScanBan &&
-		x.BFThreshold == y.BFThreshold && x.BFWindow == y.BFWindow
+		x.BFThreshold == y.BFThreshold && x.BFWindow == y.BFWindow && slices.Equal(x.Blocklist, y.Blocklist)
 }
 
 // restoreSettings puts back the saved settings, before the first table
@@ -96,6 +98,7 @@ func (a *appliance) restoreSettings() *applianceSaved {
 	a.mu.Lock()
 	a.allow, a.countries = s.Allow, s.Countries
 	a.threatOn, a.scanOn, a.scanBan = s.ThreatOn, s.ScanOn, s.ScanBan
+	a.blocklist = s.Blocklist
 	if a.protection != "detect_only" {
 		a.protection = map[bool]string{true: "learning", false: "active"}[s.Learning]
 	}
@@ -112,12 +115,12 @@ func (a *appliance) applyRestored(s *applianceSaved) {
 	if s == nil {
 		return
 	}
-	if s.ThreatOn {
+	if s.ThreatOn || len(s.Blocklist) > 0 {
 		a.mu.Lock()
 		threat := append([]string(nil), a.threatFeeds...)
 		a.threat = threat
 		a.mu.Unlock()
-		_ = a.store.SetSet(pf.TableThreat, threat)
+		_ = a.store.SetSet(pf.TableThreat, threatTable(s.Blocklist, threat, s.ThreatOn))
 	}
 	if len(s.Countries) > 0 {
 		a.applyCountries()
@@ -128,7 +131,10 @@ func (a *appliance) applyRestored(s *applianceSaved) {
 func (a *appliance) collectApplianceStatus() localStatus {
 	now := a.now()
 	st := localStatus{Version: version, AgentID: a.cfg.AgentID, Kind: "opnsense", PID: os.Getpid(), UpdatedAt: now.UTC(), Mode: "protect", FIPS: fipsStatus(),
-		Protection: statusProtection{Enabled: true}, Dashboard: dashboardStatus(a.link)}
+		Protection: statusProtection{Enabled: true}, Dashboard: dashboardStatus(a.link), Connection: "connected"}
+	if a.standalone {
+		st.Connection, st.PolicyError = "standalone", standalonePolicyProblem()
+	}
 	if a.store.Monitor() {
 		st.Mode = "monitor"
 	}
@@ -157,7 +163,11 @@ func (a *appliance) collectApplianceStatus() localStatus {
 		saved = time.Unix(a.saved.SavedAt, 0)
 	}
 	a.mu.Unlock()
-	st.Lists = append(st.Lists, dashboardList(lastSync, saved, now))
+	if a.standalone {
+		st.Lists = append(st.Lists, statusList{Name: "local_policy", UpdatedAt: timePtr(lastSync)})
+	} else {
+		st.Lists = append(st.Lists, dashboardList(lastSync, saved, now))
+	}
 	st.Lists = append(st.Lists, listStatuses(now)...)
 	if geoSource == "infrafence-geoip" && a.geo != nil {
 		if l, ok := fileList("geoip_countries", a.geo.Path(), 0, 45*24*time.Hour, now); ok {

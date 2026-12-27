@@ -64,11 +64,19 @@ const (
 	KindYaraRules = "yara_rules"
 	// KindGeoIP is the country database (MaxMind DB format).
 	KindGeoIP = "geoip"
+	// KindAgentPkg is the agent's FreeBSD package (infrafence-agent-<Version>.pkg,
+	// as the release builds it for the OPNsense repository) for OS "freebsd"
+	// and Arch: firewall appliances are updated through pkg(8), never by
+	// replacing the binary. pkg does not sign single package files: it
+	// travels with its InfraFence release signature (KindAgentSignature,
+	// same path plus ".sig", cosign sign-blob as on the release), checked
+	// by the importer before anything reads the package.
+	KindAgentPkg = "agent_pkg"
 )
 
 var knownKinds = map[string]bool{
 	KindAgentBinary: true, KindAgentSignature: true, KindSyncLists: true, KindThreatFeeds: true,
-	KindBotList: true, KindYaraRules: true, KindGeoIP: true,
+	KindBotList: true, KindYaraRules: true, KindGeoIP: true, KindAgentPkg: true,
 }
 
 // VersionBound is the highest version a bundle made at t may carry: the
@@ -222,12 +230,15 @@ func (m *Manifest) check() error {
 		if f.Kind == KindAgentBinary && (f.OS == "" || f.Arch == "" || f.Version == "") {
 			return fmt.Errorf("%s: an agent binary needs os, arch and version", f.Path)
 		}
+		if f.Kind == KindAgentPkg && (f.OS != "freebsd" || f.Arch == "" || f.Version == "") {
+			return fmt.Errorf("%s: an agent package needs os freebsd, arch and version", f.Path)
+		}
 	}
 	if total > maxUnpacked {
 		return fmt.Errorf("files of %d bytes in all, at most %d", total, maxUnpacked)
 	}
 	for _, f := range m.Files {
-		if f.Kind == KindAgentBinary {
+		if f.Kind == KindAgentBinary || f.Kind == KindAgentPkg {
 			if s, ok := byPath[f.Path+".sig"]; !ok || s.Kind != KindAgentSignature {
 				return fmt.Errorf("%s: its release signature %s.sig is missing", f.Path, f.Path)
 			}

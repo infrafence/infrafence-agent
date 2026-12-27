@@ -145,7 +145,7 @@ What has to exist before the first tag with `PUBLISH_OPNSENSE=true`. Nothing her
 12. nginx: add `nginx-pkg-additions.conf` to `/srv/infrafence-pkg-conf/default.conf` after its dotfile rule (check that one exists: `location ~ /\.` denying), then `docker exec infrafence-pkg nginx -t && docker exec infrafence-pkg nginx -s reload`.
 13. Check as `pkgpub`, from the operator's machine with the deploy key: `ssh -i pkg_deploy pkgpub@HOST "infrafence-deploy pkg-publish site 0.0.0" </dev/null` must fail with `empty upload` (the command is reached and nothing else is), and `ssh -i pkg_deploy pkgpub@HOST id` must fail with `only 'pkg-publish <product> <version>' is allowed`.
 
-**Release.** Tag as usual. `edge-opnsense` and `edge-site` wait for the `release` environment's approval; then `https://pkg.infrafence.com/opnsense-install.sh`, `/keys/infrafence-repo.pub` and `/opnsense/FreeBSD:14:amd64/latest/meta.conf` answer 200, `/router-install.sh` and `/openwrt/` 404, and the release carries `opnsense-install.sh{,.sha256,.sig}` only. When `opnsense-install.sh` or the page changes, update `site.sha256` on the server before the tag.
+**Release.** Tag as usual. `edge-opnsense` and `edge-site` wait for the `release` environment's approval; then `https://pkg.infrafence.com/opnsense-install.sh`, `/keys/infrafence-repo.pub` and `/opnsense/FreeBSD:14:amd64/latest/meta.conf` answer 200, `/router-install.sh` and `/openwrt/` 404, and the release carries `opnsense-install.sh{,.sha256,.sig}` and the OPNsense packages `infrafence-agent-X.Y.Z-freebsd-{amd64,arm64}.pkg` and `os-infrafence-<version>.pkg`, each with `.sha256` and `.sig` (for offline bundles). When `opnsense-install.sh` or the page changes, update `site.sha256` on the server before the tag.
 
 ## Tests
 

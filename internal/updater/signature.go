@@ -51,6 +51,12 @@ func releaseKey() (*ecdsa.PublicKey, error) {
 	return pub, nil
 }
 
+// VerifyRelease checks data against its InfraFence release signature (the
+// release's .sig file, cosign sign-blob): what an offline bundle's agent
+// package must carry besides the bundle's own signature, so a bundle key
+// alone (an organization's own) can never install code.
+func VerifyRelease(data []byte, sigB64 string) error { return verifyRelease(data, sigB64) }
+
 // verifyRelease checks a cosign sign-blob signature (base64 ASN.1 ECDSA over
 // the SHA-256 of the data) against the embedded release key.
 func verifyRelease(data []byte, sigB64 string) error {

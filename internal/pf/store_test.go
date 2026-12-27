@@ -321,6 +321,24 @@ func TestSetCappedToLimit(t *testing.T) {
 	}
 }
 
+// A full table keeps the first entries given (a policy blocklist before
+// the threat feeds), whatever their order.
+func TestSetCappedKeepsFirstEntries(t *testing.T) {
+	f := pftest.NewFake()
+	f.Limit = 400
+	s := pf.NewStore(pf.NewCtl(f.Run), nil, "")
+	s.Ensure()
+	list := []string{"203.0.113.250", "198.51.100.0/24"}
+	for i := 0; i < 300; i++ {
+		list = append(list, net.IPv4(45, 155, byte(i/250), byte(i%250+1)).String())
+	}
+	s.SetSet(pf.TableThreat, list)
+	got := strings.Join(positive(f.Entries(pf.TableThreat)), " ")
+	if !strings.Contains(got, "203.0.113.250") || !strings.Contains(got, "198.51.100.0/24") {
+		t.Fatalf("first entries pushed out: %s", got)
+	}
+}
+
 func TestUnreferencedTableIsDetectOnly(t *testing.T) {
 	s, f, _ := newStore(t)
 	f.Unreference(pf.TableBans, true)

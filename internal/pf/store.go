@@ -495,7 +495,9 @@ func (s *Store) SetAllowList(entries []string) {
 // maxSetEntries bounds the threat and country tables.
 const maxSetEntries = 250000
 
-// SetSet sets the threat feed or country table's networks.
+// SetSet sets the threat feed or country table's networks. When the table
+// is full the first entries are kept: callers put the ones that matter
+// most (a standalone policy's blocklist) first.
 func (s *Store) SetSet(table string, entries []string) error {
 	if table != TableThreat && table != TableGeo {
 		return fmt.Errorf("pf: SetSet(%q)", table)
@@ -521,7 +523,6 @@ func (s *Store) SetSet(table string, entries []string) error {
 		seen[key] = true
 		list = append(list, key)
 	}
-	sort.Strings(list)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// pf's table-entries limit is shared with OPNsense's own aliases: the
@@ -535,6 +536,7 @@ func (s *Store) SetSet(table string, entries []string) error {
 		s.lastErr = fmt.Sprintf("%s truncated to %d entries", table, max)
 		list = list[:max]
 	}
+	sort.Strings(list)
 	s.sets[table] = list
 	if !s.ready {
 		return nil

@@ -42,8 +42,8 @@ var (
 )
 
 // startMesh starts the mesh when the config enables it; the returned func
-// stops it. A configuration problem is logged and the agent runs without
-// it.
+// stops it. A configuration problem, or no licence for the mesh
+// (meshlicence.go), is logged and the agent runs without it.
 func startMesh(cfg *config.Config, client *api.Client, webW *watcher.WebWatcher) func() {
 	s, err := cfg.MeshSettings()
 	if s == nil && err == nil {
@@ -57,6 +57,10 @@ func startMesh(cfg *config.Config, client *api.Client, webW *watcher.WebWatcher)
 	}
 	if err != nil {
 		return fail(err)
+	}
+	lw := newMeshLicenceWatch()
+	if refuse, _, _ := meshLicenceGate(lw.statusFor(time.Now())); refuse != "" {
+		return fail(errors.New(refuse))
 	}
 	key, err := mesh.ParseKey(s.Key)
 	if err != nil {
@@ -84,9 +88,13 @@ func startMesh(cfg *config.Config, client *api.Client, webW *watcher.WebWatcher)
 		return fail(err)
 	}
 	meshNode.Store(n)
+	lw.check(time.Now())
+	setMeshLicenceWatch(lw)
+	go lw.run(n.Done())
 	go refreshMeshUpstreams(n.Done())
 	return func() {
 		meshNode.Store(nil)
+		setMeshLicenceWatch(nil)
 		n.Close()
 		firewall.SetProtectedGroup(meshPeersGroup, nil)
 	}
@@ -303,6 +311,7 @@ func meshForget(ip string) {
 func meshStatusNow() *mesh.Status {
 	if n := meshNode.Load(); n != nil {
 		st := n.Status()
+		st.LicenceWarning, st.LicenceProblem = meshLicenceState()
 		return &st
 	}
 	if e := meshError.Load(); e != nil {
@@ -445,6 +454,9 @@ func printMeshStatus(w io.Writer, m *mesh.Status, now time.Time) {
 		return fmt.Sprintf("%s ago", fmtAge(now.Sub(*t)))
 	}
 	fmt.Fprintf(w, "Mesh: node %s on %s, key id %s; %d ban(s) from peers in force\n", m.NodeID, m.Listen, m.KeyID, m.ActiveBans)
+	if m.LicenceWarning != "" {
+		fmt.Fprintf(w, "  WARNING: %s\n", statusText(m.LicenceWarning, 2*statusTextMax))
+	}
 	if m.RefusedConnections > 0 {
 		fmt.Fprintf(w, "  %d connection(s) refused (not a configured peer)\n", m.RefusedConnections)
 	}
@@ -482,6 +494,9 @@ func meshProblems(m *mesh.Status, now time.Time) []string {
 		return []string{"mesh configured but not running: " + statusText(m.Error, statusTextMax)}
 	}
 	var out []string
+	if m.LicenceProblem && m.LicenceWarning != "" {
+		out = append(out, statusText(m.LicenceWarning, 2*statusTextMax))
+	}
 	for _, p := range m.Peers {
 		if p.Connected || (p.LastSeen != nil && now.Sub(*p.LastSeen) < meshPeerStaleAfter) {
 			continue
@@ -512,5 +527,9 @@ func meshStatusLine(m *mesh.Status) string {
 			up++
 		}
 	}
-	return fmt.Sprintf("%d of %d peer(s) connected, %d ban(s) from peers in force (infrafence-agent mesh status)", up, len(m.Peers), m.ActiveBans)
+	line := fmt.Sprintf("%d of %d peer(s) connected, %d ban(s) from peers in force (infrafence-agent mesh status)", up, len(m.Peers), m.ActiveBans)
+	if m.LicenceWarning != "" {
+		line += "  WARNING: licence, see mesh status"
+	}
+	return line
 }

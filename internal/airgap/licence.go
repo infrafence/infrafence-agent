@@ -23,11 +23,14 @@ import (
 // compact JSON (json.Compact: the file may be indented), with a licence key
 // (keys.go). It is checked on the server, with no network.
 //
-// A licence only decides whether new lists and signatures may be imported
-// from bundles on a standalone agent. Protection never depends on it: with
-// a licence missing, invalid or expired, detection, bans and the firewall
-// go on as before, and agent binary updates from bundles are still
-// installed. Agents connected to the dashboard ignore licences.
+// A licence decides whether new lists and signatures may be imported from
+// bundles on a standalone agent, and whether the peer mesh may start (any
+// agent, standalone or connected: it needs the "mesh" feature). Protection
+// never depends on it: with a licence missing, invalid or expired,
+// detection, bans and the firewall go on as before, agent binary updates
+// from bundles are still installed, and a mesh already running keeps
+// sharing bans. Agents connected to the dashboard ignore licences for
+// everything but the mesh.
 
 // LicencePath is where "license install" puts the verified licence.
 var LicencePath = "/etc/infrafence/license.json"
@@ -37,6 +40,33 @@ const maxLicenceFile = 64 << 10
 
 // issuedSkew tolerates a server clock behind the issuer's.
 const issuedSkew = 24 * time.Hour
+
+// Licence features: the Enterprise capabilities a licence grants.
+// FeatureEnterprise grants every feature, present and future.
+const (
+	FeatureMesh       = "mesh"
+	FeatureAirgapped  = "airgapped"
+	FeatureEnterprise = "enterprise"
+)
+
+// KnownFeatures are the features "license issue" accepts. An agent reading
+// a licence ignores the features it does not know (a newer issuer's).
+var KnownFeatures = []string{FeatureMesh, FeatureAirgapped, FeatureEnterprise}
+
+// Has says whether the licence grants feature (FeatureEnterprise grants
+// all). It says nothing about the dates: see CheckLicence.
+func (l *Licence) Has(feature string) bool {
+	if l == nil {
+		return false
+	}
+	for _, f := range l.Features {
+		f = strings.ToLower(strings.TrimSpace(f))
+		if f == feature || f == FeatureEnterprise {
+			return true
+		}
+	}
+	return false
+}
 
 // Licence is what a licence grants.
 type Licence struct {

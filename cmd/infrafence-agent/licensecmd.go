@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,8 +22,9 @@ import (
 //	license issue ...        sign a licence (InfraFence, on its own machine)
 //	license keygen --out <prefix>
 //
-// The licence only gates the import of new lists and signatures from
-// bundles on a standalone agent; protection never depends on it.
+// The licence gates the import of new lists and signatures from bundles on
+// a standalone agent, and the start of the peer mesh on any agent (feature
+// "mesh", mesh.go); protection never depends on it.
 
 // licenceWarnDays: the status warns this many days before the expiry.
 const licenceWarnDays = 30
@@ -60,7 +62,7 @@ const licenseUsage = `usage:
   infrafence-agent license install <file>
   infrafence-agent license show [--json]
   infrafence-agent license issue --key <private key file> --org <name> --id <licence id> [--servers N]
-        [--features a,b] (--days N | --expires YYYY-MM-DD) --out <file>
+        [--features mesh,airgapped,enterprise] (--days N | --expires YYYY-MM-DD) --out <file>
   infrafence-agent license keygen --out <prefix>`
 
 func licenseInstallCmd(args []string, out io.Writer) error {
@@ -86,7 +88,7 @@ func licenseInstallCmd(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "Licence installed in %s.\n", airgap.LicencePath)
 	printLicence(out, st)
 	if cfg, err := bundleConfig(); err == nil && (cfg == nil || !cfg.Standalone) {
-		fmt.Fprintln(out, "Note: this agent is not standalone; agents connected to the dashboard do not use a licence.")
+		fmt.Fprintln(out, "Note: this agent is not standalone; agents connected to the dashboard use a licence only for the peer mesh.")
 	}
 	return nil
 }
@@ -128,9 +130,16 @@ func printLicence(out io.Writer, st airgap.LicenceStatus) {
 	}
 	fmt.Fprintf(out, "Licence %s for %s: %s\n", l.LicenceID, l.Org, state)
 	fmt.Fprintf(out, "  Servers:  %d\n", l.Servers)
+	feats := "none"
 	if len(l.Features) > 0 {
-		fmt.Fprintf(out, "  Features: %s\n", strings.Join(l.Features, ", "))
+		feats = strings.Join(l.Features, ", ")
 	}
+	fmt.Fprintf(out, "  Features: %s\n", feats)
+	meshText := "no"
+	if l.Has(airgap.FeatureMesh) {
+		meshText = "yes"
+	}
+	fmt.Fprintf(out, "  Mesh:     %s\n", meshText)
 	fmt.Fprintf(out, "  Issued:   %s\n", l.IssuedAt.UTC().Format("2006-01-02"))
 	fmt.Fprintf(out, "  Expires:  %s (%s)\n", l.ExpiresAt.UTC().Format("2006-01-02"), daysLeftText(st.DaysLeft))
 }
@@ -152,7 +161,7 @@ func licenseIssueCmd(args []string, out io.Writer) error {
 	org := fs.String("org", "", "organization")
 	id := fs.String("id", "", "licence id")
 	servers := fs.Int("servers", 0, "number of servers")
-	features := fs.String("features", "", "comma-separated features")
+	features := fs.String("features", "", "comma-separated features: "+strings.Join(airgap.KnownFeatures, ", "))
 	days := fs.Int("days", 0, "valid for this many days from now")
 	expires := fs.String("expires", "", "valid until this date (YYYY-MM-DD, UTC end of day)")
 	outPath := fs.String("out", "", "licence file to write")
@@ -168,10 +177,8 @@ func licenseIssueCmd(args []string, out io.Writer) error {
 	}
 	now := bundleNow().UTC()
 	l := airgap.Licence{Org: *org, LicenceID: *id, Servers: *servers, IssuedAt: now}
-	for _, f := range strings.Split(*features, ",") {
-		if f = strings.TrimSpace(f); f != "" {
-			l.Features = append(l.Features, f)
-		}
+	if l.Features, err = parseFeatures(*features); err != nil {
+		return err
 	}
 	switch {
 	case *days > 0 && *expires == "":
@@ -201,8 +208,33 @@ func licenseIssueCmd(args []string, out io.Writer) error {
 		os.Remove(*outPath)
 		return err
 	}
-	fmt.Fprintf(out, "Wrote %s: licence %s for %s, %d server(s), until %s\n", *outPath, l.LicenceID, l.Org, l.Servers, l.ExpiresAt.Format("2006-01-02"))
+	feats := "none"
+	if len(l.Features) > 0 {
+		feats = strings.Join(l.Features, ", ")
+	}
+	fmt.Fprintf(out, "Wrote %s: licence %s for %s, %d server(s), features %s, until %s\n", *outPath, l.LicenceID, l.Org, l.Servers, feats, l.ExpiresAt.Format("2006-01-02"))
 	return nil
+}
+
+// parseFeatures reads --features: known features only (a typo would issue
+// a licence that grants nothing), lower case, each once. "airgap", the
+// spelling of the 1.0.54 docs, is "airgapped".
+func parseFeatures(s string) ([]string, error) {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		f = strings.ToLower(strings.TrimSpace(f))
+		if f == "airgap" {
+			f = airgap.FeatureAirgapped
+		}
+		switch {
+		case f == "" || slices.Contains(out, f):
+		case !slices.Contains(airgap.KnownFeatures, f):
+			return nil, fmt.Errorf("--features: unknown feature %q (known: %s)", f, strings.Join(airgap.KnownFeatures, ", "))
+		default:
+			out = append(out, f)
+		}
+	}
+	return out, nil
 }
 
 // licenceStatusOf is the status (and license show --json) view of st.

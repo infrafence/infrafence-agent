@@ -126,6 +126,12 @@ type appliance struct {
 	// (applianceoffline.go); link: the dashboard's reachability.
 	saved *applianceSaved
 	link  *linkMonitor
+	// standalone: no dashboard (appliancestandalone.go); fetch gets the
+	// sync (the dashboard's, or the local policy's); blocklist is the
+	// policy's, in the threat table.
+	standalone bool
+	fetch      func() (*api.SyncResponse, error)
+	blocklist  []string
 }
 
 func newAppliance(cfg *config.Config, client *api.Client, run pf.Runner) *appliance {
@@ -136,6 +142,7 @@ func newAppliance(cfg *config.Config, client *api.Client, run pf.Runner) *applia
 	a.store = pf.NewStore(a.ctl, a.guard, applianceBansPath())
 	a.agg = opnsense.NewAggregator(nil, a.now())
 	a.scans = scanwatch.NewAnalyzer(func(ip net.IP) bool { return a.store.Why(ip.String()) != "" })
+	a.fetch = func() (*api.SyncResponse, error) { return a.client.Sync() }
 	return a
 }
 
@@ -144,11 +151,6 @@ func runAppliance() {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("Failed to load config: %v\nRegister first (Services › InfraFence in the OPNsense GUI).", err)
-	}
-	if cfg.Standalone {
-		// Standalone mode (docs/airgapped.md) is for Linux servers: the
-		// appliance would still reach the dashboard and download lists.
-		log.Fatalf("Standalone mode (\"standalone\": true in %s) is not supported on firewall appliances (OPNsense/FreeBSD), only on Linux servers. Remove it and register the appliance with a dashboard.", config.Path())
 	}
 	info := platform.Detect("/", platform.FreeBSDKernel)
 	if info.Kind != platform.KindOPNsense {
@@ -168,8 +170,13 @@ func runAppliance() {
 	client := api.New(cfg.ServerURL, cfg.AgentToken)
 	currentAPIClient.Store(client)
 	client.SetVersion(version)
-	client.SetEventSpool(filepath.Join(applianceStateDir, "unsent-events.json"), cfg.AgentID)
 	a := newAppliance(cfg, client, pf.ExecRunner(appliancePfctl))
+	if cfg.Standalone {
+		// Air-gapped (appliancestandalone.go): before the event spool and
+		// any request, so nothing ever leaves the firewall.
+		a.setStandalone(cfg)
+	}
+	client.SetEventSpool(filepath.Join(applianceStateDir, "unsent-events.json"), cfg.AgentID)
 	a.info = info
 	a.liveRoutes = true
 	client.SetEventEnricher(func(e *api.EventRequest) {
@@ -182,10 +189,12 @@ func runAppliance() {
 	log.Printf("Starting InfraFence agent v%s, appliance mode (%s %s, agent_id=%d)", version, info.Product, info.Version, cfg.AgentID)
 	log.Printf("[fips] %s", fipsStatus())
 
-	a.geo = geoip.New(os.Getenv("GEOIP_DB_PATH"))
+	a.geo = geoip.New(applianceGeoDB())
 	geoLookup.Store(a.geo)
 	a.loadLogins()
-	a.resolveDashboard()
+	if !a.standalone {
+		a.resolveDashboard()
+	}
 	a.refreshConfig(true)
 	if n := a.store.Load(); n > 0 {
 		log.Printf("[pf] %d bans restored from %s", n, applianceBansPath())
@@ -193,13 +202,19 @@ func runAppliance() {
 	// The allow list, Learning mode and the rest of the last sync, before
 	// the first table setup: the dashboard may be unreachable.
 	restored := a.restoreSettings()
-	a.link = startLinkMonitor(cfg, client.EventQueueStats)
+	a.link = startLinkMonitor(a.linkConfig(), client.EventQueueStats)
+	if a.standalone && restored == nil {
+		a.holdUntilPolicy()
+	}
 	a.guardTick()
 
 	a.syncs = newSyncRunner(a.sync)
 	go a.syncs.Loop(context.Background())
 	push := &pushListener{runner: a.syncs}
-	a.startGeoUpdater()
+	if !a.standalone {
+		// Standalone: the country database comes from bundles only.
+		a.startGeoUpdater()
+	}
 	intel.SetCacheDir(filepath.Join(applianceStateDir, "intel"))
 	feedsAt := a.loadApplianceFeeds()
 	a.applyRestored(restored)
@@ -210,7 +225,7 @@ func runAppliance() {
 	go status.run(a.link)
 	_ = a.syncs.Now("initial")
 
-	if cfg.ReverbURL != "" {
+	if cfg.ReverbURL != "" && !a.standalone {
 		if err := checkAuthEndpoint(cfg.ServerURL, cfg.AuthEndpoint); err != nil {
 			log.Printf("[reverb] real-time push not started: %v", err)
 		} else {
@@ -222,13 +237,18 @@ func runAppliance() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go a.every(ctx, 60*time.Second, func() { a.heartbeat(push) })
+	if !a.standalone {
+		go a.every(ctx, 60*time.Second, func() { a.heartbeat(push) })
+	}
 	go a.every(ctx, 60*time.Second, a.guardTick)
 	go a.every(ctx, 30*time.Second, func() { a.expire(a.now()) })
 	go a.every(ctx, applianceSummaryEvery, func() { a.reportBlocks(a.now()) })
 	go a.every(ctx, 5*time.Minute, func() { _ = a.syncs.Now("periodic") })
 	go a.every(ctx, 10*time.Minute, func() { now := a.now(); a.bf.Prune(now); a.scans.Prune(now) })
-	go a.runThreatFeeds(ctx, feedsAt)
+	if !a.standalone {
+		// Standalone: the threat feeds come from bundles only.
+		go a.runThreatFeeds(ctx, feedsAt)
+	}
 	go func() {
 		time.Sleep(2 * time.Minute)
 		a.runChecks(ctx)
@@ -236,7 +256,9 @@ func runAppliance() {
 	}()
 	a.startLogReaders(ctx)
 	a.writeStatus()
-	a.heartbeat(push)
+	if !a.standalone {
+		a.heartbeat(push)
+	}
 
 	for s := range sig {
 		if s == syscall.SIGHUP {
@@ -354,7 +376,7 @@ func (a *appliance) gateways() []string {
 // guardTick checks pf and the tables, refilling what drifted.
 func (a *appliance) guardTick() {
 	a.mu.Lock()
-	resolve := a.liveRoutes && (len(a.dashIPs) == 0 || a.now().Sub(a.dashResolved) > 30*time.Minute)
+	resolve := a.liveRoutes && !a.standalone && (len(a.dashIPs) == 0 || a.now().Sub(a.dashResolved) > 30*time.Minute)
 	a.mu.Unlock()
 	if resolve {
 		a.resolveDashboard()
@@ -412,8 +434,11 @@ func (a *appliance) report(e api.EventRequest) {
 
 // sync applies the dashboard's configuration.
 func (a *appliance) sync() error {
-	resp, err := a.client.Sync()
-	a.link.note("sync", err)
+	resp, err := a.fetch()
+	// Standalone: the last local sync, never a dashboard outage.
+	if !a.standalone || err == nil {
+		a.link.note("sync", err)
+	}
 	if err != nil {
 		if wait, busy := retryLater(err); busy {
 			// 429: the dashboard asks to come back later. Not an error,
@@ -480,11 +505,9 @@ func (a *appliance) sync() error {
 	a.mu.Lock()
 	threat = append(threat, a.threatFeeds...)
 	a.mu.Unlock()
-	if threatOn {
-		_ = a.store.SetSet(pf.TableThreat, threat)
-	} else {
-		_ = a.store.SetSet(pf.TableThreat, nil)
-	}
+	// Standalone: the policy's blocklist, always in the threat table.
+	blocklist := a.policyBlocklist(resp)
+	_ = a.store.SetSet(pf.TableThreat, threatTable(blocklist, threat, threatOn))
 
 	scanOn := c.MonitorConfig == nil || c.MonitorConfig.PortScanDetection == nil || *c.MonitorConfig.PortScanDetection
 	scanBan := c.MonitorConfig != nil && c.MonitorConfig.PortScanBan
@@ -492,6 +515,7 @@ func (a *appliance) sync() error {
 	countries := normCountries(c.BlockedCountries)
 	a.mu.Lock()
 	a.allow, a.threat, a.threatOn, a.scanOn, a.scanBan = allow, threat, threatOn, scanOn, scanBan
+	a.blocklist = blocklist
 	geoChanged := strings.Join(countries, ",") != strings.Join(a.countries, ",")
 	a.countries = countries
 	a.lastSync, a.lastSyncErr = a.now(), ""
@@ -500,7 +524,7 @@ func (a *appliance) sync() error {
 		a.applyCountries()
 	}
 	a.saveSettings(applianceSaved{Allow: allow, Countries: countries, Learning: learning, ThreatOn: threatOn,
-		ScanOn: scanOn, ScanBan: scanBan, BFThreshold: c.BFThreshold, BFWindow: c.BFWindow})
+		ScanOn: scanOn, ScanBan: scanBan, BFThreshold: c.BFThreshold, BFWindow: c.BFWindow, Blocklist: blocklist})
 	a.writeStatus()
 	return nil
 }
@@ -1110,6 +1134,8 @@ func (a *appliance) heartbeat(push *pushListener) {
 // Status tab). No secrets.
 type applianceStatus struct {
 	Registered    bool          `json:"registered"`
+	Standalone    bool          `json:"standalone,omitempty"`   // air-gapped: no dashboard
+	PolicyError   string        `json:"policy_error,omitempty"` // standalone: why the policy was refused
 	Running       bool          `json:"running"`
 	AgentID       int64         `json:"agent_id,omitempty"`
 	Version       string        `json:"version"`
@@ -1134,8 +1160,11 @@ func (a *appliance) writeStatus() {
 	a.mu.Lock()
 	s := applianceStatus{Registered: true, Running: true, AgentID: a.cfg.AgentID, Version: version, Dashboard: a.cfg.ServerURL,
 		LastHeartbeat: fmtTime(a.lastHeartbeat), LastSync: fmtTime(a.lastSync), LastSyncError: a.lastSyncErr,
-		UpdatedAt: fmtTime(a.now()), PID: os.Getpid(), Appliance: st}
+		UpdatedAt: fmtTime(a.now()), PID: os.Getpid(), Appliance: st, Standalone: a.standalone}
 	a.mu.Unlock()
+	if s.Standalone {
+		s.PolicyError = standalonePolicyProblem()
+	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return
@@ -1264,13 +1293,13 @@ func readApplianceStatus() applianceStatus {
 	if err != nil {
 		return st
 	}
-	st.Registered, st.AgentID, st.Dashboard = true, cfg.AgentID, cfg.ServerURL
+	st.Registered, st.AgentID, st.Dashboard, st.Standalone = true, cfg.AgentID, cfg.ServerURL, cfg.Standalone
 	data, err := os.ReadFile(applianceStatusPath())
 	if err == nil {
 		var saved applianceStatus
 		if json.Unmarshal(data, &saved) == nil {
 			st = saved
-			st.Registered = true
+			st.Registered, st.Standalone = true, cfg.Standalone
 		}
 	}
 	st.Running = st.PID > 0 && processAlive(st.PID)
@@ -1292,6 +1321,9 @@ func applianceSetMode(mode, actor string) (map[string]string, int) {
 	cfg, err := config.Load()
 	if err != nil {
 		return map[string]string{"status": "error", "message": "not registered"}, 1
+	}
+	if cfg.Standalone {
+		return map[string]string{"status": "unsupported", "message": fmt.Sprintf("Standalone (air-gapped): the mode is the \"mode\" of the policy in %s (protect or monitor); an edit applies within 5 minutes.", config.Path())}, 1
 	}
 	client := api.New(cfg.ServerURL, cfg.AgentToken)
 	client.SetVersion(version)

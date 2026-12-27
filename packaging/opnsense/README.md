@@ -44,6 +44,16 @@ The install token is used once:
 
 `config.xml` must stay free of it because it goes into backups, config exports and HA (XMLRPC) sync. That would clone one agent identity onto two firewalls.
 
+## Air-gapped firewalls (standalone)
+
+From agent 1.0.55 the appliance runs standalone, without the dashboard (`docs/airgapped.md`, section "OPNsense and FreeBSD firewalls"):
+
+- `opnsense-install.sh --standalone --repo DIR [--policy FILE]` installs from a copy of `pkg.infrafence.com` (`keys/infrafence-repo.pub`, `opnsense/<ABI>/latest`), checked by pkg against the pinned key, and writes a standalone `/usr/local/etc/infrafence/config.json`. The GUI then only needs Enable and Save.
+- `runAppliance` with `"standalone": true` (`cmd/infrafence-agent/appliancestandalone.go`): the API client refuses every request, no heartbeat, push or downloads; the local sync (policy and bundle lists) goes through the same `sync` as the dashboard's, the policy's blocklist into `infrafence_threat`; Learning until a policy applied once; events to syslog and `alert_command`.
+- `bundle import` on FreeBSD uses the appliance's paths (`airgap_paths_freebsd.go`) and installs the agent package of a bundle (`agent_pkg`, built with `bundle build --pkg`) through pkg with a rollback (`appliancepkg.go`). The package needs its release signature (`<file>.sig` from the release, checked with the embedded release key before pkg reads it); repository copies have no `.sig`, so `--pkg` takes the release assets.
+- The release (`edge-assets`, after `edge-site`, only with `PUBLISH_OPNSENSE`) attaches the packages `edge-opnsense` built: `infrafence-agent-<version>-freebsd-<amd64|arm64>.pkg` and `os-infrafence-<version>.pkg`, with `.sha256` and cosign `.sig`, for `bundle build --pkg`.
+- The plugin shows the standalone state, hides the token field and the mode buttons, and `register.php` (and `infrafence-agent register`) refuse to replace a standalone config.
+
 ## Build
 
 `build-pkgs.sh` needs `pkg(8)`, so run it on FreeBSD or OPNsense. CI runs it in a FreeBSD 14 VM.
@@ -99,7 +109,7 @@ Wired in `release.yml` (job `edge-opnsense`), off until the repository variable 
 2. On a tag, the job builds `infrafence-agent-freebsd-{amd64,arm64}`, the packages and the signed repository in a FreeBSD VM, and publishes `opnsense/` to `pkg.infrafence.com`; after it succeeded, `edge-site` publishes the key and `opnsense-install.sh` (with `PUBLISH_ROUTERS` off: no router key, feed or installer on the site), `edge-assets` attaches `opnsense-install.sh` to the release.
 3. Turn on the dashboard's "Add server → OPNsense" tab (see the dashboard contract).
 4. Both `FreeBSD:14:*` (26.1) and `FreeBSD:15:*` (26.7) are published; `make-repo.sh` writes both majors. Watch the roadmap for FreeBSD 16.
-5. The plugin version (`build-pkgs.sh -p`, default 0.1) must go up when the plugin changes, or firewalls will not upgrade it.
+5. The plugin version (`build-pkgs.sh -p`, default 0.2, and `PLUGIN_VERSION` in `plugin/Makefile`) must go up when the plugin changes, or firewalls will not upgrade it. 0.2 (agent 1.0.55): standalone (air-gapped) status, no registration over a standalone config.
 
 ## Tests
 

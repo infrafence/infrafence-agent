@@ -15,6 +15,47 @@ report a peer's ban to; it is kept with the agent's own bans, follows the
 policy's `mode` and `allowlist`, and nothing is banned before a policy has
 applied.
 
+## Licence
+
+The mesh is an **Enterprise** feature. From the agent after 1.0.54 it starts
+only with an offline licence installed on that server
+(`/etc/infrafence/license.json`, see
+[airgapped.md](airgapped.md#offline-licence)), signed with InfraFence's
+licence key built into the agent, whose `features` include `mesh` (or
+`enterprise`, which grants every feature). This applies to standalone
+**and** connected agents alike; a connected agent uses the licence for
+nothing else.
+
+```
+sudo infrafence-agent license install /media/usb/example-defence.lic
+sudo infrafence-agent license show        # "Features: mesh", "Mesh: yes"
+sudo systemctl restart infrafence-agent   # the licence is checked when the agent starts
+```
+
+- **No licence, a broken or forged one, or one without `mesh`:** the mesh
+  does not start (nothing listens), the agent logs why once at the start
+  (`[mesh] NOT started: mesh needs an Enterprise licence with the mesh
+  feature (...)`), and `mesh status` and `status` show it. `status` counts
+  it as a problem only when `mesh.enabled` is true in the config. Everything
+  else (detection, bans, the firewall, the dashboard) works as before.
+- **Only the signature and the feature decide the start, not the dates.**
+  A licence that expires while the mesh runs **never stops it**: bans keep
+  being shared and received, because protection never stops for a licence.
+  `mesh status` and `status` show a warning (a problem in `status`, exit 1),
+  and the journal has one `[mesh] WARNING: mesh licence ... expired on ...`
+  line at once and then once a day until a new licence is installed. The
+  same holds after a restart with an expired licence: the mesh **starts**,
+  with that warning. Renew the licence; the warning goes within an hour of
+  installing the new one, with no restart.
+- **Expiring within 30 days:** a warning in `mesh status` and on the `Mesh:`
+  line of `status` (not a problem), logged once a day.
+- **A licence removed, or replaced by one without `mesh`, while the mesh
+  runs:** the mesh keeps running (reported as a problem, logged once a day),
+  but does not start at the next restart.
+- The licence's `servers` count is not enforced by the agent (each server
+  checks its own licence, with no network): it is the number of servers the
+  licence covers under the contract.
+
 ## How it works
 
 - Each agent keeps a TCP connection to every peer listed in its config and
@@ -92,6 +133,9 @@ ranges (only single IPv4/IPv6 addresses).
   sent) in any peer's name, within the limits and protections below.
 
 ## Setup
+
+0. **Install the licence** with the `mesh` feature on every peer (see
+   [Licence](#licence)).
 
 1. **Create the key** on one server, as root:
 
@@ -216,6 +260,9 @@ the server that sees the request, so it never bans them in the first place.
 
 | Symptom (`mesh status`, journal) | Cause and fix |
 |---|---|
+| `Mesh: NOT running: mesh needs an Enterprise licence with the mesh feature (no licence installed)` | Install the licence (`infrafence-agent license install <file>`) and restart the agent. |
+| `Mesh: NOT running: mesh needs an Enterprise licence with the mesh feature: licence L-7 ... does not include it` | The licence has no `mesh` (or `enterprise`) feature: ask InfraFence for one that does. |
+| `WARNING: mesh licence L-7: expired on ...: the mesh keeps sharing bans; renew it` | The licence expired; the mesh is still running. Install the renewed licence (no restart needed). |
 | `Mesh: NOT running: mesh.key_file: ... has mode 0644` | `chmod 600` the key file, `chown root:root`, restart the agent. |
 | `Mesh: NOT running: mesh: listen :27946: address already in use` | Another program uses the port: set `mesh.listen` to another port, and that port in the peers' `peers`. |
 | `last error: dial tcp ...: connection refused` / `i/o timeout` | The peer's agent is not running, the mesh is off there, or a firewall in between drops TCP 27946. |
@@ -228,9 +275,12 @@ the server that sees the request, so it never bans them in the first place.
 | `answer not authenticated (a different mesh key?)` | The peer's answers do not verify with this key: the keys differ (compare key ids), or something on the network alters the traffic. |
 | A ban lifted in the dashboard comes back on a peer | Each server reports its own copy (reason `mesh:<reason>` on the peers), and the dashboard is the authority for each copy it has: lift the copies on the other servers in the dashboard too. They also end on their own at their expiry (24 hours at most). |
 
-`infrafence-agent status` reports a mesh that is configured but not running,
+`infrafence-agent status` reports a mesh that is configured but not running
+(no licence for it included), an expired or no longer valid mesh licence,
 and peers neither connected nor heard from for 3 minutes, as problems (exit
-status 1).
+status 1). `status --json` / `mesh status --json` carry the licence warning
+as `licence_warning` (and `licence_problem: true` when it counts as a
+problem).
 
 The mesh keeps no state of its own on disk: after a restart the bans taken
 from peers stay in force until they expire (they are part of the saved
