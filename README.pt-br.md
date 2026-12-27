@@ -425,7 +425,7 @@ bash scripts/firewall-integration.sh   # real firewall tests in Docker
 
 ## Licença
 
-O agente é source-available sob a [Business Source License 1.1](LICENSE) (licenciante: ComCart S.r.l.). O uso em produção é gratuito em qualquer número de servidores, inclusive nos dos seus clientes, desde que você não o use para criar um produto concorrente. Quatro anos após cada versão, ela passa a estar disponível sob a licença Apache 2.0.
+O agente é source-available sob a [Business Source License 1.1](LICENSE) (licenciante: ComCart S.r.l.). O uso em produção com o painel da InfraFence é gratuito em qualquer número de servidores, inclusive nos dos seus clientes, desde que você não o use para criar um produto concorrente. A partir da versão 1.0.56, os recursos Enterprise (operação standalone/offline ou air-gapped, pacotes offline, a malha entre agentes e o gerenciamento por um painel on-premises) exigem, em produção, uma licença comercial emitida pela ComCart S.r.l. com base em um contrato com você; não é permitido remover ou contornar a verificação da licença para usá-los. Avaliação, testes e desenvolvimento continuam gratuitos. Quatro anos após cada versão, ela passa a estar disponível sob a licença Apache 2.0.
 
 <p align="center">
   <a href="https://infrafence.com">infrafence.com</a>
