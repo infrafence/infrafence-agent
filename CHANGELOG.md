@@ -2,7 +2,7 @@
 
 All notable changes to the InfraFence Agent.
 
-## Unreleased
+## v1.0.57
 
 - **Second licence key.** The agent also trusts the "InfraFence online licence key 2026" (key id `988e56c3f2e7076d`), which signs the licences InfraFence issues from its admin area; the offline licence key stays trusted. Licences signed with either key are accepted for the mesh and air-gapped features alike; bundle keys are unchanged.
 
