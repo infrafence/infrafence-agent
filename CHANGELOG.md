@@ -2,6 +2,10 @@
 
 All notable changes to the InfraFence Agent.
 
+## Unreleased
+
+- **Second licence key.** The agent also trusts the "InfraFence online licence key 2026" (key id `988e56c3f2e7076d`), which signs the licences InfraFence issues from its admin area; the offline licence key stays trusted. Licences signed with either key are accepted for the mesh and air-gapped features alike; bundle keys are unchanged.
+
 ## v1.0.55
 
 - **The peer mesh needs an Enterprise licence.** The mesh starts only with an installed offline licence (`/etc/infrafence/license.json`, signed with the built-in licence key) whose features include `mesh` (or `enterprise`, all features), on standalone and connected agents alike; connected agents still ignore the licence for everything else. Without one the mesh does not start, the reason is logged once and shown in `mesh status` and `status` (a problem only when `mesh.enabled` is set). Only the signature and the feature gate the start: a licence that expires while the mesh runs, or had expired at a restart, never stops it (bans keep being shared and received); `status` and `mesh status` show a warning (`licence_warning` in the JSON) and the journal has one line a day until it is renewed, which takes effect within an hour without a restart. A licence expiring within 30 days is shown with a warning. Docs: [peer mesh, Licence](https://infrafence.com/docs/peer-ban-sharing).
