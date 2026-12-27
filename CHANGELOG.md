@@ -2,6 +2,10 @@
 
 All notable changes to the InfraFence Agent.
 
+## v1.0.56
+
+- **Licence terms for the Enterprise features.** From this version the [licence](LICENSE) (BSL 1.1) says that production use of the Enterprise features (standalone/offline or air-gapped operation, offline bundles, the peer mesh, management by an on-premises or third-party dashboard) needs a commercial licence issued by ComCart S.r.l. under an agreement with it, that only ComCart issues such licences, and that removing or bypassing the licence check to use them is not permitted; evaluation, testing and development stay free. Production use with the InfraFence dashboard is unchanged. The licence is governed by Italian law (courts of Forlì). Earlier versions keep the terms they were released with. No code changes.
+
 ## v1.0.55
 
 - **The peer mesh needs an Enterprise licence.** The mesh starts only with an installed offline licence (`/etc/infrafence/license.json`, signed with the built-in licence key) whose features include `mesh` (or `enterprise`, all features), on standalone and connected agents alike; connected agents still ignore the licence for everything else. Without one the mesh does not start, the reason is logged once and shown in `mesh status` and `status` (a problem only when `mesh.enabled` is set). Only the signature and the feature gate the start: a licence that expires while the mesh runs, or had expired at a restart, never stops it (bans keep being shared and received); `status` and `mesh status` show a warning (`licence_warning` in the JSON) and the journal has one line a day until it is renewed, which takes effect within an hour without a restart. A licence expiring within 30 days is shown with a warning. Docs: [peer mesh, Licence](https://infrafence.com/docs/peer-ban-sharing).
