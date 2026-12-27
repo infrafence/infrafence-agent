@@ -7,10 +7,17 @@ Licensor:             ComCart S.r.l.
 
 Licensed Work:        InfraFence Agent, version 1.0.10 or later.
                       The Licensed Work is (c) 2026 ComCart S.r.l.
+                      Version 1.0.56 and every later version (first released
+                      on 27 December 2026) are licensed under the Additional Use
+                      Grant below including its paragraphs on Enterprise
+                      Features; each earlier version keeps the terms it was
+                      released with.
 
 Additional Use Grant: You may make production use of the Licensed Work, free of
                       charge, on any number of servers, provided that You do not
-                      use it to offer a Competing Product.
+                      use it to offer a Competing Product and that any use of
+                      Enterprise Features complies with the paragraphs on
+                      Enterprise Features below.
 
                       A "Competing Product" is a product or service offered to
                       third parties (paid or free) that provides server security,
@@ -31,10 +38,52 @@ Additional Use Grant: You may make production use of the Licensed Work, free of
                       service to manage it. Your organization includes all of
                       Your affiliates under common control.
 
+                      "Enterprise Features" are the functions of the Licensed Work
+                      that run without the Licensor's hosted service or that are
+                      reserved to the Licensor's Enterprise offering, namely:
+                      (a) standalone, offline or air-gapped operation, in which
+                      the Licensed Work runs without connecting to the Licensor's
+                      hosted service; (b) the import of offline bundles of lists,
+                      signatures, rules, databases or software; (c) the direct
+                      sharing of bans or other security data between instances of
+                      the Licensed Work ("peer mesh"); and (d) management of the
+                      Licensed Work by a dashboard or management service installed
+                      on premises or operated by anyone other than the Licensor.
+
+                      Production use of Enterprise Features is permitted only
+                      under a valid commercial licence issued by the Licensor to
+                      You under a written agreement between You and the Licensor,
+                      and within its terms (including the number of servers, the
+                      features and the period it covers). One agreement may cover
+                      every kind of commercial licence. Only the Licensor issues
+                      commercial licences: resellers, integrators and other third
+                      parties may not grant, issue or transfer them. The signed
+                      licence file the Licensor issues is evidence of such a
+                      licence; it does not replace the agreement it belongs to.
+
+                      You may not remove, disable, bypass or alter the licence
+                      verification of the Licensed Work, or use a modified or
+                      derivative version in which it has been removed, disabled,
+                      bypassed or altered, in order to make production use of
+                      Enterprise Features without such a licence. Signing
+                      licences or bundles with keys other than the Licensor's, or
+                      adding such keys to the Licensed Work, for that purpose is
+                      likewise not permitted.
+
+                      Non-production use of Enterprise Features (evaluation,
+                      testing, development and security research) is permitted
+                      without a commercial licence, as for the rest of the
+                      Licensed Work.
+
 Change Date:          Four years from the date each version of the Licensed Work
                       is first publicly released.
 
 Change License:       Apache License, Version 2.0
+
+Governing Law:        This License is governed by the laws of Italy. The courts
+                      of Forlì, Italy, have exclusive jurisdiction over any
+                      dispute arising from it, to the extent permitted by
+                      mandatory law.
 
 For information about alternative licensing arrangements for the Licensed
 Work, please contact info@infrafence.com.
