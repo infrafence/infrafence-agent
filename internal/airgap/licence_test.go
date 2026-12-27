@@ -145,8 +145,9 @@ func TestBuiltinKeysParse(t *testing.T) {
 // never a test key (the release workflow checks keys.go as well).
 func TestBuiltinKeysReal(t *testing.T) {
 	want := map[string]string{
-		"InfraFence bundle key 2026":  "DAk5xRYf/Iq6g/YpiLxAlTlcsmtl8eqdRrmrduRADoc=",
-		"InfraFence licence key 2026": "7bQQwPsTBAsLn2icpiMJYsmMcvgF7X9WrvlSPuZFzdQ=",
+		"InfraFence bundle key 2026":         "DAk5xRYf/Iq6g/YpiLxAlTlcsmtl8eqdRrmrduRADoc=",
+		"InfraFence licence key 2026":        "7bQQwPsTBAsLn2icpiMJYsmMcvgF7X9WrvlSPuZFzdQ=",
+		"InfraFence online licence key 2026": "Q3HgWNcLAuubxy2loT5gRFLI+i+PyHe7DIWM2PWhEFc=",
 	}
 	all := append(append([]builtinKey{}, builtinBundleKeys...), builtinLicenceKeys...)
 	if len(all) != len(want) {

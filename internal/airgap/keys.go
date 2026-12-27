@@ -21,6 +21,9 @@ var (
 	}
 	builtinLicenceKeys = []builtinKey{
 		{Name: "InfraFence licence key 2026", PublicKey: "7bQQwPsTBAsLn2icpiMJYsmMcvgF7X9WrvlSPuZFzdQ="},
+		// Signs the licences issued from the InfraFence admin area (each
+		// signature needs its own authenticator code); the key above stays offline.
+		{Name: "InfraFence online licence key 2026", PublicKey: "Q3HgWNcLAuubxy2loT5gRFLI+i+PyHe7DIWM2PWhEFc="},
 	}
 )
 

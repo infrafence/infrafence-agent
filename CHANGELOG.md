@@ -2,9 +2,13 @@
 
 All notable changes to the InfraFence Agent.
 
+## v1.0.57
+
+- **Second licence key.** The agent also trusts the "InfraFence online licence key 2026" (key id `988e56c3f2e7076d`), which signs the licences InfraFence issues from its admin area; the offline licence key stays trusted. Licences signed with either key are accepted for the mesh and air-gapped features alike; bundle keys are unchanged.
+
 ## v1.0.56
 
-- **Licence terms for the Enterprise features.** From this version the [licence](LICENSE) (BSL 1.1) says that production use of the Enterprise features (standalone/offline or air-gapped operation, offline bundles, the peer mesh, management by an on-premises or third-party dashboard) needs a commercial licence issued by ComCart S.r.l. under an agreement with it, that only ComCart issues such licences, and that removing or bypassing the licence check to use them is not permitted; evaluation, testing and development stay free. Production use with the InfraFence dashboard is unchanged. The licence is governed by Italian law (courts of Forlì). Earlier versions keep the terms they were released with. No code changes.
+- **Licence terms for the Enterprise features.** From this version the [licence](https://github.com/infrafence/infrafence-agent/blob/main/LICENSE) (BSL 1.1) says that production use of the Enterprise features (standalone/offline or air-gapped operation, offline bundles, the peer mesh, management by an on-premises or third-party dashboard) needs a commercial licence issued by ComCart S.r.l. under an agreement with it, that only ComCart issues such licences, and that removing or bypassing the licence check to use them is not permitted; evaluation, testing and development stay free. Production use with the InfraFence dashboard is unchanged. The licence is governed by Italian law (courts of Forlì). Earlier versions keep the terms they were released with. No code changes.
 
 ## v1.0.55
 
