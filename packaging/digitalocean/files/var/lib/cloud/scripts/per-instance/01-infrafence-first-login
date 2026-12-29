@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# First boot of a new Droplet: run the InfraFence setup at root's first login. When the token
+# was given as user data (`infrafence-setup --token <TOKEN>`), the agent is already running and
+# the first-login script only says so.
+set -e
+if ! grep -q "/opt/infrafence/first-login.sh" /root/.bashrc 2>/dev/null; then
+  echo "/opt/infrafence/first-login.sh" >> /root/.bashrc
+fi

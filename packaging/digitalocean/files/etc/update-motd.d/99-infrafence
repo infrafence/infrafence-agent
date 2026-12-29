@@ -1,0 +1,23 @@
+#!/bin/sh
+# Message of the day of the InfraFence 1-Click Droplet.
+if systemctl is-active --quiet infrafence-agent 2>/dev/null; then
+  state="InfraFence is protecting this Droplet. Dashboard: https://infrafence.com/servers"
+else
+  state="InfraFence is not connected yet. Run: infrafence-setup"
+fi
+cat <<TEXT
+
+********************************************************************************
+InfraFence: security for this Droplet, managed from one dashboard.
+
+$state
+
+ - Install token: https://infrafence.com > Servers > Add server
+ - Documentation: https://infrafence.com/docs
+ - Support:       https://infrafence.com/contact
+
+The firewall (ufw) allows SSH only. To open a web server: ufw allow 'Nginx Full'
+or ufw allow 80,443/tcp. InfraFence works alongside ufw.
+********************************************************************************
+
+TEXT
