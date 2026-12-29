@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# InfraFence 1-Click Droplet: connects this Droplet to the InfraFence dashboard.
+# Usage: infrafence-setup [--token <INSTALL_TOKEN>]
+# Without --token it asks for one. Get it in the dashboard: Servers > Add server.
+# It runs the official installer, which checks the download's SHA-256 checksum and runs a
+# read-only preflight check before it changes anything. An install token is valid for one
+# hour and for one server.
+set -euo pipefail
+
+INSTALLER_URL="https://github.com/infrafence/infrafence-agent/releases/latest/download/install.sh"
+TOKEN=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --token)
+      TOKEN="${2:-}"
+      shift 2
+      ;;
+    -h | --help)
+      sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run as root: sudo infrafence-setup" >&2
+  exit 1
+fi
+
+# One setup at a time (user data at first boot and a login can overlap).
+exec 9>/run/infrafence-setup.lock
+if ! flock -n 9; then
+  echo "InfraFence setup is already running (from the Droplet's user data?). Check again in a minute."
+  exit 0
+fi
+
+if systemctl is-active --quiet infrafence-agent 2>/dev/null; then
+  echo "InfraFence is already running on this Droplet. Manage it from https://infrafence.com/servers"
+  exit 0
+fi
+
+if [[ -z "$TOKEN" ]]; then
+  echo
+  echo "Connect this Droplet to InfraFence"
+  echo "  1. Sign in or create a free account (14-day trial, no card): https://infrafence.com/auth"
+  echo "  2. Open Servers > Add server and copy the install token (valid for one hour)."
+  echo
+  read -r -s -p "Paste your install token (or press Enter to skip): " TOKEN
+  echo
+fi
+
+if [[ -z "$TOKEN" ]]; then
+  echo "Skipped. Run 'infrafence-setup' whenever you are ready."
+  exit 0
+fi
+
+# Tokens are plain characters; refuse anything else rather than pass it to a shell.
+if [[ ! "$TOKEN" =~ ^[A-Za-z0-9_.-]{16,256}$ ]]; then
+  echo "That does not look like an install token. Copy it again from Servers > Add server." >&2
+  exit 1
+fi
+
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+curl -fsSL "$INSTALLER_URL" -o "$tmp"
+bash "$tmp" --token "$TOKEN"
