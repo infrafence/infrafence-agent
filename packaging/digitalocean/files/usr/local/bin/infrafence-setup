@@ -13,7 +13,11 @@ TOKEN=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --token)
-      TOKEN="${2:-}"
+      if [[ -z "${2:-}" ]]; then
+        echo "--token needs a value: copy it from Servers > Add server." >&2
+        exit 2
+      fi
+      TOKEN="$2"
       shift 2
       ;;
     -h | --help)
