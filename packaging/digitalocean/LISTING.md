@@ -55,8 +55,8 @@ software.
 2. In the dashboard open **Servers > Add server** and copy the install token.
 3. Log in to your Droplet as root: `ssh root@your_droplet_ip`
 4. At the first login the Droplet asks for the token: paste it. InfraFence downloads the current
-   release, checks its checksum, runs a read-only preflight check and starts protecting the
-   Droplet. You can also run it later with `infrafence-setup`. A token is valid for one hour and
+   release, checks its checksum and signature, runs a read-only preflight check and starts
+   protecting the Droplet. You can also run it later with `infrafence-setup`. A token is valid for one hour and
    for one server.
 5. Your Droplet appears in the dashboard within a minute.
 
@@ -95,5 +95,9 @@ Release notes: https://github.com/infrafence/infrafence-agent/blob/main/CHANGELO
 ## Media
 
 - Logo: `assets/infrafence-icon-512.png` (512x512, transparent) and `assets/infrafence-logo.png`
-- Screenshots: dashboard overview, a server's security console, the attack map (take them from a
-  demo organization, no customer data).
+- Screenshots (`assets/screenshots/`, 2880x1800, from a demo organization: made-up servers and
+  documentation addresses, no customer data), with their captions:
+  1. `1-overview-attack-map.png`: Every server, the attacks of the last 24 hours and where they came from.
+  2. `2-server-detections.png`: One server's detections by category, hour by hour.
+  3. `3-server-security-score.png`: A security score for each server, with the fixes that raise it most.
+  4. `4-servers-and-bans.png`: All servers and every banned address in one place.

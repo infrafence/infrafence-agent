@@ -2,8 +2,8 @@
 # InfraFence 1-Click Droplet: connects this Droplet to the InfraFence dashboard.
 # Usage: infrafence-setup [--token <INSTALL_TOKEN>]
 # Without --token it asks for one. Get it in the dashboard: Servers > Add server.
-# It runs the official installer, which checks the download's SHA-256 checksum and runs a
-# read-only preflight check before it changes anything. An install token is valid for one
+# It runs the official installer, which checks the download's checksum and signature and
+# runs a read-only preflight check before it changes anything. An install token is valid for one
 # hour and for one server.
 set -euo pipefail
 
@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h | --help)
-      sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
