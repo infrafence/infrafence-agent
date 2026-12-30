@@ -2,7 +2,7 @@
 
 The image a new Droplet starts from: Ubuntu 24.04 LTS, updated, ufw allowing SSH only, and the
 InfraFence setup waiting at root's first login. The agent itself is downloaded at setup by the
-official installer (SHA-256 checked), so a Droplet always gets the current release.
+official installer (checksum and signature checked), so a Droplet always gets the current release.
 
 ## What the image contains
 
