@@ -237,10 +237,10 @@ curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/downlo
 | `--dry-run` | Prüft den Server und zeigt den Plan; ändert nichts. Kein Token nötig |
 | `--no-ipset` | Installiert `ipset` nicht (Sperren funktionieren weiterhin, bis zu 500; Länder-Sperre und Bedrohungslisten benötigen es) |
 | `--fips` | Startet den Agenten im FIPS-140-3-Modus ([FIPS 140-3](#fips-140-3)); bleibt bei erneuten Ausführungen und Updates erhalten, `--no-fips` schaltet ihn ab |
-| `--skip-checksum` | **Unsicher.** Installiert auch dann, wenn die Prüfsumme des Releases nicht heruntergeladen werden kann (die Binärdatei wird nicht geprüft). Nur für ein Netz, das die Datei `.sha256` und sonst nichts blockiert |
+| `--skip-checksum` | **Unsicher.** Installiert auch dann, wenn Prüfsumme oder Signatur des Releases nicht heruntergeladen werden können (die Binärdatei wird gar nicht geprüft). Nur für ein Netz, das die Dateien `.sha256` und `.sig` und sonst nichts blockiert |
 | `--uninstall` | Entfernt den Agenten und alles, was er hinzugefügt hat |
 
-Der Agent wird nur von GitHub Releases heruntergeladen, und der Installer bricht ab, wenn die Prüfsumme des Release fehlt oder nicht passt. Das Let's-Encrypt-Stammzertifikat, das er eventuell braucht (ISRG Root X1), ist mit festgelegtem Fingerabdruck im Skript enthalten, statt heruntergeladen zu werden. [Was der Installer macht](https://infrafence.com/de/dokumentation/was-der-installer-macht)
+Der Agent wird nur von GitHub Releases heruntergeladen, und der Installer bricht ab, wenn die Prüfsumme oder die Signatur des Release fehlt oder nicht passt. Das Let's-Encrypt-Stammzertifikat, das er eventuell braucht (ISRG Root X1), ist mit festgelegtem Fingerabdruck im Skript enthalten, statt heruntergeladen zu werden. [Was der Installer macht](https://infrafence.com/de/dokumentation/was-der-installer-macht)
 
 **Voraussetzungen:** x86-64 oder ARM64, root-Zugriff, `iptables`; systemd, upstart oder sysvinit. Der Installer nutzt `apt`, `dnf` oder `yum` für fehlende Abhängigkeiten und installiert `ipset` nur, wenn die Serverprüfung dies als sicher einstuft.
 
