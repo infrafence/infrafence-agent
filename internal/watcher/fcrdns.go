@@ -118,31 +118,31 @@ var knownBotDomains = map[string][]string{
 	"google-mediabot":  {".googlebot.com", ".google.com"},
 	"google-feedfetch": {".google.com"},
 	// Bing
-	"bingbot":         {".search.msn.com"},
-	"msnbot":          {".search.msn.com"},
-	"bingpreview":     {".search.msn.com"},
+	"bingbot":     {".search.msn.com"},
+	"msnbot":      {".search.msn.com"},
+	"bingpreview": {".search.msn.com"},
 	// Yahoo / Oath
-	"yahoo-slurp":     {".crawl.yahoo.net"},
+	"yahoo-slurp": {".crawl.yahoo.net"},
 	// Yandex
-	"yandexbot":       {".yandex.ru", ".yandex.net", ".yandex.com"},
+	"yandexbot": {".yandex.ru", ".yandex.net", ".yandex.com"},
 	// Baidu
-	"baiduspider":     {".baidu.com", ".baidu.jp"},
+	"baiduspider": {".baidu.com", ".baidu.jp"},
 	// Apple
-	"applebot":        {".applebot.apple.com"},
+	"applebot": {".applebot.apple.com"},
 	// DuckDuckGo
-	"duckduckbot":     {".duckduckgo.com"},
+	"duckduckbot": {".duckduckgo.com"},
 	// Facebook
-	"facebookbot":     {".facebook.com", ".fbsv.net"},
+	"facebookbot": {".facebook.com", ".fbsv.net"},
 	// LinkedIn
-	"linkedinbot":     {".linkedin.com"},
+	"linkedinbot": {".linkedin.com"},
 	// Twitter
-	"twitterbot":      {".twttr.com"},
+	"twitterbot": {".twttr.com"},
 	// Pinterest
-	"pinterestbot":    {".pinterest.com"},
+	"pinterestbot": {".pinterest.com"},
 	// Ahrefs
-	"ahrefsbot":       {".ahrefs.com"},
+	"ahrefsbot": {".ahrefs.com"},
 	// SEMrush
-	"semrushbot":      {".semrush.com"},
+	"semrushbot": {".semrush.com"},
 }
 
 // searchEngineSlugs are the search engine crawlers a "block" bot rule never
@@ -160,7 +160,9 @@ const fcrdnsTimeout = 5 * time.Second
 // Replaced in tests.
 var (
 	lookupAddr = func(ctx context.Context, ip string) ([]string, error) { return net.DefaultResolver.LookupAddr(ctx, ip) }
-	lookupHost = func(ctx context.Context, host string) ([]string, error) { return net.DefaultResolver.LookupHost(ctx, host) }
+	lookupHost = func(ctx context.Context, host string) ([]string, error) {
+		return net.DefaultResolver.LookupHost(ctx, host)
+	}
 )
 
 // verifyFcrdns performs Forward-Confirmed reverse DNS verification.
@@ -336,16 +338,16 @@ func (w *WebWatcher) withBotVerdict(ip, slug string, fn func(fcrdnsVerdict, stri
 	if !w.fcrdns.begin(key) {
 		return
 	}
-	noBan := w.noBanLine
+	noBan, noPeer := w.noBanLine, w.noPeerLine
 	go func() {
 		defer w.fcrdns.end(key)
 		v, h := w.botVerdict(ip, slug)
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		// As for the line that asked (an Untrusted log's bans nothing).
-		prev := w.noBanLine
-		w.noBanLine = noBan
-		defer func() { w.noBanLine = prev }()
+		prev, prevPeer := w.noBanLine, w.noPeerLine
+		w.noBanLine, w.noPeerLine = noBan, noPeer
+		defer func() { w.noBanLine, w.noPeerLine = prev, prevPeer }()
 		fn(v, h)
 	}()
 }
