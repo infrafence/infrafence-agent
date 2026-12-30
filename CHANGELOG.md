@@ -2,6 +2,10 @@
 
 All notable changes to the InfraFence Agent.
 
+## Unreleased
+
+- **The installer checks the release signature.** Besides the SHA-256 checksum, `install.sh` now verifies the downloaded agent against its release signature (`<binary>.sig`) with InfraFence's release key (the key of `cosign.pub`, already used by the recovery script and by agent updates), so a binary not signed by InfraFence is never installed, even if the checksum next to it was replaced too. `openssl` is installed first when missing; if the signature can't be downloaded or doesn't match, nothing is installed. A dry run on a server without `openssl` skips the host scan instead of running a binary it can't verify. A binary copied in with `--binary` is checked against its `.sig` when the file is next to it. `--skip-checksum` (unsafe) skips both checks.
+
 ## v1.0.57
 
 - **Second licence key.** The agent also trusts the "InfraFence online licence key 2026" (key id `988e56c3f2e7076d`), which signs the licences InfraFence issues from its admin area; the offline licence key stays trusted. Licences signed with either key are accepted for the mesh and air-gapped features alike; bundle keys are unchanged.

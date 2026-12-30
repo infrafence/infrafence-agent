@@ -34,8 +34,15 @@ if ! ip netns exec cl timeout 3 bash -c '</dev/tcp/203.0.113.1/22' 2>/dev/null; 
 fi
 
 # ── mock dashboard ──
-/distro/mockapi -binary /distro/agent >/tmp/mockapi.log 2>&1 &
+/distro/mockapi -binary /distro/agent -sig-pub /tmp/inst-key.pub >/tmp/mockapi.log 2>&1 &
 sleep 1
+# The mock signs its test binary with a throwaway key: the runs against it use install.sh with
+# that key in place of InfraFence's release key (its first key; the recovery script's stays).
+key=$(cat /tmp/inst-key.pub)
+awk -v key="$key" '
+  /^-----BEGIN PUBLIC KEY-----$/ && !done { print key; skip=1; next }
+  skip && /^-----END PUBLIC KEY-----$/ { skip=0; done=1; next }
+  !skip { print }' /distro/install.sh >/tmp/install-test.sh
 
 # ── dry run: no token needed, nothing changed, and the release download from
 # GitHub works (on RHEL-family hosts the dry run once replaced curl's CAs
@@ -75,7 +82,7 @@ if command -v openssl >/dev/null; then
   fi
 fi
 # A failed download stops with the troubleshooting link and tries no mirror.
-RELEASE_BASE=http://127.0.0.1:9/releases bash /distro/install.sh --dry-run >/tmp/dryrun-fail.log 2>&1
+RELEASE_BASE=http://127.0.0.1:9/releases bash /tmp/install-test.sh --dry-run >/tmp/dryrun-fail.log 2>&1
 rc=$?
 if [ $rc -ne 1 ] || ! grep -q "infrafence.com/docs/troubleshooting" /tmp/dryrun-fail.log \
    || grep -q "infrafence.com/downloads" /tmp/dryrun-fail.log; then
@@ -86,7 +93,7 @@ fi
 tmps=$(find /tmp -mindepth 1 -maxdepth 1 | wc -l)
 for mode in missing bad; do
   curl -s "http://127.0.0.1:8080/checksum?mode=$mode" >/dev/null
-  RELEASE_BASE=http://127.0.0.1:8080/releases bash /distro/install.sh --dry-run >/tmp/dryrun-sum.log 2>&1
+  RELEASE_BASE=http://127.0.0.1:8080/releases bash /tmp/install-test.sh --dry-run >/tmp/dryrun-sum.log 2>&1
   rc=$?
   want="Could not download the checksum"; [ $mode = bad ] && want="Checksum mismatch"
   if [ $rc -ne 1 ] || ! grep -q "$want" /tmp/dryrun-sum.log || ! grep -q "docs/troubleshooting" /tmp/dryrun-sum.log \
@@ -95,11 +102,55 @@ for mode in missing bad; do
   fi
   rm -f /tmp/dryrun-sum.log
 done
-if ! RELEASE_BASE=http://127.0.0.1:8080/releases bash /distro/install.sh --dry-run --skip-checksum >/tmp/dryrun-skip.log 2>&1 \
+if ! RELEASE_BASE=http://127.0.0.1:8080/releases bash /tmp/install-test.sh --dry-run --skip-checksum >/tmp/dryrun-skip.log 2>&1 \
    || ! grep -q "NOT verified" /tmp/dryrun-skip.log; then
   R_DRYRUN=fail; log "--skip-checksum:"; tail -10 /tmp/dryrun-skip.log
 fi
 curl -s "http://127.0.0.1:8080/checksum?mode=ok" >/dev/null
+# The release signature is required too. Without openssl a dry run says so and never runs the
+# binary it can't verify; with it, a missing signature stops the installer and the mock's binary, signed with the throwaway key, is
+# refused by install.sh with InfraFence's own key, and nothing is kept.
+if ! command -v openssl >/dev/null; then
+  if ! RELEASE_BASE=http://127.0.0.1:8080/releases bash /tmp/install-test.sh --dry-run >/tmp/dryrun-sig.log 2>&1 \
+     || ! grep -q "host scan is skipped" /tmp/dryrun-sig.log || grep -q "Checking this server" /tmp/dryrun-sig.log; then
+    R_DRYRUN=fail; log "signature without openssl:"; tail -10 /tmp/dryrun-sig.log
+  fi
+else
+tmps=$(find /tmp -mindepth 1 -maxdepth 1 | wc -l)
+curl -s "http://127.0.0.1:8080/checksum?mode=nosig" >/dev/null
+RELEASE_BASE=http://127.0.0.1:8080/releases bash /tmp/install-test.sh --dry-run >/tmp/dryrun-sig.log 2>&1
+rc=$?
+if [ $rc -ne 1 ] || ! grep -q "Could not download the release signature" /tmp/dryrun-sig.log \
+   || [ "$(find /tmp -mindepth 1 -maxdepth 1 | wc -l)" -ne $((tmps + 1)) ]; then
+  R_DRYRUN=fail; log "missing signature: rc=$rc"; tail -10 /tmp/dryrun-sig.log; ls -la /tmp
+fi
+curl -s "http://127.0.0.1:8080/checksum?mode=ok" >/dev/null
+rm -f /tmp/dryrun-sig.log
+RELEASE_BASE=http://127.0.0.1:8080/releases bash /distro/install.sh --dry-run >/tmp/dryrun-sig.log 2>&1
+rc=$?
+if [ $rc -ne 1 ] || ! grep -q "release signature does not match" /tmp/dryrun-sig.log \
+   || [ "$(find /tmp -mindepth 1 -maxdepth 1 | wc -l)" -ne $((tmps + 1)) ]; then
+  R_DRYRUN=fail; log "signature: rc=$rc"; tail -10 /tmp/dryrun-sig.log; ls -la /tmp
+fi
+rm -f /tmp/dryrun-sig.log
+if ! RELEASE_BASE=http://127.0.0.1:8080/releases bash /tmp/install-test.sh --dry-run >/tmp/dryrun-sig.log 2>&1 \
+   || ! grep -q "Release signature verified" /tmp/dryrun-sig.log; then
+  R_DRYRUN=fail; log "signature with the test key:"; tail -10 /tmp/dryrun-sig.log
+fi
+# The same for a binary copied in (--binary) with its .sha256 and .sig next to it.
+mkdir -p /tmp/copied
+for f in "" .sha256 .sig; do curl -s -o "/tmp/copied/agent$f" "http://127.0.0.1:8080/releases/agent$f"; done
+if ! bash /tmp/install-test.sh --standalone --binary /tmp/copied/agent --dry-run >/tmp/dryrun-sig.log 2>&1 \
+   || ! grep -q "Release signature verified" /tmp/dryrun-sig.log; then
+  R_DRYRUN=fail; log "--binary with its signature:"; tail -10 /tmp/dryrun-sig.log
+fi
+if bash /distro/install.sh --standalone --binary /tmp/copied/agent --dry-run >/tmp/dryrun-sig.log 2>&1 \
+   || ! grep -q "release signature does not match" /tmp/dryrun-sig.log; then
+  R_DRYRUN=fail; log "--binary signed with another key:"; tail -10 /tmp/dryrun-sig.log
+fi
+rm -rf /tmp/copied
+fi
+rm -f /tmp/dryrun-sig.log
 EXTRA_RESULT="${EXTRA_RESULT:-} dryrun=${R_DRYRUN}"
 [ "$R_DRYRUN" = ok ] || EXTRA_FAIL=1
 
@@ -109,7 +160,7 @@ R_REPORT=fail
 reports() { curl -s http://127.0.0.1:8080/state | grep -o "{\"token_prefix\":\"$1\"[^}]*}"; }
 curl -s "http://127.0.0.1:8080/checksum?mode=bad" >/dev/null
 INFRAFENCE_SERVER_URL=http://127.0.0.1:8080 RELEASE_BASE=http://127.0.0.1:8080/releases \
-  bash /distro/install.sh --dry-run --token IF-REPORTTEST0001SECRETPART >/tmp/dryrun-report.log 2>&1
+  bash /tmp/install-test.sh --dry-run --token IF-REPORTTEST0001SECRETPART >/tmp/dryrun-report.log 2>&1
 curl -s "http://127.0.0.1:8080/checksum?mode=ok" >/dev/null
 rep_fail=$(reports IF-REPORTTEST000)
 
@@ -119,7 +170,7 @@ loginhist_before
 
 # ── install with the real installer ──
 if INFRAFENCE_SERVER_URL=http://127.0.0.1:8080 RELEASE_BASE=http://127.0.0.1:8080/releases \
-   INFRAFENCE_AGENT_NAME=distro-test bash /distro/install.sh --token distro-test >/tmp/install.log 2>&1; then
+   INFRAFENCE_AGENT_NAME=distro-test bash /tmp/install-test.sh --token distro-test >/tmp/install.log 2>&1; then
   R_INSTALL=ok
 else
   log "install.sh failed:"; tail -20 /tmp/install.log

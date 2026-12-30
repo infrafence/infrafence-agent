@@ -36,8 +36,15 @@ has() { grep -q -- "$2" <<<"$1"; }
 
 mockapi() {
   curl -s -o /dev/null http://127.0.0.1:8080/state && return 0
-  (setsid /distro/mockapi -binary /distro/agent >/tmp/mockapi-boot.log 2>&1 &)
+  (setsid /distro/mockapi -binary /distro/agent -sig-pub /tmp/boot-key.pub >/tmp/mockapi-boot.log 2>&1 &)
   sleep 1
+  # install.sh with the mock's throwaway key in place of the release key (as in inside.sh).
+  local key
+  key=$(cat /tmp/boot-key.pub)
+  awk -v key="$key" '
+    /^-----BEGIN PUBLIC KEY-----$/ && !done { print key; skip=1; next }
+    skip && /^-----END PUBLIC KEY-----$/ { skip=0; done=1; next }
+    !skip { print }' /distro/install.sh >/tmp/install-boot.sh
 }
 
 # Files restored at boot on this host, one per line.
@@ -108,7 +115,7 @@ EOF
   fi
 
   if ! INFRAFENCE_SERVER_URL=http://127.0.0.1:8080 RELEASE_BASE=http://127.0.0.1:8080/releases \
-     INFRAFENCE_AGENT_NAME=distro-boot bash /distro/install.sh --token distro-test >/tmp/boot-install.log 2>&1; then
+     INFRAFENCE_AGENT_NAME=distro-boot bash /tmp/install-boot.sh --token distro-test >/tmp/boot-install.log 2>&1; then
     bf install; tail -20 /tmp/boot-install.log; exit 1
   fi
   [ "$(systemctl is-enabled infrafence-ipsets.service 2>&1)" = enabled ] || bf unit-enabled "$(systemctl is-enabled infrafence-ipsets.service 2>&1)"
