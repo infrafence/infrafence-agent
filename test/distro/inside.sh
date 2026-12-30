@@ -4,6 +4,9 @@
 # another network namespace and checks detection, ban, blocking and a clean
 # uninstall. Prints one RESULT line; exit status 0 only if everything passed.
 set -uo pipefail
+# Docker may start this with another umask (0000 on OrbStack), and the agent refuses a socket in a
+# directory anyone can change.
+umask 022
 # In this file and the ones it sources, output that can be long is captured
 # before grep -q: grep stops at the first match, the writer is then killed by
 # SIGPIPE and, with pipefail, a match counts as none.

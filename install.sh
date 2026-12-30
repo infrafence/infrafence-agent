@@ -1433,7 +1433,8 @@ main() {
     fi
 
     if [[ "$DRY_RUN" == true ]]; then
-        rm -f "$DOWNLOADED_BINARY"
+        # Not verified (no openssl): already deleted.
+        [[ "$DRY_UNVERIFIED" == true ]] || rm -f "$DOWNLOADED_BINARY"
         echo ""
         echo -e "${BOLD}  Dry run — nothing was installed or changed.${NC}"
         echo "  A real run would:"
