@@ -25,12 +25,13 @@ import (
 
 // panelPluginByPanel: where each panel's plugin says its version. The
 // DirectAdmin plugin is installed by DirectAdmin's plugin manager, not as
-// a package: only its VERSION file.
+// a package: only its VERSION file. So is the Plesk extension, by Plesk.
 var panelPluginByPanel = map[string]struct {
 	name, versionFile, pkg string
 }{
 	"cpanel":      {"whm", "/usr/local/share/infrafence-whm/VERSION", "infrafence-whm"},
 	"directadmin": {"directadmin", "/usr/local/directadmin/plugins/infrafence/VERSION", ""},
+	"plesk":       {"plesk", "/usr/local/psa/admin/plib/modules/infrafence/VERSION", ""},
 }
 
 const panelPluginEvery = time.Hour

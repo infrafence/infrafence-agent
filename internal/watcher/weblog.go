@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
@@ -362,12 +363,16 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 			logUntrustedOnce(info.Path)
 		}
 		// The same file under two names (a symlink, /usr/local/apache/logs
-		// and /var/log/apache2 on cPanel) is read once: its requests would
-		// count twice (http_flood).
+		// and /var/log/apache2 on cPanel; a hard link, a site's own logs
+		// directory on Plesk) is read once: its requests would count twice
+		// (http_flood).
 		key := info.Path
 		if !strings.HasPrefix(key, containerLogPrefix) {
 			if r, err := filepath.EvalSymlinks(key); err == nil {
 				key = r
+			}
+			if id := fileID(key); id != "" {
+				key = id
 			}
 		}
 		if !seen[info.Path] && !seen[key] {
@@ -516,8 +521,14 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 // own (a Plesk subscription, a home directory, a vhost root): that user
 // could write lines into them, or put a symlink to any file in their place.
 var userLogGlobs = []string{
-	// Plesk (vhosts/<domain>/logs leads to vhosts/system/<domain>/logs)
+	// Plesk (vhosts/<domain>/logs leads to vhosts/system/<domain>/logs).
+	// Each request is in one of the four: the ones nginx passes to Apache
+	// in access_ssl_log (HTTPS) and access_log, the ones nginx answers
+	// itself in proxy_access_ssl_log and proxy_access_log.
+	"/var/www/vhosts/system/*/logs/access_ssl_log",
 	"/var/www/vhosts/system/*/logs/access_log",
+	"/var/www/vhosts/system/*/logs/proxy_access_ssl_log",
+	"/var/www/vhosts/system/*/logs/proxy_access_log",
 	"/var/www/vhosts/*/logs/access_log",
 	"/var/www/vhosts/*/logs/access.log",
 	// Generic per-domain
@@ -532,7 +543,7 @@ const (
 	// maxUserLogs bounds the logs taken from userLogGlobs, and
 	// maxUserLogsPerDir those from one directory: a user can create any
 	// number of files matching a glob.
-	maxUserLogs       = 2000
+	maxUserLogs       = 4000
 	maxUserLogsPerDir = 20
 )
 
@@ -579,19 +590,65 @@ func userLogInfos() []LogPathInfo {
 
 // trustedLogPath: the regular file at path, a path without symlinks, and
 // every directory above it are owned by the agent's user and not writable
-// by group or others.
+// by group or others (Plesk's own log directories: pleskLogDir).
 func trustedLogPath(path string) bool {
 	if !trustedLogFile(path) {
 		return false
 	}
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		if !rootOwnedDir(dir) {
+		if !rootOwnedDir(dir) && !pleskLogDir(dir) {
 			return false
 		}
 		if dir == "/" {
 			return true
 		}
 	}
+}
+
+// fileID identifies the file at path by device and inode; "" when it can't
+// be read.
+func fileID(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("inode:%d:%d", st.Dev, st.Ino)
+}
+
+// pleskVhostLogs: where Plesk keeps every site's logs, out of the sites' reach
+// (a variable for the tests).
+var pleskVhostLogs = regexp.MustCompile(`^/var/www/vhosts/system/[^/]+/logs$`)
+
+// pleskAdminUID is the uid of psaadm, the system user Plesk's own panel runs
+// as, or -1 (a variable for the tests).
+var pleskAdminUID = func() int {
+	u, err := user.Lookup("psaadm")
+	if err != nil {
+		return -1
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return -1
+	}
+	return uid
+}
+
+// pleskLogDir: a site's log directory as Plesk makes it, owned by psaadm
+// (0700). Plesk itself administers the server; no site user can write there.
+func pleskLogDir(path string) bool {
+	if !pleskVhostLogs.MatchString(path) {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == pleskAdminUID()
 }
 
 var untrustedLogged sync.Map
@@ -714,6 +771,12 @@ func detectNginxLogInfo() []LogPathInfo {
 	return nginxBlocksToLogPathInfos(parseNginxBlocks(string(out)), nil)
 }
 
+// nginxLogPath is the path of an access_log directive. Plesk writes it
+// between quotes.
+func nginxLogPath(v string) string {
+	return strings.Trim(strings.TrimSuffix(v, ";"), `"'`)
+}
+
 // parseNginxBlocks extracts server-block and http-level access_log entries from nginx -T output.
 // It does NOT check whether paths exist on disk.
 func parseNginxBlocks(output string) []nginxBlock {
@@ -774,7 +837,7 @@ func parseNginxBlocks(output string) []nginxBlock {
 			if strings.HasPrefix(trimmed, "access_log ") {
 				parts := strings.Fields(trimmed)
 				if len(parts) >= 2 {
-					path := strings.TrimSuffix(parts[1], ";")
+					path := nginxLogPath(parts[1])
 					if path != "off" && !strings.HasPrefix(path, "syslog:") && !strings.HasPrefix(path, "|") {
 						current.logPaths = append(current.logPaths, path)
 					}
@@ -789,7 +852,7 @@ func parseNginxBlocks(output string) []nginxBlock {
 			if strings.HasPrefix(trimmed, "access_log ") && globalDepth >= 1 {
 				parts := strings.Fields(trimmed)
 				if len(parts) >= 2 {
-					path := strings.TrimSuffix(parts[1], ";")
+					path := nginxLogPath(parts[1])
 					if path != "off" && !strings.HasPrefix(path, "syslog:") && !strings.HasPrefix(path, "|") {
 						blocks = append(blocks, nginxBlock{logPaths: []string{path}})
 					}

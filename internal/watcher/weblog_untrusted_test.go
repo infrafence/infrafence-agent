@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -156,5 +157,88 @@ func TestUntrustedLogEventBudget(t *testing.T) {
 	}
 	if len(w.attempts) != 1 {
 		t.Errorf("real counters touched: %d", len(w.attempts))
+	}
+}
+
+// Plesk keeps each site's logs in a directory of its own user, psaadm: such
+// a log can ban, but no other owner, mode or place gets the same trust.
+func TestPleskLogDir(t *testing.T) {
+	savedPath, savedUID := pleskVhostLogs, pleskAdminUID
+	t.Cleanup(func() { pleskVhostLogs, pleskAdminUID = savedPath, savedUID })
+	for p, want := range map[string]bool{
+		"/var/www/vhosts/system/example.com/logs":     true,
+		"/var/www/vhosts/example.com/logs":            false,
+		"/var/www/vhosts/system/example.com/logs/old": false,
+		"/var/www/vhosts/system/logs":                 false,
+	} {
+		if pleskVhostLogs.MatchString(p) != want {
+			t.Errorf("%s: %v", p, !want)
+		}
+	}
+	base := t.TempDir()
+	dir := filepath.Join(base, "system", "example.com", "logs")
+	os.MkdirAll(dir, 0o700)
+	pleskVhostLogs = regexp.MustCompile("^" + regexp.QuoteMeta(base) + "/system/[^/]+/logs$")
+	pleskAdminUID = func() int { return os.Geteuid() }
+	if !pleskLogDir(dir) {
+		t.Error("psaadm's log directory is not trusted")
+	}
+	if pleskLogDir(filepath.Dir(dir)) {
+		t.Error("another directory is trusted")
+	}
+	os.Chmod(dir, 0o770)
+	if pleskLogDir(dir) {
+		t.Error("a group-writable directory is trusted")
+	}
+	os.Chmod(dir, 0o700)
+	for _, uid := range []int{os.Geteuid() + 1, -1} {
+		pleskAdminUID = func() int { return uid }
+		if pleskLogDir(dir) {
+			t.Errorf("trusted with psaadm = %d", uid)
+		}
+	}
+}
+
+// Plesk's nginx configuration quotes the log paths, and a site's own logs
+// directory holds hard links to the same files: each is read once.
+func TestPleskNginxLogs(t *testing.T) {
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	ssl, plain, link := filepath.Join(dir, "proxy_access_ssl_log"), filepath.Join(dir, "proxy_access_log"), filepath.Join(dir, "hardlink_log")
+	os.WriteFile(ssl, nil, 0o644)
+	os.WriteFile(plain, nil, 0o644)
+	if err := os.Link(ssl, link); err != nil {
+		t.Fatal(err)
+	}
+	saved := nginxDump
+	t.Cleanup(func() { nginxDump = saved; SetCustomLogPaths(nil) })
+	nginxDump = func() ([]byte, error) {
+		return []byte(`http {
+server {
+	server_name "example.com";
+	access_log "` + ssl + `";
+	location / {
+		access_log off;
+	}
+}
+server {
+	server_name "example.com";
+	access_log '` + plain + `' combined;
+}
+}
+`), nil
+	}
+	SetCustomLogPaths([]string{link})
+	infos, domains := DetectWebLogInfo()
+	n := 0
+	for _, i := range infos {
+		if strings.HasPrefix(i.Path, dir) {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Errorf("%d logs, want the HTTPS one once and the HTTP one: %+v", n, infos)
+	}
+	if d := domains[plain]; len(d) != 1 || d[0] != "example.com" {
+		t.Errorf("domains %v", domains)
 	}
 }

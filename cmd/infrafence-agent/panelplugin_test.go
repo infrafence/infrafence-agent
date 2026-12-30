@@ -61,7 +61,7 @@ func TestDetectPanelPlugin(t *testing.T) {
 		t.Errorf("symlink followed: %+v", p)
 	}
 	// Other panels have no plugin version yet.
-	for _, id := range []string{"plesk", ""} {
+	for _, id := range []string{"cloudpanel", ""} {
 		if p := detectPanelPlugin(id); p != nil {
 			t.Errorf("%s: %+v", id, p)
 		}
@@ -112,6 +112,26 @@ func TestDetectPanelPluginDirectAdmin(t *testing.T) {
 	}
 }
 
+// The Plesk extension's VERSION file is where Plesk puts the extension's
+// plib directory.
+func TestDetectPanelPluginPlesk(t *testing.T) {
+	saved := panelPluginByPanel["plesk"]
+	p := saved
+	if p.name != "plesk" || p.versionFile != "/usr/local/psa/admin/plib/modules/infrafence/VERSION" || p.pkg != "" {
+		t.Fatalf("plesk extension: %+v", p)
+	}
+	p.versionFile = filepath.Join(t.TempDir(), "VERSION")
+	panelPluginByPanel["plesk"] = p
+	t.Cleanup(func() { panelPluginByPanel["plesk"] = saved })
+	if v := detectPanelPlugin("plesk"); v != nil {
+		t.Errorf("not installed: %+v", v)
+	}
+	os.WriteFile(p.versionFile, []byte("1.0.0\n"), 0o644)
+	if v := detectPanelPlugin("plesk"); v == nil || *v != (api.PanelPlugin{Panel: "plesk", Version: "1.0.0"}) {
+		t.Errorf("VERSION file: %+v", v)
+	}
+}
+
 func TestDetectPanelPluginFromPackage(t *testing.T) {
 	withPluginFiles(t, "1.0.3")
 	if p := detectPanelPlugin("cpanel"); p == nil || p.Version != "1.0.3" {
@@ -142,8 +162,8 @@ func TestPanelPluginCachedHourly(t *testing.T) {
 		t.Fatalf("after an hour: %+v (%d)", p, n)
 	}
 	// Not a panel with a plugin: nothing is read.
-	if p := panelPlugin("plesk"); p != nil || n != 2 {
-		t.Fatalf("plesk: %+v (%d)", p, n)
+	if p := panelPlugin("cloudpanel"); p != nil || n != 2 {
+		t.Fatalf("cloudpanel: %+v (%d)", p, n)
 	}
 	// The caller's copy can't change the cache.
 	panelPlugin("cpanel").Version = "x"
@@ -234,8 +254,22 @@ func TestPanelStatusPluginVersions(t *testing.T) {
 	if r := handlePanel(panel.Request{Command: "status"}); r["plugin_installed"] != "1.0.0" || r["plugin_latest"] != "1.0.1" {
 		t.Errorf("directadmin: %v %v", r["plugin_installed"], r["plugin_latest"])
 	}
-	// Plesk: no plugin version yet, both null but present.
+	// Plesk: its own extension.
 	panelInfo.panelID = "plesk"
+	panelPluginDetect = func(id string) *api.PanelPlugin {
+		if id != "plesk" {
+			return nil
+		}
+		return &api.PanelPlugin{Panel: "plesk", Version: "1.0.0"}
+	}
+	resetPanelPluginCache()
+	panelNoteSync(&api.SyncResponse{PanelPluginLatest: []byte(`{"plesk":"1.0.1"}`)})
+	if r := handlePanel(panel.Request{Command: "status"}); r["plugin_installed"] != "1.0.0" || r["plugin_latest"] != "1.0.1" {
+		t.Errorf("plesk: %v %v", r["plugin_installed"], r["plugin_latest"])
+	}
+	// Without the extension, and only WHM's release known: both null but present.
+	panelPluginDetect = func(string) *api.PanelPlugin { return nil }
+	resetPanelPluginCache()
 	panelNoteSync(&api.SyncResponse{PanelPluginLatest: []byte(`{"whm":"1.0.3"}`)})
 	r = handlePanel(panel.Request{Command: "status"})
 	if v, ok := r["plugin_installed"]; !ok || v != nil {

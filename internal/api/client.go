@@ -686,7 +686,7 @@ func (s *SyncResponse) PluginLatest() map[string]string {
 }
 
 // PanelPlugins are the plugins a version is reported and accepted for.
-var PanelPlugins = []string{"whm", "directadmin"}
+var PanelPlugins = []string{"whm", "directadmin", "plesk"}
 
 var pluginVersionRe = regexp.MustCompile(`^[0-9]{1,6}(\.[0-9]{1,6}){1,3}([-+~][0-9A-Za-z.]{1,32})?$`)
 

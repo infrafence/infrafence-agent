@@ -53,8 +53,8 @@ sub_domains:
 
 func TestSitesPleskDatabase(t *testing.T) {
 	env := ubuntu()
-	env.files["/usr/local/psa/bin/plesk"] = ""
-	env.runs["/usr/local/psa/bin/plesk db -Ne "+pleskQuery] = "example.com\t/var/www/vhosts/example.com/httpdocs\texuser\n" +
+	env.files["/usr/sbin/plesk"] = ""
+	env.runs["/usr/sbin/plesk db -Ne "+pleskQuery] = "example.com\t/var/www/vhosts/example.com/httpdocs\texuser\n" +
 		"shop.example.com\t/var/www/vhosts/example.com/shop\texuser\n" +
 		"other.org\t\t\n" +
 		"garbage line\n" +

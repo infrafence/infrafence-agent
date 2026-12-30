@@ -307,7 +307,7 @@ func csfValue(conf, key string) string {
 var (
 	systemctlPaths = []string{"/usr/bin/systemctl", "/bin/systemctl"}
 	ufwPaths       = []string{"/usr/sbin/ufw", "/sbin/ufw"}
-	pleskPaths     = []string{"/usr/local/psa/bin/plesk", "/opt/psa/bin/plesk"}
+	pleskPaths     = []string{"/usr/sbin/plesk", "/usr/local/psa/bin/plesk", "/opt/psa/bin/plesk"}
 )
 
 // firstExisting returns the first of paths that exists, or "".

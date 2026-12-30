@@ -2,6 +2,13 @@
 
 All notable changes to the InfraFence Agent.
 
+## v1.0.58
+
+- **Plesk: the sites' HTTPS traffic is read.** On a Plesk server the web firewall followed only each site's plain HTTP log (`access_log`). It now also follows `access_ssl_log`, `proxy_access_ssl_log` and `proxy_access_log` in `/var/www/vhosts/system/<domain>/logs`, so attacks over HTTPS are detected. Plesk writes each request to one of the four, so none is counted twice; a site's own `logs` directory, which holds hard links to the same files, is not read a second time. Log paths written between quotes in the nginx configuration, as Plesk does, are read on every server.
+- **Plesk: attacks in those logs are banned.** Plesk keeps each site's logs in a directory of its own system user, `psaadm`. The agent took it for a site user's directory: requests raised events and never a ban. That directory, under `/var/www/vhosts/system` and not writable by others, is now trusted; the directories a subscription can write to are still not.
+- **Plesk: the Domains screen lists the sites.** The agent looked for the `plesk` command only in `/usr/local/psa/bin` and `/opt/psa/bin`; Plesk installs it as `/usr/sbin/plesk`. `panel sites` was empty, and with it "Scan now".
+- **Plesk extension version.** The agent reports the installed InfraFence extension's version to the dashboard (heartbeat `panel_plugin`, `/usr/local/psa/admin/plib/modules/infrafence/VERSION`) and `panel status` shows it with the latest release, as for the WHM and DirectAdmin plugins. The Plesk extension is available.
+
 ## v1.0.57
 
 - **Second licence key.** The agent also trusts the "InfraFence online licence key 2026" (key id `988e56c3f2e7076d`), which signs the licences InfraFence issues from its admin area; the offline licence key stays trusted. Licences signed with either key are accepted for the mesh and air-gapped features alike; bundle keys are unchanged.
