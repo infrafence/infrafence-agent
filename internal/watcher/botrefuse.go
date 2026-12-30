@@ -80,7 +80,7 @@ func (w *WebWatcher) refuseBot(ip, slug string, entry *accessLogEntry, details m
 	if why != "" {
 		if w.botEventDue(ip, slug) {
 			d["not_banned"] = why
-			go w.onEvent(ip, "bot_detected", "info", d)
+			w.emit(ip, "bot_detected", "info", d)
 		}
 		return why == "refused_by_web_server"
 	}
@@ -91,7 +91,7 @@ func (w *WebWatcher) refuseBot(ip, slug string, entry *accessLogEntry, details m
 	if spared := w.sparedBot("block", ip); spared != nil {
 		if w.botEventDue(ip, slug) {
 			maps.Copy(d, spared)
-			go w.onEvent(ip, "bot_detected", "warning", d)
+			w.emit(ip, "bot_detected", "warning", d)
 		}
 		return false
 	}

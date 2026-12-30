@@ -336,16 +336,16 @@ func (w *WebWatcher) withBotVerdict(ip, slug string, fn func(fcrdnsVerdict, stri
 	if !w.fcrdns.begin(key) {
 		return
 	}
-	noBan := w.noBanLine
+	noBan, noPeer := w.noBanLine, w.noPeerLine
 	go func() {
 		defer w.fcrdns.end(key)
 		v, h := w.botVerdict(ip, slug)
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		// As for the line that asked (an Untrusted log's bans nothing).
-		prev := w.noBanLine
-		w.noBanLine = noBan
-		defer func() { w.noBanLine = prev }()
+		prev, prevPeer := w.noBanLine, w.noPeerLine
+		w.noBanLine, w.noPeerLine = noBan, noPeer
+		defer func() { w.noBanLine, w.noPeerLine = prev, prevPeer }()
 		fn(v, h)
 	}()
 }
@@ -366,13 +366,13 @@ func (w *WebWatcher) blockSearchEngineBot(ip, slug string, v fcrdnsVerdict, host
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "true"
 			d["not_banned"] = "verified_crawler"
-			go w.onEvent(ip, "bot_detected", "info", d)
+			w.emit(ip, "bot_detected", "info", d)
 		}
 	default:
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "unknown"
 			d["not_banned"] = "dns_unavailable"
-			go w.onEvent(ip, "bot_detected", "info", d)
+			w.emit(ip, "bot_detected", "info", d)
 		}
 	}
 }
@@ -397,19 +397,20 @@ func (w *WebWatcher) allowVerifiableBot(ip, slug string, v fcrdnsVerdict, hostna
 		}
 		// Not reported by the scoring (below the observe level, points set
 		// to 0, ModSecurity already reported it): reported once an hour.
-		if w.botEventDue(ip, slug) {
+		// Not a line that may not ban: its events have a budget.
+		if !w.noBanLine && w.botEventDue(ip, slug) {
 			d["bot_action"] = "spoofed"
-			go w.onEvent(ip, "bot_spoofed", "warning", d)
+			w.emit(ip, "bot_spoofed", "warning", d)
 		}
 	case fcrdnsVerified:
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "true"
-			go w.onEvent(ip, "bot_crawl", "info", d)
+			w.emit(ip, "bot_crawl", "info", d)
 		}
 	default:
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "unknown"
-			go w.onEvent(ip, "bot_crawl", "info", d)
+			w.emit(ip, "bot_crawl", "info", d)
 		}
 	}
 }

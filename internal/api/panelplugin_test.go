@@ -13,7 +13,8 @@ func TestSyncPluginLatest(t *testing.T) {
 		want map[string]string
 	}{
 		{`{"panel_plugin_latest":{"whm":"1.0.3"}}`, map[string]string{"whm": "1.0.3"}},
-		{`{"panel_plugin_latest":{"whm":"1.0.3","plesk":"2.0.0"}}`, map[string]string{"whm": "1.0.3"}}, // not a reported plugin yet
+		{`{"panel_plugin_latest":{"whm":"1.0.3","cloudpanel":"2.0.0"}}`, map[string]string{"whm": "1.0.3"}}, // not a reported plugin
+		{`{"panel_plugin_latest":{"plesk":"1.0.1"}}`, map[string]string{"plesk": "1.0.1"}},
 		{`{"panel_plugin_latest":{"directadmin":"1.0.0"}}`, map[string]string{"directadmin": "1.0.0"}},
 		{`{"panel_plugin_latest":{"whm":"1.0.3","directadmin":"1.0.0"}}`, map[string]string{"whm": "1.0.3", "directadmin": "1.0.0"}},
 		{`{"panel_plugin_latest":{"directadmin":"1.0.0;id"}}`, nil},

@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
@@ -51,6 +52,9 @@ type LogPathInfo struct {
 	// so its lines may be forged: they raise events, never a ban
 	// (processLine), and the file is opened without following a symlink.
 	Untrusted bool
+	// PeerCheck: a site user can put any client address in the log's lines
+	// (webpeers.go): they ban only an address connected to the web server.
+	PeerCheck bool
 }
 
 // parseFileStats tracks parse success/failure rates per log file.
@@ -201,10 +205,11 @@ type WebWatcher struct {
 	untrustedBudget   map[string]*eventBudget
 	// knownDomains: the names of domainMap (ruleDomain); nil to rebuild.
 	knownDomains map[string]bool
-	// noBanLine: the line being processed is from an Untrusted log; it
+	// noBanLine: the line being processed is from an Untrusted log, or its
+	// address is not proven (PeerCheck; noPeerLine is then set too); it
 	// raises events and never a ban (mayBan). Set with w.mu held, for the
 	// line (and the verdicts it waits for, withBotVerdict).
-	noBanLine bool
+	noBanLine, noPeerLine bool
 }
 
 // mayBan: a rule may ban now (not Learning, not a line of an Untrusted
@@ -339,9 +344,10 @@ func SetCustomLogPaths(paths []string) {
 // DetectWebLogInfo returns all web server access log paths with associated domains.
 // Detection order: custom paths → env var → nginx config → apache config → well-known paths.
 func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
-	seen := make(map[string]bool)
+	seen := make(map[string]int) // path or file -> index in infos
 	var infos []LogPathInfo
 	domainMap := make(map[string][]string)
+	plesk := pleskAdminUID() >= 0
 
 	add := func(info LogPathInfo) {
 		if info.Server == "" {
@@ -358,26 +364,57 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 			}
 			info.Untrusted = true
 		}
-		if info.Untrusted {
-			logUntrustedOnce(info.Path)
-		}
+		// On Plesk every log but nginx's own is Apache's.
+		info.PeerCheck = plesk && info.Server != "nginx" && !strings.HasPrefix(info.Path, containerLogPrefix) &&
+			!strings.HasPrefix(filepath.Base(info.Path), "proxy_access")
 		// The same file under two names (a symlink, /usr/local/apache/logs
-		// and /var/log/apache2 on cPanel) is read once: its requests would
-		// count twice (http_flood).
+		// and /var/log/apache2 on cPanel; a hard link, a site's own logs
+		// directory on Plesk) is read once: its requests would count twice
+		// (http_flood).
 		key := info.Path
 		if !strings.HasPrefix(key, containerLogPrefix) {
 			if r, err := filepath.EvalSymlinks(key); err == nil {
 				key = r
 			}
+			if id := fileID(key); id != "" {
+				key = id
+			}
 		}
-		if !seen[info.Path] && !seen[key] {
-			seen[info.Path], seen[key] = true, true
+		i, dup := seen[info.Path]
+		if !dup {
+			i, dup = seen[key]
+		}
+		if !dup {
+			seen[info.Path], seen[key] = len(infos), len(infos)
 			infos = append(infos, info)
 			if len(info.Domains) > 0 {
 				domainMap[info.Path] = info.Domains
 			}
+			return
+		}
+		// Found under another name too: the one out of the site users' reach
+		// is read, and the domains are kept from whichever has them.
+		kept := &infos[i]
+		if len(kept.Domains) > 0 {
+			info.Domains = kept.Domains
+		}
+		if kept.Untrusted && !info.Untrusted {
+			delete(domainMap, kept.Path)
+			seen[info.Path] = i
+			*kept = info
+		}
+		kept.Domains = info.Domains
+		if len(kept.Domains) > 0 {
+			domainMap[kept.Path] = kept.Domains
 		}
 	}
+	defer func() {
+		for _, info := range infos {
+			if info.Untrusted {
+				logUntrustedOnce(info.Path)
+			}
+		}
+	}()
 
 	// 0. Custom user-defined log paths from the panel (glob patterns supported)
 	customLogMu.Lock()
@@ -457,6 +494,9 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 	// Each glob pattern tries to extract the domain from the filename or path.
 	// Those in directories a site user may control (userLogGlobs) are
 	// checked by userLogInfos.
+	for _, info := range pleskLogInfos() {
+		add(info)
+	}
 	for _, info := range userLogInfos() {
 		add(info)
 	}
@@ -516,8 +556,7 @@ func DetectWebLogInfo() ([]LogPathInfo, map[string][]string) {
 // own (a Plesk subscription, a home directory, a vhost root): that user
 // could write lines into them, or put a symlink to any file in their place.
 var userLogGlobs = []string{
-	// Plesk (vhosts/<domain>/logs leads to vhosts/system/<domain>/logs)
-	"/var/www/vhosts/system/*/logs/access_log",
+	// Plesk's are in vhosts/system/<domain>/logs (pleskLogInfos).
 	"/var/www/vhosts/*/logs/access_log",
 	"/var/www/vhosts/*/logs/access.log",
 	// Generic per-domain
@@ -532,9 +571,63 @@ const (
 	// maxUserLogs bounds the logs taken from userLogGlobs, and
 	// maxUserLogsPerDir those from one directory: a user can create any
 	// number of files matching a glob.
-	maxUserLogs       = 2000
+	maxUserLogs       = 4000
 	maxUserLogsPerDir = 20
+	// maxPleskSites bounds the Plesk sites whose logs are followed.
+	maxPleskSites = 2000
 )
+
+// pleskSiteLogDirs finds the sites' log directories (a variable for the
+// tests).
+var pleskSiteLogDirs = "/var/www/vhosts/system/*/logs"
+
+// pleskLogNames: each request is in one of the four. The ones nginx passes to
+// Apache are in access_ssl_log (HTTPS) and access_log, the ones nginx answers
+// itself in proxy_access_ssl_log and proxy_access_log.
+var pleskLogNames = []string{"access_ssl_log", "access_log", "proxy_access_ssl_log", "proxy_access_log"}
+
+var pleskSitesCapped sync.Once
+
+// pleskLogInfos returns the Plesk sites' logs, all of a site's or none.
+func pleskLogInfos() []LogPathInfo {
+	dirs, _ := filepath.Glob(pleskSiteLogDirs)
+	if len(dirs) > maxPleskSites {
+		pleskSitesCapped.Do(func() {
+			log.Printf("[webwatcher] %d Plesk sites: the logs of the first %d are followed", len(dirs), maxPleskSites)
+		})
+		dirs = dirs[:maxPleskSites]
+	}
+	var out []LogPathInfo
+	for _, dir := range dirs {
+		for _, name := range pleskLogNames {
+			if info, ok := userLogInfo(filepath.Join(dir, name)); ok {
+				out = append(out, info)
+			}
+		}
+	}
+	return out
+}
+
+// userLogInfo describes the log found as m by its real path; false when it is
+// not a regular file.
+func userLogInfo(m string) (LogPathInfo, bool) {
+	real, err := filepath.EvalSymlinks(m)
+	if err != nil {
+		return LogPathInfo{}, false
+	}
+	fi, err := os.Lstat(real)
+	if err != nil || !fi.Mode().IsRegular() {
+		return LogPathInfo{}, false
+	}
+	info := LogPathInfo{Path: real, Untrusted: !trustedLogPath(real)}
+	// The domain from the name found (vhosts/<domain>/...).
+	if domain := extractDomainFromLogPath(m); domain != "" {
+		info.Domains = []string{domain}
+	} else if domain := extractDomainFromLogPath(real); domain != "" {
+		info.Domains = []string{domain}
+	}
+	return info, true
+}
 
 // userLogInfos returns the logs found by userLogGlobs, each by its real
 // path (symlinks resolved). One whose file or any directory on its real
@@ -550,27 +643,16 @@ func userLogInfos() []LogPathInfo {
 			if len(out) >= maxUserLogs {
 				return out
 			}
-			real, err := filepath.EvalSymlinks(m)
-			if err != nil || seen[real] {
+			info, ok := userLogInfo(m)
+			if !ok || seen[info.Path] {
 				continue
 			}
-			fi, err := os.Lstat(real)
-			if err != nil || !fi.Mode().IsRegular() {
-				continue
-			}
-			dir := filepath.Dir(real)
+			dir := filepath.Dir(info.Path)
 			if perDir[dir] >= maxUserLogsPerDir {
 				continue
 			}
 			perDir[dir]++
-			seen[real] = true
-			info := LogPathInfo{Path: real, Untrusted: !trustedLogPath(real)}
-			// The domain from the name found (vhosts/<domain>/...).
-			if domain := extractDomainFromLogPath(m); domain != "" {
-				info.Domains = []string{domain}
-			} else if domain := extractDomainFromLogPath(real); domain != "" {
-				info.Domains = []string{domain}
-			}
+			seen[info.Path] = true
 			out = append(out, info)
 		}
 	}
@@ -579,19 +661,72 @@ func userLogInfos() []LogPathInfo {
 
 // trustedLogPath: the regular file at path, a path without symlinks, and
 // every directory above it are owned by the agent's user and not writable
-// by group or others.
+// by group or others (Plesk's own log directories: pleskLogDir).
 func trustedLogPath(path string) bool {
 	if !trustedLogFile(path) {
 		return false
 	}
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		if !rootOwnedDir(dir) {
+		if !rootOwnedDir(dir) && !pleskLogDir(dir) {
 			return false
 		}
 		if dir == "/" {
 			return true
 		}
 	}
+}
+
+// fileID identifies the file at path by device and inode; "" when it can't
+// be read.
+func fileID(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("inode:%d:%d", st.Dev, st.Ino)
+}
+
+// pleskVhostLogs: where Plesk keeps every site's logs, out of the sites' reach
+// (a variable for the tests).
+var pleskVhostLogs = regexp.MustCompile(`^/var/www/vhosts/system/[^/]+/logs$`)
+
+// pleskAdminUID is the uid of psaadm, the system user Plesk's own panel runs
+// as, or -1 (a variable for the tests).
+var pleskAdminUID = func() int {
+	if uid := pleskUID.Load(); uid > 0 {
+		return int(uid)
+	}
+	u, err := user.Lookup("psaadm")
+	if err != nil {
+		return -1
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return -1
+	}
+	pleskUID.Store(int64(uid))
+	return uid
+}
+
+// pleskUID is pleskAdminUID once found: it is asked for every log.
+var pleskUID atomic.Int64
+
+// pleskLogDir: a site's log directory as Plesk makes it, owned by psaadm
+// (0700). Plesk itself administers the server; no site user can write there.
+func pleskLogDir(path string) bool {
+	if !pleskVhostLogs.MatchString(path) {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == pleskAdminUID()
 }
 
 var untrustedLogged sync.Map
@@ -623,7 +758,7 @@ func userControlled(path string) bool {
 		if !ok {
 			return true
 		}
-		if int(st.Uid) >= minUID && int(st.Uid) != os.Geteuid() {
+		if int(st.Uid) >= minUID && int(st.Uid) != os.Geteuid() && !pleskLogDir(p) {
 			return true
 		}
 		if fi.IsDir() && fi.Mode().Perm()&0o002 != 0 && fi.Mode()&os.ModeSticky == 0 {
@@ -714,6 +849,12 @@ func detectNginxLogInfo() []LogPathInfo {
 	return nginxBlocksToLogPathInfos(parseNginxBlocks(string(out)), nil)
 }
 
+// nginxLogPath is the path of an access_log directive. Plesk writes it
+// between quotes.
+func nginxLogPath(v string) string {
+	return strings.Trim(strings.TrimSuffix(v, ";"), `"'`)
+}
+
 // parseNginxBlocks extracts server-block and http-level access_log entries from nginx -T output.
 // It does NOT check whether paths exist on disk.
 func parseNginxBlocks(output string) []nginxBlock {
@@ -774,7 +915,7 @@ func parseNginxBlocks(output string) []nginxBlock {
 			if strings.HasPrefix(trimmed, "access_log ") {
 				parts := strings.Fields(trimmed)
 				if len(parts) >= 2 {
-					path := strings.TrimSuffix(parts[1], ";")
+					path := nginxLogPath(parts[1])
 					if path != "off" && !strings.HasPrefix(path, "syslog:") && !strings.HasPrefix(path, "|") {
 						current.logPaths = append(current.logPaths, path)
 					}
@@ -789,7 +930,7 @@ func parseNginxBlocks(output string) []nginxBlock {
 			if strings.HasPrefix(trimmed, "access_log ") && globalDepth >= 1 {
 				parts := strings.Fields(trimmed)
 				if len(parts) >= 2 {
-					path := strings.TrimSuffix(parts[1], ";")
+					path := nginxLogPath(parts[1])
 					if path != "off" && !strings.HasPrefix(path, "syslog:") && !strings.HasPrefix(path, "|") {
 						blocks = append(blocks, nginxBlock{logPaths: []string{path}})
 					}
@@ -2119,6 +2260,7 @@ type accessLogEntry struct {
 
 // parseAccessLog parses a combined log format line without regex.
 // Supports two formats:
+//
 //   Standard:       IP - - [timestamp] "METHOD URI PROTO" STATUS SIZE "REFERER" "USER-AGENT"
 //   vhost_combined: DOMAIN:PORT IP - - [timestamp] "METHOD URI PROTO" STATUS SIZE "REFERER" "USER-AGENT"
 func parseAccessLog(line string) (accessLogEntry, bool) {
@@ -2510,17 +2652,24 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	defer recoverLine(logPath)
 
 	w.mu.Lock()
-	server, untrusted := w.sources[logPath].Server, w.sources[logPath].Untrusted
+	src := w.sources[logPath]
+	server, untrusted := src.Server, src.Untrusted
 	w.mu.Unlock()
 	entry, res := parseLine(line, server)
 	if res == parseSkip {
 		return // a proxy's own log line, not a request
 	}
+	// Before taking w.mu again: it may read the open connections.
+	unproven := false
+	if src.PeerCheck && !untrusted && res == parseOK {
+		ip := normIP(entry.ip)
+		unproven = ip != "" && !isPrivateIP(ip) && !webPeers.connected(ip)
+	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.noBanLine = untrusted
-	defer func() { w.noBanLine = false }()
+	w.noBanLine, w.noPeerLine = untrusted || unproven, unproven
+	defer func() { w.noBanLine, w.noPeerLine = false, false }()
 
 	// Track parse stats
 	stats := w.parseStats[logPath]
@@ -2563,9 +2712,9 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	// Counted before the exemptions below (private addresses, whitelist),
 	// which the rule checks itself when an address crosses the threshold,
 	// so an exempt flood is logged rather than invisible.
-	// Not the lines of an Untrusted log: forged ones would add to a real
+	// Not the lines that may not ban: forged ones would add to a real
 	// address' count.
-	if !untrusted && !w.banned[ip] && w.isTypeEnabled(httpFloodType) && !floodStatic(uriRaw, entry.status) {
+	if !w.noBanLine && !w.banned[ip] && w.isTypeEnabled(httpFloodType) && !floodStatic(uriRaw, entry.status) {
 		if !w.floodBacklog[logPath] {
 			w.countFlood(ip, logPath, line, server, &entry)
 		} else if at, ok := floodBacklogTime(line, floodNow()); ok {
@@ -2604,7 +2753,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	}
 
 	// Geoblocking callback
-	if w.checkIP != nil && !untrusted {
+	if w.checkIP != nil && !w.noBanLine {
 		if reason := w.checkIP(ip); reason != "" {
 			w.banned[ip] = true
 			go w.onBan(ip, reason, 1)
@@ -2753,7 +2902,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				// Often a visitor's own phone: the rule is about the crawler.
 				if w.botEventDue(ip, bot.Slug) {
 					details["not_banned"] = "link_preview"
-					go w.onEvent(ip, "bot_detected", "info", details)
+					w.emit(ip, "bot_detected", "info", details)
 				}
 			} else if bot.Action == "block" {
 				dealtWith = w.refuseBot(ip, bot.Slug, &entry, details)
@@ -2766,13 +2915,13 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			} else if !w.botEventDue(ip, bot.Slug) {
 				// already reported this bot from this IP within the hour
 			} else if bot.Action == "log" {
-				go w.onEvent(ip, "bot_detected", "info", details)
+				w.emit(ip, "bot_detected", "info", details)
 			} else if bot.Action == "monitor" {
 				// monitor — detected and logged but excluded from stats
-				go w.onEvent(ip, "bot_monitor", "info", details)
+				w.emit(ip, "bot_monitor", "info", details)
 			} else {
 				// allow, and no rDNS domains to verify it with
-				go w.onEvent(ip, "bot_crawl", "info", details)
+				w.emit(ip, "bot_crawl", "info", details)
 			}
 			if dealtWith {
 				return
@@ -2802,7 +2951,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				// Reverse port scan: if enabled, check if client has open server
 				// ports. Not for a line that may be forged (it would scan any
 				// address), nor for a reserved address; a few at a time.
-				if w.portScanEnabled && !untrusted && !floodReserved(ip) && reverseScanSlots.TryAcquire() {
+				if w.portScanEnabled && !w.noBanLine && !floodReserved(ip) && reverseScanSlots.TryAcquire() {
 					go func(ipAddr string, d map[string]string) {
 						defer reverseScanSlots.Release()
 						openPorts := w.reversePortScan(ipAddr)
@@ -2815,7 +2964,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 						}
 					}(ip, details)
 				} else {
-					go w.onEvent(ip, "bot_unknown", "info", details)
+					w.emit(ip, "bot_unknown", "info", details)
 				}
 				break
 			}
@@ -3193,6 +3342,25 @@ func (w *WebWatcher) untrustedEventDue(logPath string) bool {
 	return true
 }
 
+// emit reports an event of the line being processed. One from an address that
+// is not proven (noPeerLine) says so, which keeps it out of reputation and
+// network bans in the dashboard, and counts in a budget. Must be called with
+// w.mu held.
+func (w *WebWatcher) emit(ip, eventType, severity string, details map[string]string) {
+	if w.noPeerLine {
+		// addScore's are in the log's budget already.
+		if details["not_banned"] != "unverified_source" && !w.untrustedEventDue("unproven") {
+			return
+		}
+		details = maps.Clone(details)
+		if details == nil {
+			details = map[string]string{}
+		}
+		details["unauthenticated_source"] = "true"
+	}
+	go w.onEvent(ip, eventType, severity, details)
+}
+
 type eventBudget struct {
 	start time.Time
 	n     int
@@ -3353,8 +3521,11 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 			return false
 		}
 		details["not_banned"] = "untrusted_log"
+		if w.noPeerLine {
+			details["not_banned"] = "unverified_source"
+		}
 		details = w.enrichDetails(logPath, line, "", details)
-		go w.onEvent(ip, eventType, "warning", details)
+		w.emit(ip, eventType, "warning", details)
 		return true
 	}
 
@@ -3402,7 +3573,7 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 			}
 			maps.Copy(details, d)
 			log.Printf("[webwatcher] %s matched %s (score=%d) — not banned (%s)", ip, eventType, score, d["not_banned"])
-			go w.onEvent(ip, eventType, severity, details)
+			w.emit(ip, eventType, severity, details)
 			return true
 		}
 	}
@@ -3412,7 +3583,7 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 		log.Printf("[webwatcher] %s matched %s (score=%d, action=%s) — already reported by ModSecurity", ip, eventType, score, action)
 	} else if score >= thresholdObserve {
 		log.Printf("[webwatcher] %s matched %s (score=%d, action=%s) — reporting event", ip, eventType, score, action)
-		go w.onEvent(ip, eventType, severity, details)
+		w.emit(ip, eventType, severity, details)
 	} else {
 		log.Printf("[webwatcher] %s matched %s (score=%d) — below observe threshold, not reported", ip, eventType, score)
 	}

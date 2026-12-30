@@ -401,11 +401,15 @@ func runAgent() {
 	if auditWatcher := modsecurity.NewAuditLogWatcher(func(entry modsecurity.AuditEntry) {
 		ev := modsecEvent(entry)
 		blocked := entry.Blocked()
+		unproven := watcher.WebClientUnproven(entry.SourceIP)
+		if unproven {
+			ev.Details["unauthenticated_source"], ev.Details["not_banned"] = "true", "unverified_source"
+		}
 		log.Printf("[modsec-audit] %s from %s: %s (rules: %s, blocked: %t)", ev.Type, entry.SourceIP, ev.Details["attack_type"], ev.Details["rule_ids"], blocked)
 
 		// Record IP in dedup so the web log watcher skips this IP for 30s.
 		// Not for a request let through: it must not hide what the log rules find.
-		if blocked {
+		if blocked && !unproven {
 			modsecDedup.Record(entry.SourceIP)
 		}
 
