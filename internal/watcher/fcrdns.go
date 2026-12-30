@@ -118,31 +118,31 @@ var knownBotDomains = map[string][]string{
 	"google-mediabot":  {".googlebot.com", ".google.com"},
 	"google-feedfetch": {".google.com"},
 	// Bing
-	"bingbot":     {".search.msn.com"},
-	"msnbot":      {".search.msn.com"},
-	"bingpreview": {".search.msn.com"},
+	"bingbot":         {".search.msn.com"},
+	"msnbot":          {".search.msn.com"},
+	"bingpreview":     {".search.msn.com"},
 	// Yahoo / Oath
-	"yahoo-slurp": {".crawl.yahoo.net"},
+	"yahoo-slurp":     {".crawl.yahoo.net"},
 	// Yandex
-	"yandexbot": {".yandex.ru", ".yandex.net", ".yandex.com"},
+	"yandexbot":       {".yandex.ru", ".yandex.net", ".yandex.com"},
 	// Baidu
-	"baiduspider": {".baidu.com", ".baidu.jp"},
+	"baiduspider":     {".baidu.com", ".baidu.jp"},
 	// Apple
-	"applebot": {".applebot.apple.com"},
+	"applebot":        {".applebot.apple.com"},
 	// DuckDuckGo
-	"duckduckbot": {".duckduckgo.com"},
+	"duckduckbot":     {".duckduckgo.com"},
 	// Facebook
-	"facebookbot": {".facebook.com", ".fbsv.net"},
+	"facebookbot":     {".facebook.com", ".fbsv.net"},
 	// LinkedIn
-	"linkedinbot": {".linkedin.com"},
+	"linkedinbot":     {".linkedin.com"},
 	// Twitter
-	"twitterbot": {".twttr.com"},
+	"twitterbot":      {".twttr.com"},
 	// Pinterest
-	"pinterestbot": {".pinterest.com"},
+	"pinterestbot":    {".pinterest.com"},
 	// Ahrefs
-	"ahrefsbot": {".ahrefs.com"},
+	"ahrefsbot":       {".ahrefs.com"},
 	// SEMrush
-	"semrushbot": {".semrush.com"},
+	"semrushbot":      {".semrush.com"},
 }
 
 // searchEngineSlugs are the search engine crawlers a "block" bot rule never
@@ -160,9 +160,7 @@ const fcrdnsTimeout = 5 * time.Second
 // Replaced in tests.
 var (
 	lookupAddr = func(ctx context.Context, ip string) ([]string, error) { return net.DefaultResolver.LookupAddr(ctx, ip) }
-	lookupHost = func(ctx context.Context, host string) ([]string, error) {
-		return net.DefaultResolver.LookupHost(ctx, host)
-	}
+	lookupHost = func(ctx context.Context, host string) ([]string, error) { return net.DefaultResolver.LookupHost(ctx, host) }
 )
 
 // verifyFcrdns performs Forward-Confirmed reverse DNS verification.
@@ -368,13 +366,13 @@ func (w *WebWatcher) blockSearchEngineBot(ip, slug string, v fcrdnsVerdict, host
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "true"
 			d["not_banned"] = "verified_crawler"
-			go w.onEvent(ip, "bot_detected", "info", d)
+			w.emit(ip, "bot_detected", "info", d)
 		}
 	default:
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "unknown"
 			d["not_banned"] = "dns_unavailable"
-			go w.onEvent(ip, "bot_detected", "info", d)
+			w.emit(ip, "bot_detected", "info", d)
 		}
 	}
 }
@@ -399,19 +397,20 @@ func (w *WebWatcher) allowVerifiableBot(ip, slug string, v fcrdnsVerdict, hostna
 		}
 		// Not reported by the scoring (below the observe level, points set
 		// to 0, ModSecurity already reported it): reported once an hour.
-		if w.botEventDue(ip, slug) {
+		// Not a line that may not ban: its events have a budget.
+		if !w.noBanLine && w.botEventDue(ip, slug) {
 			d["bot_action"] = "spoofed"
-			go w.onEvent(ip, "bot_spoofed", "warning", d)
+			w.emit(ip, "bot_spoofed", "warning", d)
 		}
 	case fcrdnsVerified:
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "true"
-			go w.onEvent(ip, "bot_crawl", "info", d)
+			w.emit(ip, "bot_crawl", "info", d)
 		}
 	default:
 		if w.botEventDue(ip, slug) {
 			d["fcrdns_verified"] = "unknown"
-			go w.onEvent(ip, "bot_crawl", "info", d)
+			w.emit(ip, "bot_crawl", "info", d)
 		}
 	}
 }

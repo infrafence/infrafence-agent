@@ -84,9 +84,9 @@ type compiledBot struct {
 // compiledWafRule is a dynamic WAF rule loaded from the panel (virtual patching).
 type compiledWafRule struct {
 	ID       int64
-	Category string // eventType to emit (sql_injection, rce_attempt, etc.)
-	Target   string // "uri" | "ua" | "referer"
-	Pattern  string // original pattern for substring match
+	Category string         // eventType to emit (sql_injection, rce_attempt, etc.)
+	Target   string         // "uri" | "ua" | "referer"
+	Pattern  string         // original pattern for substring match
 	IsRegex  bool
 	Re       *regexp.Regexp // non-nil only when IsRegex is true
 	CVE      string         // CVE the rule targets, "" when not known
@@ -125,12 +125,12 @@ type WebWatcher struct {
 	onBan     BanFunc
 	// Blocked bots (botrefuse.go): what keeps one off the web ports, and
 	// until when each address is.
-	onBotBlock  func(ip string) (whyNot string)
-	botBlocked  map[string]botBlock
+	onBotBlock func(ip string) (whyNot string)
+	botBlocked map[string]botBlock
 	botsRefused bool
-	onEvent     EventFunc
+	onEvent   EventFunc
 	onScoredBan ScoredBanFunc
-	checkIP     CheckIPFunc
+	checkIP   CheckIPFunc
 
 	mu        sync.Mutex
 	banned    map[string]bool
@@ -154,12 +154,12 @@ type WebWatcher struct {
 	requestsAnalyzed uint64
 
 	// WAF config from panel sync (nil = use defaults)
-	wafEnabled     map[string]bool
-	wafDetectOnly  map[string]bool
-	wafThresholds  map[string]int
+	wafEnabled    map[string]bool
+	wafDetectOnly map[string]bool
+	wafThresholds map[string]int
 	wafScorePoints map[string]int  // per-type score weights from panel
 	wafDisabled    map[string]bool // built-in pattern IDs disabled from panel
-	monitorMode    bool            // when true, all event types are detect-only
+	monitorMode   bool // when true, all event types are detect-only
 
 	// Bot fingerprints from panel sync
 	botFingerprints []compiledBot
@@ -196,9 +196,9 @@ type WebWatcher struct {
 	// floodBacklog: logs whose lines being processed now are a backlog (a
 	// replay, a large chunk read at once), not counted for http_flood.
 	floodBacklog map[string]bool
-	onTimedBan   TimedBanFunc
-	neverBan     func(ip string) bool
-	spare        SpareFunc // customer logins
+	onTimedBan TimedBanFunc
+	neverBan   func(ip string) bool
+	spare      SpareFunc // customer logins
 	// untrustedAttempts: checkThresholdOnly's counters for the lines of
 	// Untrusted logs; untrustedBudget: their events per log and minute.
 	untrustedAttempts map[string][]time.Time
@@ -571,7 +571,7 @@ const (
 	// maxUserLogs bounds the logs taken from userLogGlobs, and
 	// maxUserLogsPerDir those from one directory: a user can create any
 	// number of files matching a glob.
-	maxUserLogs       = 2000
+	maxUserLogs       = 4000
 	maxUserLogsPerDir = 20
 	// maxPleskSites bounds the Plesk sites whose logs are followed.
 	maxPleskSites = 2000
@@ -1710,24 +1710,24 @@ func NewWebWatcher(paths []string, domainMap map[string][]string, onBan BanFunc,
 		domainMap = make(map[string][]string)
 	}
 	return &WebWatcher{
-		logPaths:        paths,
-		domainMap:       domainMap,
-		onBan:           onBan,
-		onEvent:         onEvent,
-		attempts:        make(map[string][]time.Time),
-		banned:          make(map[string]bool),
-		whitelist:       make(map[string]bool),
-		scorer:          NewBotScoreTracker(),
-		scoredActions:   make(map[string]string),
-		recentScores:    make(map[string]time.Time),
-		parseStats:      make(map[string]*parseFileStats),
+		logPaths:      paths,
+		domainMap:     domainMap,
+		onBan:         onBan,
+		onEvent:       onEvent,
+		attempts:      make(map[string][]time.Time),
+		banned:        make(map[string]bool),
+		whitelist:     make(map[string]bool),
+		scorer:        NewBotScoreTracker(),
+		scoredActions: make(map[string]string),
+		recentScores:  make(map[string]time.Time),
+		parseStats:    make(map[string]*parseFileStats),
 		fcrdns:          newFcrdnsCache(24 * time.Hour),
 		portScanResults: newPortScanCache(24 * time.Hour),
-		activePaths:     make(map[string]context.CancelFunc),
-		sources:         make(map[string]LogPathInfo),
-		cfWarned:        make(map[string]bool),
-		flood:           newFloodState(),
-		floodBacklog:    make(map[string]bool),
+		activePaths:   make(map[string]context.CancelFunc),
+		sources:       make(map[string]LogPathInfo),
+		cfWarned:      make(map[string]bool),
+		flood:         newFloodState(),
+		floodBacklog:  make(map[string]bool),
 	}
 }
 
@@ -2261,8 +2261,8 @@ type accessLogEntry struct {
 // parseAccessLog parses a combined log format line without regex.
 // Supports two formats:
 //
-//	Standard:       IP - - [timestamp] "METHOD URI PROTO" STATUS SIZE "REFERER" "USER-AGENT"
-//	vhost_combined: DOMAIN:PORT IP - - [timestamp] "METHOD URI PROTO" STATUS SIZE "REFERER" "USER-AGENT"
+//   Standard:       IP - - [timestamp] "METHOD URI PROTO" STATUS SIZE "REFERER" "USER-AGENT"
+//   vhost_combined: DOMAIN:PORT IP - - [timestamp] "METHOD URI PROTO" STATUS SIZE "REFERER" "USER-AGENT"
 func parseAccessLog(line string) (accessLogEntry, bool) {
 	var e accessLogEntry
 
@@ -2659,10 +2659,16 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	if res == parseSkip {
 		return // a proxy's own log line, not a request
 	}
+	// Before taking w.mu again: it may read the open connections.
+	unproven := false
+	if src.PeerCheck && !untrusted && res == parseOK {
+		ip := normIP(entry.ip)
+		unproven = ip != "" && !isPrivateIP(ip) && !webPeers.connected(ip)
+	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.noBanLine = untrusted
+	w.noBanLine, w.noPeerLine = untrusted || unproven, unproven
 	defer func() { w.noBanLine, w.noPeerLine = false, false }()
 
 	// Track parse stats
@@ -2694,9 +2700,6 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	ip, ok := w.clientIP(logPath, line, &entry)
 	if !ok {
 		return
-	}
-	if src.PeerCheck && !untrusted && !isPrivateIP(ip) && !webPeers.connected(ip) {
-		w.noBanLine, w.noPeerLine = true, true
 	}
 	// Traefik's default format logs the router, not the host.
 	if entry.domain == "" && entry.router != "" {
@@ -2750,7 +2753,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	}
 
 	// Geoblocking callback
-	if w.checkIP != nil && !untrusted {
+	if w.checkIP != nil && !w.noBanLine {
 		if reason := w.checkIP(ip); reason != "" {
 			w.banned[ip] = true
 			go w.onBan(ip, reason, 1)
@@ -2786,7 +2789,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 					}
 				}
 				w.addScore(ip, eventType, logPath, line, map[string]string{
-					"domain":     entry.domain,
+				"domain":     entry.domain,
 					"uri":        entry.uri,
 					"method":     entry.method,
 					"user_agent": entry.userAgent,
@@ -2844,7 +2847,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			}
 			if strings.Contains(uaLower, agent) {
 				w.addScore(ip, "scanner_detected", logPath, line, map[string]string{
-					"domain":     entry.domain,
+				"domain":     entry.domain,
 					"uri":        entry.uri,
 					"user_agent": entry.userAgent,
 					"scanner":    agent,
@@ -2899,7 +2902,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				// Often a visitor's own phone: the rule is about the crawler.
 				if w.botEventDue(ip, bot.Slug) {
 					details["not_banned"] = "link_preview"
-					go w.onEvent(ip, "bot_detected", "info", details)
+					w.emit(ip, "bot_detected", "info", details)
 				}
 			} else if bot.Action == "block" {
 				dealtWith = w.refuseBot(ip, bot.Slug, &entry, details)
@@ -2912,13 +2915,13 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			} else if !w.botEventDue(ip, bot.Slug) {
 				// already reported this bot from this IP within the hour
 			} else if bot.Action == "log" {
-				go w.onEvent(ip, "bot_detected", "info", details)
+				w.emit(ip, "bot_detected", "info", details)
 			} else if bot.Action == "monitor" {
 				// monitor — detected and logged but excluded from stats
-				go w.onEvent(ip, "bot_monitor", "info", details)
+				w.emit(ip, "bot_monitor", "info", details)
 			} else {
 				// allow, and no rDNS domains to verify it with
-				go w.onEvent(ip, "bot_crawl", "info", details)
+				w.emit(ip, "bot_crawl", "info", details)
 			}
 			if dealtWith {
 				return
@@ -2948,7 +2951,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 				// Reverse port scan: if enabled, check if client has open server
 				// ports. Not for a line that may be forged (it would scan any
 				// address), nor for a reserved address; a few at a time.
-				if w.portScanEnabled && !untrusted && !floodReserved(ip) && reverseScanSlots.TryAcquire() {
+				if w.portScanEnabled && !w.noBanLine && !floodReserved(ip) && reverseScanSlots.TryAcquire() {
 					go func(ipAddr string, d map[string]string) {
 						defer reverseScanSlots.Release()
 						openPorts := w.reversePortScan(ipAddr)
@@ -2961,7 +2964,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 						}
 					}(ip, details)
 				} else {
-					go w.onEvent(ip, "bot_unknown", "info", details)
+					w.emit(ip, "bot_unknown", "info", details)
 				}
 				break
 			}
@@ -2972,7 +2975,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 	if w.isTypeEnabled("shellshock") && !w.wafDisabled["shellshock:"+shellshockPattern] &&
 		(strings.Contains(refLower, shellshockPattern) || strings.Contains(uaLower, shellshockPattern)) {
 		w.addScore(ip, "shellshock", logPath, line, map[string]string{
-			"domain":     entry.domain,
+				"domain":     entry.domain,
 			"uri":        entry.uri,
 			"user_agent": entry.userAgent,
 			"referer":    entry.referer,
@@ -2988,7 +2991,7 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			}
 			if strings.Contains(uaLower, pat) || strings.Contains(refLower, pat) {
 				w.addScore(ip, "header_injection", logPath, line, map[string]string{
-					"domain":     entry.domain,
+				"domain":     entry.domain,
 					"uri":        entry.uri,
 					"user_agent": entry.userAgent,
 					"referer":    entry.referer,
@@ -3037,8 +3040,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			rule := thresholdRule{ruleKey, ruleWPLogin.eventType, w.wafThreshold("wp_bruteforce", ruleWPLogin.threshold), ruleWPLogin.window}
 			if w.checkThresholdOnly(ip, rule, now) {
 				w.addScore(ip, "wp_bruteforce", logPath, line, map[string]string{
-					"domain": entry.domain,
-					"uri":    entry.uri,
+				"domain":     entry.domain,
+					"uri": entry.uri,
 				})
 			}
 		}
@@ -3055,8 +3058,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			rule := thresholdRule{ruleKey, ruleXMLRPC.eventType, w.wafThreshold("xmlrpc_abuse", ruleXMLRPC.threshold), ruleXMLRPC.window}
 			if w.checkThresholdOnly(ip, rule, now) {
 				w.addScore(ip, "xmlrpc_abuse", logPath, line, map[string]string{
-					"domain": entry.domain,
-					"uri":    entry.uri,
+				"domain":     entry.domain,
+					"uri": entry.uri,
 				})
 			}
 		}
@@ -3151,8 +3154,8 @@ func (w *WebWatcher) processLine(logPath, line string) {
 			rule := thresholdRule{ruleKey, rulePluginScan.eventType, w.wafThreshold("scanner_detected", rulePluginScan.threshold), rulePluginScan.window}
 			if w.checkThresholdOnly(ip, rule, now) {
 				w.addScore(ip, "scanner_detected", logPath, line, map[string]string{
-					"domain": entry.domain,
-					"uri":    entry.uri,
+				"domain":     entry.domain,
+					"uri": entry.uri,
 				})
 			}
 		}
@@ -3339,6 +3342,25 @@ func (w *WebWatcher) untrustedEventDue(logPath string) bool {
 	return true
 }
 
+// emit reports an event of the line being processed. One from an address that
+// is not proven (noPeerLine) says so, which keeps it out of reputation and
+// network bans in the dashboard, and counts in a budget. Must be called with
+// w.mu held.
+func (w *WebWatcher) emit(ip, eventType, severity string, details map[string]string) {
+	if w.noPeerLine {
+		// addScore's are in the log's budget already.
+		if details["not_banned"] != "unverified_source" && !w.untrustedEventDue("unproven") {
+			return
+		}
+		details = maps.Clone(details)
+		if details == nil {
+			details = map[string]string{}
+		}
+		details["unauthenticated_source"] = "true"
+	}
+	go w.onEvent(ip, eventType, severity, details)
+}
+
 type eventBudget struct {
 	start time.Time
 	n     int
@@ -3500,11 +3522,10 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 		}
 		details["not_banned"] = "untrusted_log"
 		if w.noPeerLine {
-			// Kept out of reputation and network bans by the dashboard.
-			details["not_banned"], details["unauthenticated_source"] = "unverified_source", "true"
+			details["not_banned"] = "unverified_source"
 		}
 		details = w.enrichDetails(logPath, line, "", details)
-		go w.onEvent(ip, eventType, "warning", details)
+		w.emit(ip, eventType, "warning", details)
 		return true
 	}
 
@@ -3552,7 +3573,7 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 			}
 			maps.Copy(details, d)
 			log.Printf("[webwatcher] %s matched %s (score=%d) — not banned (%s)", ip, eventType, score, d["not_banned"])
-			go w.onEvent(ip, eventType, severity, details)
+			w.emit(ip, eventType, severity, details)
 			return true
 		}
 	}
@@ -3562,7 +3583,7 @@ func (w *WebWatcher) addScore(ip, eventType, logPath, line string, details map[s
 		log.Printf("[webwatcher] %s matched %s (score=%d, action=%s) — already reported by ModSecurity", ip, eventType, score, action)
 	} else if score >= thresholdObserve {
 		log.Printf("[webwatcher] %s matched %s (score=%d, action=%s) — reporting event", ip, eventType, score, action)
-		go w.onEvent(ip, eventType, severity, details)
+		w.emit(ip, eventType, severity, details)
 	} else {
 		log.Printf("[webwatcher] %s matched %s (score=%d) — below observe threshold, not reported", ip, eventType, score)
 	}

@@ -15,8 +15,9 @@ import (
 // from there (mod_remoteip, RemoteIPInternalProxy 127.0.0.1). A site's own
 // PHP can open the same connection and write any address in the log. A line
 // of such a log (LogPathInfo.PeerCheck) may ban only an address that has, or
-// had moments ago, a TCP connection to the web server: a site user can't
-// make one up.
+// had moments ago, a TCP connection to the web server, which a site user can't
+// make up. What remains: a user who can read /proc/net/tcp could still name
+// somebody who is connected at that very moment.
 
 const (
 	// webPeerWindow: how long after its connection closed an address still
@@ -31,9 +32,10 @@ const (
 // webPeerSet holds the addresses connected to ports 80 and 443. No site user
 // can hold these ports, nor connect out from them.
 type webPeerSet struct {
-	mu       sync.Mutex
+	mu       sync.Mutex // never held while the connections are read
 	seen     map[string]time.Time
 	lastScan time.Time
+	watching bool // the connections that end are followed
 	started  sync.Once
 	// open returns the open connections; watch calls fn with the address of
 	// each connection that ends, until it fails (variables for the tests).
@@ -48,12 +50,18 @@ func webPort(p uint16) bool { return p == 80 || p == 443 }
 // start follows the connections that end, in the background.
 func (s *webPeerSet) start() {
 	s.started.Do(func() {
+		s.mu.Lock()
+		s.watching = true
+		s.mu.Unlock()
 		go func() {
 			err := s.watch(func(ip net.IP) {
 				s.mu.Lock()
 				s.addLocked(ip, time.Now())
 				s.mu.Unlock()
 			})
+			s.mu.Lock()
+			s.watching = false
+			s.mu.Unlock()
 			// The open connections are still read: fewer bans, never a wrong one.
 			log.Printf("[webwatcher] closed connections can't be followed (%v): requests over very short connections raise events, not bans", err)
 		}()
@@ -82,31 +90,36 @@ func (s *webPeerSet) addLocked(ip net.IP, now time.Time) {
 // web server, or was within webPeerWindow.
 func (s *webPeerSet) connected(ip string) bool {
 	s.start()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := time.Now()
-	recent := func() bool {
-		t, ok := s.seen[ip]
-		return ok && now.Sub(t) <= webPeerWindow
-	}
-	if recent() {
-		return true
-	}
-	if now.Sub(s.lastScan) < webPeerScanEvery {
-		return false
+	s.mu.Lock()
+	ok, scan := s.recentLocked(ip, now), now.Sub(s.lastScan) >= webPeerScanEvery
+	if ok || !scan {
+		s.mu.Unlock()
+		return ok
 	}
 	s.lastScan = now
+	s.mu.Unlock()
+
 	conns, err := s.open()
 	if err != nil {
 		return false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now = time.Now()
 	for _, c := range conns {
-		// Not half-open ones: the source of a lone SYN can be forged.
-		if webPort(c.LocalPort) && c.State != monitor.TCPSynRecv {
+		// Not half-open ones: the source of a lone SYN can be forged. Not
+		// those in TIME_WAIT (a minute) when their end was seen as it came.
+		if webPort(c.LocalPort) && c.State != monitor.TCPSynRecv && !(s.watching && c.State == monitor.TCPTimeWait) {
 			s.addLocked(c.RemoteIP, now)
 		}
 	}
-	return recent()
+	return s.recentLocked(ip, now)
+}
+
+func (s *webPeerSet) recentLocked(ip string, now time.Time) bool {
+	t, ok := s.seen[ip]
+	return ok && now.Sub(t) <= webPeerWindow
 }
 
 // WebClientUnproven reports whether ip, the client of a request in Apache's

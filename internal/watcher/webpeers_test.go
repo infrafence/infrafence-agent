@@ -27,10 +27,24 @@ func fakeWebPeers(t *testing.T, open ...monitor.TCPConn) *webPeerSet {
 // that is connected to the web server.
 func TestPeerCheckedLog(t *testing.T) {
 	const real, forged = "198.51.100.20", "203.0.113.21"
-	fakeWebPeers(t, monitor.TCPConn{RemoteIP: net.ParseIP(real), LocalPort: 443, State: monitor.TCPTimeWait})
+	fakeWebPeers(t, monitor.TCPConn{RemoteIP: net.ParseIP(real), LocalPort: 443, State: monitor.TCPEstablished})
 	r := &recorder{}
 	src := LogPathInfo{Path: "/var/www/vhosts/system/a.example/logs/access_ssl_log", Server: "apache", PeerCheck: true}
 	w := r.watcher(src)
+	var geo []string
+	w.SetCheckIP(func(ip string) string { geo = append(geo, ip); return "" })
+	w.UpdateBotFingerprints([]BotFingerprintInput{{Slug: "somebot", Pattern: "SomeBot", IsRegex: true, Category: "other", Action: "monitor"}})
+	var marked []string
+	event := w.onEvent
+	w.onEvent = func(ip, typ, sev string, d map[string]string) {
+		if d["unauthenticated_source"] != "true" && ip == forged {
+			r.mu.Lock()
+			marked = append(marked, typ)
+			r.mu.Unlock()
+		}
+		event(ip, typ, sev, d)
+	}
+	w.processLine(src.Path, combinedLine(forged, "GET", "/", 200, "SomeBot/1.0"))
 	for i := 0; i < 2*httpFloodMin; i++ {
 		w.processLine(src.Path, combinedLine(forged, "GET", "/page", 200, chromeUA))
 	}
@@ -52,9 +66,14 @@ func TestPeerCheckedLog(t *testing.T) {
 		t.Error("connected address not scored")
 	}
 	events, bans := r.settle()
-	if len(bans) != 0 {
-		t.Errorf("bans %v", bans)
+	if len(bans) != 0 || strings.Join(geo, " ") != real {
+		t.Errorf("bans %v, geoblock checks %v (want only the connected address)", bans, geo)
 	}
+	r.mu.Lock()
+	if len(marked) != 0 {
+		t.Errorf("events of the unproven address without the mark: %v", marked)
+	}
+	r.mu.Unlock()
 	if !strings.Contains(strings.Join(events, "\n"), forged+" sql_injection") {
 		t.Errorf("no event for the unproven address: %v", events)
 	}
@@ -64,15 +83,20 @@ func TestWebPeerSet(t *testing.T) {
 	s := fakeWebPeers(t,
 		monitor.TCPConn{RemoteIP: net.ParseIP("192.0.2.1"), LocalPort: 80, State: monitor.TCPEstablished},
 		monitor.TCPConn{RemoteIP: net.ParseIP("192.0.2.2"), LocalPort: 443, State: monitor.TCPSynRecv},
+		monitor.TCPConn{RemoteIP: net.ParseIP("192.0.2.6"), LocalPort: 443, State: monitor.TCPTimeWait},
 		monitor.TCPConn{RemoteIP: net.ParseIP("192.0.2.3"), LocalPort: 8443, State: monitor.TCPEstablished})
 	if !s.connected("192.0.2.1") {
 		t.Error("open connection not found")
 	}
-	for _, ip := range []string{"192.0.2.2", "192.0.2.3", "192.0.2.4"} {
+	for _, ip := range []string{"192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.6"} {
 		s.lastScan = time.Time{}
 		if s.connected(ip) {
 			t.Errorf("%s connected", ip)
 		}
+	}
+	s.watching, s.lastScan = false, time.Time{} // no events from the kernel
+	if !s.connected("192.0.2.6") {
+		t.Error("a connection just closed does not count")
 	}
 	s.addLocked(net.ParseIP("192.0.2.5"), time.Now().Add(-webPeerWindow-time.Second))
 	if s.connected("192.0.2.5") {
