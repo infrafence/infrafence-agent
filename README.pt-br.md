@@ -237,10 +237,10 @@ curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/downlo
 | `--dry-run` | Verifica o servidor e mostra o plano; não altera nada. Não precisa de token |
 | `--no-ipset` | Não instala o `ipset` (os bans continuam funcionando, até 500; o bloqueio por país e por listas de ameaças precisa dele) |
 | `--fips` | Executa o agente em modo FIPS 140-3 ([FIPS 140-3](#fips-140-3)); mantido em novas execuções e atualizações, `--no-fips` o desativa |
-| `--skip-checksum` | **Inseguro.** Instala mesmo quando o checksum da release não pode ser baixado (o binário não é verificado). Só para uma rede que bloqueia o arquivo `.sha256` e nada mais |
+| `--skip-checksum` | **Inseguro.** Instala mesmo quando o checksum ou a assinatura da release não podem ser baixados (o binário não é verificado de forma alguma). Só para uma rede que bloqueia os arquivos `.sha256` e `.sig` e nada mais |
 | `--uninstall` | Remove o agente e tudo o que ele adicionou |
 
-O agente é baixado só do GitHub Releases, e o instalador para se o checksum da versão estiver faltando ou não bater. O certificado raiz do Let's Encrypt que pode ser necessário (ISRG Root X1) vem embutido no script, com uma impressão digital fixa, em vez de ser baixado. [O que o instalador faz](https://infrafence.com/pt-br/documentacao/o-que-o-instalador-faz)
+O agente é baixado só do GitHub Releases, e o instalador para se o checksum ou a assinatura da versão estiver faltando ou não bater. O certificado raiz do Let's Encrypt que pode ser necessário (ISRG Root X1) vem embutido no script, com uma impressão digital fixa, em vez de ser baixado. [O que o instalador faz](https://infrafence.com/pt-br/documentacao/o-que-o-instalador-faz)
 
 **Requisitos:** x86-64 ou ARM64, acesso root, `iptables`; systemd, upstart ou sysvinit. O instalador usa `apt`, `dnf` ou `yum` para dependências ausentes e instala o `ipset` apenas quando a verificação do servidor diz que é seguro.
 

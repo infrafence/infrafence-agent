@@ -10,6 +10,7 @@ All notable changes to the InfraFence Agent.
 - **A log found under two names is read by the trusted one.** When a custom log path named a site's own hard link to a log, the agent could keep that name, which never bans, and skip the other.
 - **Plesk: the Domains screen lists the sites.** The agent looked for the `plesk` command only in `/usr/local/psa/bin` and `/opt/psa/bin`; Plesk installs it as `/usr/sbin/plesk`. `panel sites` was empty, and with it "Scan now".
 - **Plesk extension version.** The agent reports the installed InfraFence extension's version to the dashboard (heartbeat `panel_plugin`, `/usr/local/psa/admin/plib/modules/infrafence/VERSION`) and `panel status` shows it with the latest release, as for the WHM and DirectAdmin plugins. The Plesk extension is available.
+- **The installer checks the release signature.** Besides the SHA-256 checksum, `install.sh` now verifies the downloaded agent against its release signature (`<binary>.sig`) with InfraFence's release key (the key of `cosign.pub`, already used by the recovery script and by agent updates), so a binary not signed by InfraFence is never installed, even if the checksum next to it was replaced too. `openssl` is installed first when missing; if the signature can't be downloaded or doesn't match, nothing is installed. A dry run on a server without `openssl` skips the host scan instead of running a binary it can't verify. A binary copied in with `--binary` is checked against its `.sig` when the file is next to it. `--skip-checksum` (unsafe) skips both checks.
 
 ## v1.0.57
 

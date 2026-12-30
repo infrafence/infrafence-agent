@@ -120,6 +120,7 @@ parse_args() {
     INSTALL_ONLY=false
     FORCE_REGISTER=false
     DRY_RUN=false
+    DRY_UNVERIFIED=false
     NO_IPSET=false
     SKIP_CHECKSUM=false
     FIPS_MODE="keep"
@@ -267,7 +268,7 @@ dep_install_failed() {
     echo -e "  package repositories (e.g. EOL distributions)."
     echo ""
     echo -e "  ${BOLD}You can try manually:${NC}"
-    echo -e "    apt-get update --fix-missing && apt-get install -y ca-certificates curl iptables"
+    echo -e "    apt-get update --fix-missing && apt-get install -y ca-certificates curl iptables openssl"
     echo -e "    ${CYAN}# Then re-run the installer${NC}"
     echo ""
     echo -e "  ${BOLD}If the problem persists, see the troubleshooting guide or write to support@infrafence.com:${NC}"
@@ -286,8 +287,9 @@ dep_install_failed() {
 }
 
 check_deps() {
-    local missing=() need=(curl iptables)
-    # A binary copied in (--binary) needs no download: no curl, no CA bundle.
+    # openssl verifies the release signature of the download (verify_release_signature).
+    local missing=() need=(curl iptables openssl)
+    # A binary copied in (--binary) needs no download: no curl, no CA bundle, no openssl.
     [[ -n "$LOCAL_BINARY" ]] && need=(iptables)
     for cmd in "${need[@]}"; do
         command -v "$cmd" &>/dev/null || missing+=("$cmd")
@@ -600,11 +602,12 @@ download_binary() {
         exit 1
     fi
 
-    # The checksum is required: without it nothing is installed (unless
-    # --skip-checksum, which is unsafe). On any failure both files go.
+    # The checksum and the release signature are required: without them nothing
+    # is installed (unless --skip-checksum, which is unsafe and skips both). On
+    # any failure the files go.
     local checksum_url="${RELEASE_BASE}/${BINARY_NAME}-linux-${arch}.sha256"
     if [[ "$SKIP_CHECKSUM" == true ]]; then
-        warn "--skip-checksum: the downloaded binary is NOT verified. Use this only if you know why the checksum can't be fetched."
+        warn "--skip-checksum: the downloaded binary is NOT verified (neither checksum nor signature). Use this only if you know why they can't be fetched."
     else
         local expected="" actual=""
         if ! curl -fsSL --max-time 30 -o "${tmp}.sha256" "$checksum_url" 2>/dev/null; then
@@ -623,32 +626,121 @@ download_binary() {
   See https://infrafence.com/docs/troubleshooting or write to support@infrafence.com."
         fi
         success "Checksum verified."
+        verify_release_signature "$tmp" "$url"
     fi
 
+    # Not verified in a dry run without openssl: already deleted.
+    [[ "$DRY_UNVERIFIED" == true ]] && return 0
     chmod +x "$tmp"
     DOWNLOADED_BINARY="$tmp"
     report_status "download_ok"
 }
 
+# InfraFence's release key: the same key as cosign.pub and the recovery script below. (The
+# distro tests swap this first key for a throwaway one: test/distro/inside.sh.)
+RELEASE_PUBKEY="$(cat <<'KEYEOF'
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERVH98zew+vZQGObB+mbYnSxnyX0u
+4nMAv78ZY/KNi7ko3VA7rigdf7lVoW9ndgov5Xt/fl2xQDzBhB5ZGIsDBQ==
+-----END PUBLIC KEY-----
+KEYEOF
+)"
+
+# signature_matches: is $2 (a release's .sig file: base64) InfraFence's signature of the file $1?
+signature_matches() {
+    local dir ok=1
+    dir="$(mktemp -d)" || return 1
+    printf '%s\n' "$RELEASE_PUBKEY" > "${dir}/key.pub"
+    if base64 -d < "$2" > "${dir}/sig.der" 2>/dev/null \
+       && openssl dgst -sha256 -verify "${dir}/key.pub" -signature "${dir}/sig.der" "$1" >/dev/null 2>&1; then
+        ok=0
+    fi
+    rm -rf "$dir"
+    return "$ok"
+}
+
+# verify_release_signature checks the downloaded binary ($1, from $2) against the release
+# signature (${2}.sig), so only a binary signed by InfraFence is installed: the checksum alone
+# comes from the same place as the binary. openssl is installed first when it is missing. On
+# any failure the binary is deleted and nothing is installed.
+verify_release_signature() {
+    local bin="$1" url="$2" dir
+    # A dry run installs nothing, openssl included (check_deps lists it). The binary is then not
+    # verified, so it is deleted and never run: the host scan is left out.
+    if [[ "$DRY_RUN" == true ]] && ! command -v openssl &>/dev/null; then
+        warn "Dry run: openssl is missing, so the release signature can't be checked and the agent's host scan is skipped. A real run installs openssl first; install it to see the scan in a dry run."
+        rm -f "$bin"
+        DRY_UNVERIFIED=true
+        return 0
+    fi
+    if ! command -v openssl &>/dev/null; then
+        info "Installing openssl to verify the release signature..."
+        if ! install_packages openssl || ! command -v openssl &>/dev/null; then
+            rm -f "$bin"
+            report_status "download_failed" "openssl not available for the signature check"
+            error "openssl is needed to verify the agent's release signature and could not be installed${PKG_ERROR:+ (${PKG_ERROR})}.
+  Install openssl, then run the installer again."
+        fi
+    fi
+    if ! command -v base64 &>/dev/null; then
+        rm -f "$bin"
+        report_status "download_failed" "base64 not available for the signature check"
+        error "base64 (coreutils) is needed to verify the agent's release signature. Install it, then run the installer again."
+    fi
+    dir="$(mktemp -d)"
+    if ! curl -fsSL --max-time 30 -o "${dir}/sig" "${url}.sig" 2>/dev/null; then
+        rm -rf "$dir"
+        rm -f "$bin"
+        report_status "download_failed" "Signature not available from ${url}.sig"
+        error "Could not download the release signature from ${url}.sig, so the agent can't be verified and was not installed.
+  See https://infrafence.com/docs/troubleshooting or write to support@infrafence.com."
+    fi
+    if ! signature_matches "$bin" "${dir}/sig"; then
+        rm -rf "$dir"
+        rm -f "$bin"
+        report_status "download_failed" "Release signature invalid"
+        error "The release signature does not match: the downloaded agent was not signed by InfraFence and was not installed.
+  See https://infrafence.com/docs/troubleshooting or write to support@infrafence.com."
+    fi
+    rm -rf "$dir"
+    success "Release signature verified."
+}
+
 # use_local_binary takes the binary given with --binary instead of a
-# download: checked against the .sha256 next to it (the release's own file),
-# unless --skip-checksum, then copied to a temp file like a download.
+# download: copied to a temp file, then the copy is checked against the
+# .sha256 next to the binary and, when the release's .sig is there too,
+# against InfraFence's release signature (unless --skip-checksum).
 use_local_binary() {
     local src="$LOCAL_BINARY" tmp
+    tmp="$(mktemp)"
+    cp -- "$src" "$tmp" || { rm -f "$tmp"; error "Could not read ${src}."; }
     if [[ "$SKIP_CHECKSUM" == true ]]; then
         warn "--skip-checksum: ${src} is NOT verified."
     else
         local expected="" actual=""
-        [[ -f "${src}.sha256" ]] || error "No ${src}.sha256 next to the binary: copy the release's .sha256 file too (or pass --skip-checksum, unsafe)."
+        if [[ ! -f "${src}.sha256" ]]; then
+            rm -f "$tmp"
+            error "No ${src}.sha256 next to the binary: copy the release's .sha256 file too (or pass --skip-checksum, unsafe)."
+        fi
         expected="$(awk '{print $1}' "${src}.sha256" 2>/dev/null)"
-        actual="$(sha256sum "$src" 2>/dev/null | awk '{print $1}')"
+        actual="$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')"
         if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] || [[ "$expected" != "$actual" ]]; then
+            rm -f "$tmp"
             error "Checksum mismatch: ${src} is not the published release and was not installed."
         fi
         success "Checksum verified."
+        if [[ ! -f "${src}.sig" ]]; then
+            warn "No ${src}.sig next to the binary: only its checksum was checked. Copy the release's .sig file too to check InfraFence's signature."
+        elif ! command -v openssl &>/dev/null || ! command -v base64 &>/dev/null; then
+            rm -f "$tmp"
+            error "openssl and base64 are needed to check ${src}.sig. Install them, then run the installer again."
+        elif ! signature_matches "$tmp" "${src}.sig"; then
+            rm -f "$tmp"
+            error "The release signature does not match: ${src} was not signed by InfraFence and was not installed."
+        else
+            success "Release signature verified."
+        fi
     fi
-    tmp="$(mktemp)"
-    cp -- "$src" "$tmp"
     chmod +x "$tmp"
     DOWNLOADED_BINARY="$tmp"
 }
@@ -1334,14 +1426,15 @@ main() {
         download_binary "$arch"
     fi
     INSTALL_PHASE="preflight"
-    run_preflight
-    if [[ -n "$POLICY_FILE" ]] && ! "$DOWNLOADED_BINARY" policy check "$POLICY_FILE"; then
+    [[ "$DRY_UNVERIFIED" == true ]] || run_preflight
+    if [[ -n "$POLICY_FILE" ]] && [[ "$DRY_UNVERIFIED" != true ]] && ! "$DOWNLOADED_BINARY" policy check "$POLICY_FILE"; then
         rm -f "$DOWNLOADED_BINARY"
         error "The policy in ${POLICY_FILE} was refused (above): nothing was installed."
     fi
 
     if [[ "$DRY_RUN" == true ]]; then
-        rm -f "$DOWNLOADED_BINARY"
+        # Not verified (no openssl): already deleted.
+        [[ "$DRY_UNVERIFIED" == true ]] || rm -f "$DOWNLOADED_BINARY"
         echo ""
         echo -e "${BOLD}  Dry run — nothing was installed or changed.${NC}"
         echo "  A real run would:"

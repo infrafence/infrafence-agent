@@ -237,10 +237,10 @@ curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/downlo
 | `--dry-run` | Vérifie le serveur et affiche le plan ; ne modifie rien. Pas besoin de token |
 | `--no-ipset` | N'installe pas `ipset` (les bannissements fonctionnent toujours, jusqu'à 500 ; le blocage par pays et par listes de menaces en a besoin) |
 | `--fips` | Exécute l'agent en mode FIPS 140-3 ([FIPS 140-3](#fips-140-3)) ; conservé lors des réexécutions et des mises à jour, `--no-fips` le désactive |
-| `--skip-checksum` | **Dangereux.** Installe même quand la somme de contrôle de la release ne peut pas être téléchargée (le binaire n'est pas vérifié). Uniquement pour un réseau qui bloque le fichier `.sha256` et rien d'autre |
+| `--skip-checksum` | **Dangereux.** Installe même quand la somme de contrôle ou la signature de la release ne peuvent pas être téléchargées (le binaire n'est pas vérifié du tout). Uniquement pour un réseau qui bloque les fichiers `.sha256` et `.sig` et rien d'autre |
 | `--uninstall` | Supprime l'agent et tout ce qu'il a ajouté |
 
-L'agent est téléchargé uniquement depuis GitHub Releases, et l'installateur s'arrête si la somme de contrôle de la version manque ou ne correspond pas. Le certificat racine de Let's Encrypt dont il peut avoir besoin (ISRG Root X1) est intégré au script, avec une empreinte fixée, au lieu d'être téléchargé. [Ce que fait l'installateur](https://infrafence.com/fr/documentation/ce-que-fait-l-installateur)
+L'agent est téléchargé uniquement depuis GitHub Releases, et l'installateur s'arrête si la somme de contrôle ou la signature de la version manque ou ne correspond pas. Le certificat racine de Let's Encrypt dont il peut avoir besoin (ISRG Root X1) est intégré au script, avec une empreinte fixée, au lieu d'être téléchargé. [Ce que fait l'installateur](https://infrafence.com/fr/documentation/ce-que-fait-l-installateur)
 
 **Prérequis :** x86-64 ou ARM64, accès root, `iptables` ; systemd, upstart ou sysvinit. L'installateur utilise `apt`, `dnf` ou `yum` pour les dépendances manquantes et n'installe `ipset` que lorsque la vérification du serveur indique que c'est sans risque.
 

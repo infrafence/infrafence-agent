@@ -18,8 +18,8 @@ refuses every request without opening a connection.
 ## Install
 
 Copy in, from the release, `install.sh`, the binary for the server
-(`infrafence-agent-linux-amd64` or `-arm64`) and its `.sha256` file (next
-to the binary), and optionally a policy file (the `policy` object below).
+(`infrafence-agent-linux-amd64` or `-arm64`) and its `.sha256` and `.sig`
+files (next to the binary), and optionally a policy file (the `policy` object below).
 Then, as root:
 
 ```sh
@@ -27,7 +27,8 @@ bash install.sh --standalone --binary ./infrafence-agent-linux-amd64 [--policy .
 ```
 
 - No token, no registration, no network: the binary is checked against
-  its `.sha256` (as a download is), the policy file with `infrafence-agent
+  its `.sha256` and, when the `.sig` file is there, against InfraFence's
+  release signature (needs `openssl`), the policy file with `infrafence-agent
   policy check` before anything is installed.
 - It installs the binary, the service (systemd, Upstart or SysV init, as
   for a connected install) and `/etc/infrafence/config.json` (0600) with

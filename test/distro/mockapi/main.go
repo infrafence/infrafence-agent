@@ -118,7 +118,8 @@ func main() {
 	}
 
 	// Test control: /checksum?mode=missing (404) or mode=bad (another
-	// file's) for the release checksum; mode=ok: the right one.
+	// file's) for the release checksum; mode=nosig: no signature (404);
+	// mode=ok: the right ones.
 	var checksum atomic.Value
 	checksum.Store("ok")
 	mux := http.NewServeMux()
@@ -144,7 +145,7 @@ func main() {
 	mux.HandleFunc("/releases/", func(w http.ResponseWriter, r *http.Request) {
 		releaseHits.Add(1)
 		if strings.HasSuffix(r.URL.Path, ".sig") {
-			if releaseSig == "" {
+			if releaseSig == "" || checksum.Load() == "nosig" {
 				http.NotFound(w, r)
 				return
 			}

@@ -237,10 +237,10 @@ curl -fsSL https://github.com/infrafence/infrafence-agent/releases/latest/downlo
 | `--dry-run` | Check the server and print the plan; change nothing. No token needed |
 | `--no-ipset` | Don't install `ipset` (bans still work, up to 500; country and threat-list blocking need it) |
 | `--fips` | Run the agent in FIPS 140-3 mode ([FIPS 140-3](#fips-140-3)); kept on re-runs and updates, `--no-fips` turns it off |
-| `--skip-checksum` | **Unsafe.** Install even when the release checksum can't be downloaded (the binary is not verified). Only for a network that blocks the `.sha256` file and nothing else |
+| `--skip-checksum` | **Unsafe.** Install even when the release checksum or signature can't be downloaded (the binary is not verified at all). Only for a network that blocks the `.sha256` and `.sig` files and nothing else |
 | `--uninstall` | Remove the agent and everything it added |
 
-The agent is downloaded only from GitHub Releases, and the installer stops if the release checksum is missing or doesn't match. The Let's Encrypt root certificate it may need (ISRG Root X1) is built into the script, with a pinned fingerprint, instead of being downloaded. [What the installer does](https://infrafence.com/docs/what-the-installer-does)
+The agent is downloaded only from GitHub Releases, and the installer stops if the release's checksum or signature is missing or doesn't match. The Let's Encrypt root certificate it may need (ISRG Root X1) is built into the script, with a pinned fingerprint, instead of being downloaded. [What the installer does](https://infrafence.com/docs/what-the-installer-does)
 
 **Requires:** x86-64 or ARM64, root access, `iptables`; systemd, upstart or sysvinit. The installer uses `apt`, `dnf` or `yum` for missing dependencies and installs `ipset` only when the server check says it's safe.
 
