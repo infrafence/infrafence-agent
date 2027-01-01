@@ -24,7 +24,7 @@ RUN CGO_ENABLED=0 GOFIPS140=${GOFIPS140} GOOS=linux go build \
  && { [ "${GOFIPS140}" = off ] || go version -m /infrafence-agent | grep -E "^[[:space:]]+build[[:space:]]+GOFIPS140=${GOFIPS140_SNAPSHOT}\$"; }
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache \
     iptables \
